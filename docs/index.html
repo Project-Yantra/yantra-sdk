@@ -1,157 +1,170 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Global Model Registry Console</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #f6f4f0; color: #222; margin: 0; padding: 16px; }
-    .wrap { max-width: 720px; margin: 0 auto; }
-    .card { background: #fff; border: 1px solid #d9d2c7; border-radius: 10px; padding: 16px; margin-bottom: 14px; }
-    h1 { font-size: 18px; margin: 0 0 6px; }
-    h2 { font-size: 14px; margin: 0 0 10px; }
-    .muted { font-size: 12px; color: #666; }
-    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-    input, select { width: 100%; padding: 8px 10px; border: 1px solid #ccc4b8; border-radius: 6px; font-size: 13px; box-sizing: border-box; }
-    button { padding: 8px 12px; border-radius: 6px; border: 1px solid #c4bbb0; background: #fff; cursor: pointer; font-size: 13px; font-weight: 600; }
-    .primary { background: #b85d3b; color: #fff; border-color: #b85d3b; }
-    .danger { color: #b42318; border-color: #f3c1bd; }
-    .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid #eee; }
-    .status { font-size: 12px; padding: 8px 10px; border-radius: 6px; background: #f1ede6; margin-bottom: 12px; }
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 820px; margin: 2rem auto; padding: 0 1rem; color: #222; background: #faf8f5; }
+    .card { background: #fff; border: 1px solid #dfd7cd; border-radius: 10px; padding: 1.25rem; margin-bottom: 1rem; }
+    label { display: block; font-weight: 600; margin-bottom: 0.35rem; }
+    input, select, button { font-size: 0.95rem; padding: 0.55rem 0.75rem; border-radius: 6px; border: 1px solid #c8beb2; }
+    button { background: #2d241e; color: #fff; cursor: pointer; border: none; }
+    button.secondary { background: #eee7de; color: #222; }
+    .model-row { display: flex; align-items: center; justify-content: space-between; padding: 0.5rem 0; border-bottom: 1px solid #f0ebe4; }
+    .badge { font-size: 0.75rem; padding: 0.15rem 0.45rem; border-radius: 4px; background: #efe9e0; margin-left: 0.4rem; }
+    .hidden { display: none; }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <div class="card">
-      <h1>Global Model Registry Console</h1>
-      <div class="muted">Manage global models pulled live by all apps. No API keys are stored here.</div>
-    </div>
+  <h1>Global Model Registry Console</h1>
+  <p>Public model catalog (zero API keys stored here). Search a lab, tick models to enable across apps, and publish.</p>
 
-    <div id="status" class="status">Loading global-models.json...</div>
+  <div class="card">
+    <label for="labSearch">1. Search or Select AI Lab</label>
+    <input id="labSearch" list="labOptions" placeholder="Type lab name (e.g., Google, Sarvam, Anthropic, or unlisted org)..." style="width: 100%; box-sizing: border-box;" />
+    <datalist id="labOptions"></datalist>
 
-    <div class="card">
-      <h2>GitHub Publish Token (Saved only in this browser)</h2>
-      <div class="grid">
-        <input id="ghToken" type="password" placeholder="GitHub PAT (contents:write on yantra-sdk)" />
-        <button class="primary" onclick="saveToken()">Save Token</button>
+    <div id="unlistedFields" class="hidden" style="margin-top: 1rem; display: grid; gap: 0.65rem;">
+      <div>
+        <label for="customBaseUrl">Unlisted Lab API Base URL</label>
+        <input id="customBaseUrl" type="url" placeholder="https://api.example.com/v1" style="width: 100%; box-sizing: border-box;" />
       </div>
-    </div>
-
-    <div class="card">
-      <h2>Add Global Model</h2>
-      <div class="grid">
-        <input id="mLabel" placeholder="Display Label (e.g. Gemini 4 Hydrogen)" />
-        <input id="mProvider" placeholder="Provider (e.g. gemini, sarvam, subq, lfm)" />
-        <select id="mProtocol">
+      <div>
+        <label for="customProtocol">API Protocol</label>
+        <select id="customProtocol">
           <option value="openai-compatible">OpenAI-Compatible</option>
-          <option value="gemini">Google Gemini</option>
-          <option value="sarvam">Sarvam AI</option>
-          <option value="anthropic">Anthropic Claude</option>
-          <option value="local">Offline / Local</option>
+          <option value="google-gemini">Google Gemini</option>
+          <option value="anthropic">Anthropic</option>
+          <option value="sarvam">Sarvam</option>
+          <option value="custom">Custom</option>
         </select>
-        <input id="mModelId" placeholder="Model ID (e.g. gemini-4-hydrogen)" />
-        <input id="mBaseUrl" style="grid-column:1/-1" placeholder="Base URL (e.g. https://generativelanguage.googleapis.com/v1beta)" />
-        <button class="primary" style="grid-column:1/-1" onclick="addModel()">+ Add & Publish to Global Registry</button>
       </div>
-    </div>
-
-    <div class="card">
-      <h2>Live Global Models (<span id="count">0</span>)</h2>
-      <div id="list"></div>
+      <div style="display: flex; gap: 0.5rem;">
+        <input id="newModelId" placeholder="Model ID (e.g., custom-v1)" />
+        <input id="newModelLabel" placeholder="Display Name" />
+        <select id="newModelTier">
+          <option value="high">High Tier</option>
+          <option value="medium" selected>Medium Tier</option>
+          <option value="low">Low Tier</option>
+        </select>
+        <button type="button" class="secondary" onclick="addUnlistedModel()">Add Model</button>
+      </div>
     </div>
   </div>
 
+  <div class="card">
+    <label>2. Multi-Select Models for Active Catalog</label>
+    <div id="modelChecklist"></div>
+  </div>
+
+  <div class="card">
+    <label for="ghPat">3. Admin GitHub PAT (Publish to <code>docs/global-models.json</code>)</label>
+    <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+      <input id="ghPat" type="password" placeholder="ghp_... (repo contents write scope)" style="flex: 1;" />
+      <button type="button" onclick="publishCatalog()">Publish Global Catalog</button>
+    </div>
+    <p id="publishStatus" style="margin-top: 0.6rem; font-weight: 600;"></p>
+  </div>
+
   <script>
-    const OWNER = 'Project-Yantra';
-    const REPO = 'yantra-sdk';
-    const PATH = 'docs/global-models.json';
-    let models = [];
-    let fileSha = null;
+    let catalog = { version: '2.0.0', updatedAt: new Date().toISOString(), labs: [] };
+    let activeLab = null;
 
-    document.getElementById('ghToken').value = localStorage.getItem('yantra_gh_pat') || '';
-
-    function setStatus(msg) { document.getElementById('status').textContent = msg; }
-    function saveToken() {
-      localStorage.setItem('yantra_gh_pat', document.getElementById('ghToken').value.trim());
-      setStatus('GitHub token saved in this browser.');
+    async function init() {
+      const res = await fetch('./global-models.json?t=' + Date.now());
+      catalog = await res.json();
+      const datalist = document.getElementById('labOptions');
+      datalist.innerHTML = catalog.labs.map(l => `<option value="${l.name}"></option>`).join('');
+      if (catalog.labs.length) selectLabByName(catalog.labs[0].name);
     }
 
-    async function loadModels() {
-      try {
-        const res = await fetch(`https://api.github.com/repos/${OWNER}/${REPO}/contents/${PATH}?t=${Date.now()}`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        fileSha = data.sha;
-        models = JSON.parse(atob(data.content.replace(/\n/g, '')));
-        render();
-        setStatus(`Loaded ${models.length} global model(s).`);
-      } catch (e) {
-        setStatus('Load error: ' + e.message);
+    function selectLabByName(name) {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      let found = catalog.labs.find(l => l.name.toLowerCase() === trimmed.toLowerCase() || l.id.toLowerCase() === trimmed.toLowerCase());
+      const unlistedBox = document.getElementById('unlistedFields');
+
+      if (found) {
+        activeLab = found;
+        unlistedBox.classList.add('hidden');
+        unlistedBox.style.display = 'none';
+      } else {
+        const slug = trimmed.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+        activeLab = { id: slug, name: trimmed, baseUrl: '', protocol: 'openai-compatible', isUnlisted: true, models: [] };
+        catalog.labs.push(activeLab);
+        unlistedBox.classList.remove('hidden');
+        unlistedBox.style.display = 'grid';
       }
+      renderModels();
     }
 
-    async function publish(nextModels, message) {
-      const token = localStorage.getItem('yantra_gh_pat');
-      if (!token) { setStatus('Enter and save a GitHub Personal Access Token first.'); return; }
-      setStatus('Publishing to GitHub...');
-      const content = btoa(unescape(encodeURIComponent(JSON.stringify(nextModels, null, 2))));
-      const res = await fetch(`https://api.github.com/repos/${OWNER}/${REPO}/contents/${PATH}`, {
-        method: 'PUT',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ message, content, sha: fileSha })
-      });
-      const json = await res.json();
-      if (!res.ok) { setStatus('Publish failed: ' + (json.message || res.status)); return; }
-      fileSha = json.content.sha;
-      models = nextModels;
-      render();
-      setStatus(`Published (${models.length} models). Live on GitHub Pages in ~30 seconds.`);
+    function addUnlistedModel() {
+      if (!activeLab) return;
+      const id = document.getElementById('newModelId').value.trim();
+      const label = document.getElementById('newModelLabel').value.trim() || id;
+      const tier = document.getElementById('newModelTier').value;
+      if (!id) return;
+      activeLab.baseUrl = document.getElementById('customBaseUrl').value.trim();
+      activeLab.protocol = document.getElementById('customProtocol').value;
+      activeLab.models.push({ id, label, size: 'Custom', tier, capabilities: ['chat', 'audio'], enabled: true });
+      document.getElementById('newModelId').value = '';
+      document.getElementById('newModelLabel').value = '';
+      renderModels();
     }
 
-    async function addModel() {
-      const label = document.getElementById('mLabel').value.trim();
-      const provider = document.getElementById('mProvider').value.trim().toLowerCase();
-      const protocol = document.getElementById('mProtocol').value;
-      const modelId = document.getElementById('mModelId').value.trim();
-      const baseUrl = document.getElementById('mBaseUrl').value.trim();
-      if (!label || !provider || !modelId || !baseUrl) {
-        setStatus('Fill in Label, Provider, Model ID, and Base URL.');
+    function renderModels() {
+      const container = document.getElementById('modelChecklist');
+      if (!activeLab || !activeLab.models.length) {
+        container.innerHTML = '<p>No models listed yet for this lab.</p>';
         return;
       }
-      const id = `${provider}-${modelId}`.toLowerCase().replace(/[^a-z0-9-]+/g, '-');
-      const next = [...models.filter(m => m.id !== id), { id, label, provider, protocol, modelId, baseUrl }];
-      await publish(next, `Add global model ${label}`);
-      document.getElementById('mLabel').value = '';
-      document.getElementById('mModelId').value = '';
-    }
-
-    async function removeModel(id) {
-      const next = models.filter(m => m.id !== id);
-      await publish(next, `Remove global model ${id}`);
-    }
-
-    function render() {
-      document.getElementById('count').textContent = models.length;
-      const el = document.getElementById('list');
-      if (models.length === 0) {
-        el.innerHTML = '<div class="muted">No global models yet. Add your first model above.</div>';
-        return;
-      }
-      el.innerHTML = models.map(m => `
-        <div class="row">
-          <div>
-            <strong>${m.label}</strong> <span class="muted">(${m.provider} · ${m.protocol})</span>
-            <div class="muted">${m.modelId} · ${m.baseUrl}</div>
-          </div>
-          <button class="danger" onclick="removeModel('${m.id}')">Delete</button>
+      container.innerHTML = activeLab.models.map((m, idx) => `
+        <div class="model-row">
+          <label style="font-weight: normal; margin: 0; cursor: pointer;">
+            <input type="checkbox" ${m.enabled ? 'checked' : ''} onchange="toggleModel(${idx}, this.checked)" />
+            <strong>${m.label}</strong> <code>(${m.id})</code>
+            <span class="badge">${m.size || 'Std'}</span>
+            <span class="badge">Tier: ${m.tier}</span>
+          </label>
         </div>
       `).join('');
     }
 
-    loadModels();
+    function toggleModel(idx, checked) {
+      if (activeLab?.models[idx]) activeLab.models[idx].enabled = checked;
+    }
+
+    async function publishCatalog() {
+      const pat = document.getElementById('ghPat').value.trim();
+      const status = document.getElementById('publishStatus');
+      if (!pat) { status.textContent = 'Enter your GitHub PAT to publish.'; return; }
+
+      catalog.updatedAt = new Date().toISOString();
+      const apiUrl = 'https://api.github.com/repos/Project-Yantra/yantra-sdk/contents/docs/global-models.json';
+      status.textContent = 'Publishing...';
+
+      const currentRes = await fetch(apiUrl, { headers: { Authorization: `Bearer ${pat}` } });
+      const currentData = await currentRes.json();
+      const encoded = btoa(unescape(encodeURIComponent(JSON.stringify(catalog, null, 2))));
+
+      const putRes = await fetch(apiUrl, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${pat}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: 'chore(registry): update global-models.json catalog',
+          content: encoded,
+          sha: currentData.sha
+        })
+      });
+
+      status.textContent = putRes.ok
+        ? 'Published! All apps will now reflect the updated Global Model Catalog.'
+        : 'Publish failed. Check PAT permissions.';
+    }
+
+    document.getElementById('labSearch').addEventListener('change', (e) => selectLabByName(e.target.value));
+    init();
   </script>
 </body>
 </html>
