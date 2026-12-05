@@ -68,7 +68,7 @@ export class YantraStorage {
 
   // --- Google Drive REST Helpers ---
   private requireToken(provider: 'google' | 'microsoft'): string {
-    const token = this.auth.getCloudAccessToken(provider);
+    const token = this.auth.getCloudAccessToken();
     if (!token) throw new Error(`Not signed in to ${provider === 'google' ? 'Google Drive' : 'OneDrive'}.`);
     return token;
   }
