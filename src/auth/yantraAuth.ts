@@ -65,7 +65,7 @@ export class YantraAuth {
     sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
   }
 
-  public getSession(): UserSession | null {
+  public getCloudSession(_provider?: unknown): UserSession | null {
     return this.session;
   }
 
@@ -116,12 +116,14 @@ export class YantraAuth {
     return true;
   }
 
-  public async registerPasskey(): Promise<boolean> {
+  public async registerPasskey(_label?: unknown): Promise<boolean> {
     if (typeof window === 'undefined' || !('credentials' in navigator) || !window.PublicKeyCredential) {
       throw new Error('Passkeys are not supported in this browser context.');
     }
-    const challenge = crypto.getRandomValues(new Uint8Array(32));
-    const userId = crypto.getRandomValues(new Uint8Array(16));
+    const challenge = allocBytes(32);
+    crypto.getRandomValues(challenge);
+    const userId = allocBytes(16);
+    crypto.getRandomValues(userId);
     const accountLabel = this.session?.email || 'vault-owner';
 
     const credential = (await navigator.credentials.create({
@@ -148,6 +150,7 @@ export class YantraAuth {
       .replace(/=+$/, '');
     localStorage.setItem(VAULT_PASSKEY_KEY, idBase64Url);
     return true;
+  };
   }
 
   public lock(): void {
