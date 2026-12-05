@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { YantraAuth } from '../auth/yantraAuth';
 import { YantraModelAPI } from '../models/yantraModelApi';
 import { ApiProtocol, YantraRegistry } from '../registry/yantraRegistry';
 import { StorageLocation, StorageTarget, YantraStorage } from '../storage/yantraStorage';
 
 export interface YantraVaultPanelProps {
+  title?: string;
   auth: YantraAuth;
   storage: YantraStorage;
   registry: YantraRegistry;
@@ -22,7 +23,10 @@ const PROTOCOL_DEFAULT_URLS: Record<ApiProtocol, string> = {
   local: 'local://whisper',
 };
 
+type SectionId = 'account' | 'keys' | 'private';
+
 export const YantraVaultPanel: React.FC<YantraVaultPanelProps> = ({
+  title = 'Account, Cloud & Keys',
   auth,
   storage,
   registry,
@@ -31,17 +35,20 @@ export const YantraVaultPanel: React.FC<YantraVaultPanelProps> = ({
   onStorageLocationChange,
   onUnlocked,
 }) => {
+  const [vaultExists, setVaultExists] = useState<boolean | null>(null);
+  const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [unlocked, setUnlocked] = useState(() => auth.isUnlocked());
   const [hasPasskey, setHasPasskey] = useState(() => auth.hasPasskey());
   const [googleConnected, setGoogleConnected] = useState(() => Boolean(auth.getCloudSession('google')));
-  const [status, setStatus] = useState('Unlock your Yantra Vault with Master Password or Passkey.');
+  const [openSection, setOpenSection] = useState<SectionId>('keys');
+  const [status, setStatus] = useState('');
   const [isError, setIsError] = useState(false);
   const [keyStatus, setKeyStatus] = useState<Record<string, { ok: boolean; msg: string }>>({});
   const [, setTick] = useState(0);
 
-  // Open-ended private model form
-  const [showAddModel, setShowAddModel] = useState(false);
+  // Private model form
   const [mLabel, setMLabel] = useState('');
   const [mProvider, setMProvider] = useState('');
   const [mProtocol, setMProtocol] = useState<ApiProtocol>('openai-compatible');
@@ -54,6 +61,16 @@ export const YantraVaultPanel: React.FC<YantraVaultPanelProps> = ({
     setIsError(err);
   };
 
+  useEffect(() => {
+    registry.syncGlobalRegistry().then(() => refresh()).catch(() => {});
+  }, [registry]);
+
+  useEffect(() => {
+    registry.hasExistingVault(storage, storageLocation).then((exists) => {
+      setVaultExists(exists);
+    });
+  }, [registry, storage, storageLocation, googleConnected]);
+
   async function handleGoogleSignIn() {
     try {
       await auth.signInGoogle();
@@ -61,6 +78,35 @@ export const YantraVaultPanel: React.FC<YantraVaultPanelProps> = ({
       note('Signed in to Google Drive.');
     } catch (err) {
       note(err instanceof Error ? err.message : 'Google sign-in failed.', true);
+    }
+  }
+
+  async function handleCreateAccount() {
+    try {
+      if (!displayName.trim()) {
+        note('Enter your display name.', true);
+        return;
+      }
+      if (password.length < 6) {
+        note('Master password must be at least 6 characters.', true);
+        return;
+      }
+      if (password !== confirmPassword) {
+        note('Passwords do not match.', true);
+        return;
+      }
+      await auth.unlockWithPassword(password);
+      registry.setProfile(displayName.trim());
+      await registry.saveEncrypted(auth, storage, storageLocation);
+      setVaultExists(true);
+      setUnlocked(true);
+      setPassword('');
+      setConfirmPassword('');
+      refresh();
+      note(`Vault created for ${displayName.trim()}.`);
+      onUnlocked?.();
+    } catch (err) {
+      note(err instanceof Error ? err.message : 'Registration failed.', true);
     }
   }
 
@@ -72,16 +118,17 @@ export const YantraVaultPanel: React.FC<YantraVaultPanelProps> = ({
       }
       const loaded = await registry.loadEncrypted(auth, storage, storageLocation, password);
       if (!loaded) {
-        await auth.unlockWithPassword(password);
-        note('New Yantra Vault unlocked. Add your provider keys and tap Save Encrypted.');
-      } else {
-        note(`Unlocked & loaded vault from ${storageLocation.target} (${storageLocation.folderName}).`);
+        note('No existing vault found at this storage location.', true);
+        setVaultExists(false);
+        return;
       }
       setUnlocked(true);
+      setPassword('');
       refresh();
+      note(`Welcome back, ${registry.getProfile()?.displayName || 'User'}.`);
       onUnlocked?.();
-    } catch (err) {
-      note(err instanceof Error ? err.message : 'Unlock failed — check password.', true);
+    } catch {
+      note('Incorrect Master Password.', true);
     }
   }
 
@@ -92,7 +139,7 @@ export const YantraVaultPanel: React.FC<YantraVaultPanelProps> = ({
       await registry.loadEncrypted(auth, storage, storageLocation);
       setUnlocked(true);
       refresh();
-      note('Unlocked via Passkey.');
+      note(`Unlocked via Passkey.`);
       onUnlocked?.();
     } catch (err) {
       note(err instanceof Error ? err.message : 'Passkey unlock failed.', true);
@@ -101,7 +148,7 @@ export const YantraVaultPanel: React.FC<YantraVaultPanelProps> = ({
 
   async function handleEnablePasskey() {
     try {
-      const ok = await auth.registerPasskey('Yantra User');
+      const ok = await auth.registerPasskey(registry.getProfile()?.displayName || 'Vault User');
       if (ok) {
         setHasPasskey(true);
         note('Passkey enabled on this device.');
@@ -114,9 +161,19 @@ export const YantraVaultPanel: React.FC<YantraVaultPanelProps> = ({
   async function handleSave() {
     try {
       await registry.saveEncrypted(auth, storage, storageLocation);
-      note(`Saved AES-256-GCM encrypted vault to ${storageLocation.target} / ${storageLocation.folderName}.`);
+      note(`Saved encrypted vault to ${storageLocation.target} / ${storageLocation.folderName}.`);
     } catch (err) {
       note(err instanceof Error ? err.message : 'Save failed.', true);
+    }
+  }
+
+  async function handleSyncGlobal() {
+    try {
+      const list = await registry.syncGlobalRegistry();
+      refresh();
+      note(`Synced ${list.length} global model(s).`);
+    } catch (err) {
+      note(err instanceof Error ? err.message : 'Global sync failed.', true);
     }
   }
 
@@ -145,15 +202,14 @@ export const YantraVaultPanel: React.FC<YantraVaultPanelProps> = ({
     setMLabel('');
     setMProvider('');
     setMModelId('');
-    setShowAddModel(false);
     refresh();
-    note('Added model to your Private Registry. Tap Save Encrypted Vault to persist.');
+    note('Added private model. Tap Save Vault to persist.');
   }
 
   const cardStyle: React.CSSProperties = {
     border: '1px solid #d9d2c7',
     borderRadius: 10,
-    padding: 16,
+    padding: 14,
     background: '#faf8f5',
     fontFamily: 'system-ui, -apple-system, sans-serif',
     color: '#222',
@@ -167,12 +223,12 @@ export const YantraVaultPanel: React.FC<YantraVaultPanelProps> = ({
     boxSizing: 'border-box',
   };
   const btnStyle: React.CSSProperties = {
-    padding: '8px 12px',
+    padding: '7px 11px',
     borderRadius: 6,
     border: '1px solid #c4bbb0',
     background: '#fff',
     cursor: 'pointer',
-    fontSize: 13,
+    fontSize: 12.5,
     fontWeight: 600,
   };
   const primaryBtnStyle: React.CSSProperties = {
@@ -181,103 +237,139 @@ export const YantraVaultPanel: React.FC<YantraVaultPanelProps> = ({
     color: '#fff',
     borderColor: '#b85d3b',
   };
+  const accHeadStyle: React.CSSProperties = {
+    width: '100%',
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    padding: '10px 12px',
+    borderRadius: 8,
+    border: '1px solid #d9d2c7',
+    background: '#fff',
+    cursor: 'pointer',
+    fontWeight: 700,
+    fontSize: 13,
+    marginTop: 8,
+  };
 
   return (
     <div style={cardStyle}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10, fontWeight: 700 }}>
-        <span>Yantra Vault · Auth, Cloud &amp; Model Registry</span>
-        <span style={{ fontSize: 12, color: unlocked ? '#1e7e34' : '#777' }}>
-          {unlocked ? '● UNLOCKED' : '○ LOCKED'}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+        <strong style={{ fontSize: 14 }}>{title}</strong>
+        <span style={{ fontSize: 11, fontWeight: 700, color: unlocked ? '#1e7e34' : '#777' }}>
+          {unlocked ? `● ${registry.getProfile()?.displayName || 'UNLOCKED'}` : '○ LOCKED'}
         </span>
       </div>
 
-      <div
-        style={{
-          fontSize: 12,
-          padding: '8px 10px',
-          borderRadius: 6,
-          marginBottom: 12,
-          background: isError ? '#fdecea' : '#f1ede6',
-          color: isError ? '#b42318' : '#333',
-        }}
-      >
-        {status}
-      </div>
-
-      {/* 1. Storage & Cloud Connect */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 12 }}>
-        <div>
-          <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 4 }}>Storage Target</div>
-          <select
-            style={inputStyle}
-            value={storageLocation.target}
-            onChange={(e) =>
-              onStorageLocationChange({ ...storageLocation, target: e.target.value as StorageTarget })
-            }
-          >
-            <option value="local">Local Device</option>
-            <option value="google-drive">Google Drive</option>
-            <option value="onedrive">OneDrive (Coming Soon)</option>
-          </select>
-        </div>
-        <div>
-          <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 4 }}>Folder Name</div>
-          <input
-            style={inputStyle}
-            value={storageLocation.folderName}
-            onChange={(e) =>
-              onStorageLocationChange({ ...storageLocation, folderName: e.target.value })
-            }
-            placeholder="YantraVault"
-          />
-        </div>
-      </div>
-
-      {storageLocation.target === 'google-drive' && (
-        <div style={{ marginBottom: 12, display: 'flex', alignItems: 'center', gap: 10 }}>
-          <button type="button" style={btnStyle} onClick={handleGoogleSignIn}>
-            {googleConnected ? '✓ Google Drive Connected' : 'Sign in with Google Drive'}
-          </button>
+      {status && (
+        <div
+          style={{
+            fontSize: 12,
+            padding: '8px 10px',
+            borderRadius: 6,
+            marginBottom: 10,
+            background: isError ? '#fdecea' : '#f1ede6',
+            color: isError ? '#b42318' : '#333',
+          }}
+        >
+          {status}
         </div>
       )}
 
-      {/* 2. Unlock / Lock */}
       {!unlocked ? (
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-          <input
-            style={{ ...inputStyle, flex: 1, minWidth: 180 }}
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="Master Password..."
-          />
-          <button type="button" style={primaryBtnStyle} onClick={handleUnlockPassword}>
-            Unlock Vault
-          </button>
-          {hasPasskey && (
-            <button type="button" style={btnStyle} onClick={handleUnlockPasskey}>
-              Unlock with Passkey
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <select
+              style={inputStyle}
+              value={storageLocation.target}
+              onChange={(e) =>
+                onStorageLocationChange({ ...storageLocation, target: e.target.value as StorageTarget })
+              }
+            >
+              <option value="local">Local Device</option>
+              <option value="google-drive">Google Drive (PWA)</option>
+            </select>
+            <input
+              style={inputStyle}
+              value={storageLocation.folderName}
+              onChange={(e) =>
+                onStorageLocationChange({ ...storageLocation, folderName: e.target.value })
+              }
+              placeholder="Folder name"
+            />
+          </div>
+
+          {storageLocation.target === 'google-drive' && (
+            <button type="button" style={btnStyle} onClick={handleGoogleSignIn}>
+              {googleConnected ? '✓ Google Drive Connected' : 'Sign in with Google Drive'}
             </button>
+          )}
+
+          {vaultExists === false ? (
+            <>
+              <div style={{ fontSize: 12, fontWeight: 700 }}>First-Time Setup · Create Your Vault</div>
+              <input
+                style={inputStyle}
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+                placeholder="Your Name"
+              />
+              <input
+                style={inputStyle}
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Create Master Password (min 6 chars)"
+              />
+              <input
+                style={inputStyle}
+                type="password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder="Confirm Master Password"
+              />
+              <button type="button" style={primaryBtnStyle} onClick={handleCreateAccount}>
+                Create Encrypted Vault
+              </button>
+            </>
+          ) : (
+            <>
+              <div style={{ fontSize: 12, fontWeight: 700 }}>Unlock Existing Vault</div>
+              <input
+                style={inputStyle}
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Enter Master Password..."
+              />
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" style={{ ...primaryBtnStyle, flex: 1 }} onClick={handleUnlockPassword}>
+                  Unlock
+                </button>
+                {hasPasskey && (
+                  <button type="button" style={btnStyle} onClick={handleUnlockPasskey}>
+                    Passkey
+                  </button>
+                )}
+              </div>
+            </>
           )}
         </div>
       ) : (
         <>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 16 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 6 }}>
             <button type="button" style={primaryBtnStyle} onClick={handleSave}>
-              Save Encrypted Vault
+              Save Vault
             </button>
-            {!hasPasskey && (
-              <button type="button" style={btnStyle} onClick={handleEnablePasskey}>
-                Enable Passkey (1-Tap)
-              </button>
-            )}
+            <button type="button" style={btnStyle} onClick={handleSyncGlobal}>
+              ↻ Sync Global Models ({registry.listGlobalModels().length})
+            </button>
             <button
               type="button"
               style={btnStyle}
               onClick={() => {
                 auth.lock();
                 setUnlocked(false);
-                setPassword('');
                 note('Vault locked.');
               }}
             >
@@ -285,63 +377,117 @@ export const YantraVaultPanel: React.FC<YantraVaultPanelProps> = ({
             </button>
           </div>
 
-          {/* 3. Provider API Keys + Live Validation */}
-          <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 8 }}>
-            Provider API Keys (User-Level · Encrypted)
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 16 }}>
-            {registry.listProviders().map((provider) => {
-              const st = keyStatus[provider];
-              return (
-                <div key={provider} style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-                  <div style={{ width: 90, fontSize: 12, fontWeight: 600, textTransform: 'capitalize' }}>
-                    {provider}
-                  </div>
-                  <input
-                    style={{ ...inputStyle, flex: 1, minWidth: 150 }}
-                    type="password"
-                    value={registry.getProviderKey(provider)}
-                    onChange={(e) => {
-                      registry.setProviderKey(provider, e.target.value);
-                      refresh();
-                    }}
-                    placeholder={`Enter ${provider} API key...`}
-                  />
-                  <button type="button" style={btnStyle} onClick={() => handleTestProviderKey(provider)}>
-                    Test Key
-                  </button>
-                  {st && (
-                    <span style={{ fontSize: 11, color: st.ok ? '#1e7e34' : '#b42318' }}>{st.msg}</span>
-                  )}
+          {/* Accordion 1: Provider API Keys */}
+          <button
+            type="button"
+            style={accHeadStyle}
+            onClick={() => setOpenSection(openSection === 'keys' ? 'account' : 'keys')}
+          >
+            <span>Provider API Keys ({registry.listProviders().length})</span>
+            <span>{openSection === 'keys' ? '▴' : '▾'}</span>
+          </button>
+          {openSection === 'keys' && (
+            <div style={{ padding: '10px 4px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {registry.listProviders().length === 0 ? (
+                <div style={{ fontSize: 12, color: '#666' }}>
+                  No models synced yet. Add models in your Global Registry Console, then tap{' '}
+                  <strong>Sync Global Models</strong>.
                 </div>
-              );
-            })}
-          </div>
+              ) : (
+                registry.listProviders().map((provider) => {
+                  const st = keyStatus[provider];
+                  return (
+                    <div key={provider} style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                      <div style={{ width: 80, fontSize: 12, fontWeight: 600, textTransform: 'capitalize' }}>
+                        {provider}
+                      </div>
+                      <input
+                        style={{ ...inputStyle, flex: 1, minWidth: 140 }}
+                        type="password"
+                        value={registry.getProviderKey(provider)}
+                        onChange={(e) => {
+                          registry.setProviderKey(provider, e.target.value);
+                          refresh();
+                        }}
+                        placeholder={`${provider} API key...`}
+                      />
+                      <button type="button" style={btnStyle} onClick={() => handleTestProviderKey(provider)}>
+                        Test
+                      </button>
+                      {st && (
+                        <span style={{ fontSize: 11, width: '100%', color: st.ok ? '#1e7e34' : '#b42318' }}>
+                          {st.msg}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          )}
 
-          {/* 4. Open-Ended Model Registration */}
-          <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 8 }}>
-            Registered Models ({registry.listAllModels().length})
-          </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 10 }}>
-            {registry.listAllModels().map((m) => (
-              <span
-                key={m.id}
-                style={{
-                  fontSize: 11,
-                  padding: '4px 8px',
-                  borderRadius: 6,
-                  background: m.isPrivate ? '#efe6dc' : '#fff',
-                  border: '1px solid #d5cdc2',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 6,
-                }}
-              >
-                {m.label} ({m.provider})
-                {m.isPrivate && (
+          {/* Accordion 2: Account & Cloud Sync */}
+          <button
+            type="button"
+            style={accHeadStyle}
+            onClick={() => setOpenSection(openSection === 'account' ? 'keys' : 'account')}
+          >
+            <span>Account &amp; Cloud Sync</span>
+            <span>{openSection === 'account' ? '▴' : '▾'}</span>
+          </button>
+          {openSection === 'account' && (
+            <div style={{ padding: '10px 4px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <select
+                  style={inputStyle}
+                  value={storageLocation.target}
+                  onChange={(e) =>
+                    onStorageLocationChange({ ...storageLocation, target: e.target.value as StorageTarget })
+                  }
+                >
+                  <option value="local">Local Device</option>
+                  <option value="google-drive">Google Drive (PWA)</option>
+                </select>
+                <input
+                  style={inputStyle}
+                  value={storageLocation.folderName}
+                  onChange={(e) =>
+                    onStorageLocationChange({ ...storageLocation, folderName: e.target.value })
+                  }
+                />
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                {storageLocation.target === 'google-drive' && (
+                  <button type="button" style={btnStyle} onClick={handleGoogleSignIn}>
+                    {googleConnected ? '✓ Google Drive Connected' : 'Sign in with Google Drive'}
+                  </button>
+                )}
+                {!hasPasskey && (
+                  <button type="button" style={btnStyle} onClick={handleEnablePasskey}>
+                    Enable Passkey (1-Tap)
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Accordion 3: Private Custom Models */}
+          <button
+            type="button"
+            style={accHeadStyle}
+            onClick={() => setOpenSection(openSection === 'private' ? 'keys' : 'private')}
+          >
+            <span>Private Models ({registry.listPrivateModels().length})</span>
+            <span>{openSection === 'private' ? '▴' : '▾'}</span>
+          </button>
+          {openSection === 'private' && (
+            <div style={{ padding: '10px 4px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {registry.listPrivateModels().map((m) => (
+                <div key={m.id} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+                  <span>{m.label} ({m.provider})</span>
                   <button
                     type="button"
-                    style={{ border: 'none', background: 'transparent', cursor: 'pointer', padding: 0 }}
+                    style={btnStyle}
                     onClick={() => {
                       registry.deletePrivateModel(m.id);
                       refresh();
@@ -349,59 +495,37 @@ export const YantraVaultPanel: React.FC<YantraVaultPanelProps> = ({
                   >
                     ✕
                   </button>
-                )}
-              </span>
-            ))}
-          </div>
-
-          <button type="button" style={btnStyle} onClick={() => setShowAddModel((v) => !v)}>
-            {showAddModel ? '− Hide Add Model' : '+ Register Any New Model (LFM, JEV, etc.)'}
-          </button>
-
-          {showAddModel && (
-            <div style={{ marginTop: 10, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-              <input
-                style={inputStyle}
-                placeholder="Display Label (e.g. LFM 2.5)"
-                value={mLabel}
-                onChange={(e) => setMLabel(e.target.value)}
-              />
-              <input
-                style={inputStyle}
-                placeholder="Provider Name (e.g. lfm, jev)"
-                value={mProvider}
-                onChange={(e) => setMProvider(e.target.value)}
-              />
-              <select
-                style={inputStyle}
-                value={mProtocol}
-                onChange={(e) => {
-                  const p = e.target.value as ApiProtocol;
-                  setMProtocol(p);
-                  setMBaseUrl(PROTOCOL_DEFAULT_URLS[p]);
-                }}
-              >
-                <option value="openai-compatible">OpenAI-Compatible</option>
-                <option value="gemini">Google Gemini</option>
-                <option value="sarvam">Sarvam AI</option>
-                <option value="anthropic">Anthropic Claude</option>
-                <option value="local">Offline / Local</option>
-              </select>
-              <input
-                style={inputStyle}
-                placeholder="Model ID (e.g. lfm-2.5-70b)"
-                value={mModelId}
-                onChange={(e) => setMModelId(e.target.value)}
-              />
-              <input
-                style={{ ...inputStyle, gridColumn: '1 / -1' }}
-                placeholder="Base URL"
-                value={mBaseUrl}
-                onChange={(e) => setMBaseUrl(e.target.value)}
-              />
-              <button type="button" style={primaryBtnStyle} onClick={handleAddModel}>
-                Add to Private Registry
-              </button>
+                </div>
+              ))}
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                <input style={inputStyle} placeholder="Label" value={mLabel} onChange={(e) => setMLabel(e.target.value)} />
+                <input style={inputStyle} placeholder="Provider" value={mProvider} onChange={(e) => setMProvider(e.target.value)} />
+                <select
+                  style={inputStyle}
+                  value={mProtocol}
+                  onChange={(e) => {
+                    const p = e.target.value as ApiProtocol;
+                    setMProtocol(p);
+                    setMBaseUrl(PROTOCOL_DEFAULT_URLS[p]);
+                  }}
+                >
+                  <option value="openai-compatible">OpenAI-Compatible</option>
+                  <option value="gemini">Google Gemini</option>
+                  <option value="sarvam">Sarvam AI</option>
+                  <option value="anthropic">Anthropic Claude</option>
+                  <option value="local">Offline / Local</option>
+                </select>
+                <input style={inputStyle} placeholder="Model ID" value={mModelId} onChange={(e) => setMModelId(e.target.value)} />
+                <input
+                  style={{ ...inputStyle, gridColumn: '1 / -1' }}
+                  placeholder="Base URL"
+                  value={mBaseUrl}
+                  onChange={(e) => setMBaseUrl(e.target.value)}
+                />
+                <button type="button" style={{ ...primaryBtnStyle, gridColumn: '1 / -1' }} onClick={handleAddModel}>
+                  + Add Private Model
+                </button>
+              </div>
             </div>
           )}
         </>
