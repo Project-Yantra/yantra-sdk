@@ -37,17 +37,21 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   const [errorMsg, setErrorMsg] = useState<string>('');
 
   useEffect(() => {
-    auth.handleRedirectCallback().then((s) => {
-      if (s) {
-        setSession(s);
-        setStorageProvider(auth.getDefaultStorageProvider());
-      }
-    }).catch((err) => setErrorMsg(err.message));
+    auth.handleRedirectCallback()
+      .then((s: UserSession | null) => {
+        if (s) {
+          setSession(s);
+          setStorageProvider(auth.getDefaultStorageProvider());
+        }
+      })
+      .catch((err: unknown) => setErrorMsg((err as Error).message));
 
-    vaultManager.fetchGlobalCatalog().then((cat) => {
-      setCatalog(cat);
-      if (cat.labs.length > 0) setSelectedLabId(cat.labs[0].id);
-    }).catch((err) => setErrorMsg(err.message));
+    vaultManager.fetchGlobalCatalog()
+      .then((cat: GlobalModelCatalog) => {
+        setCatalog(cat);
+        if (cat.labs.length > 0) setSelectedLabId(cat.labs[0].id);
+      })
+      .catch((err: unknown) => setErrorMsg((err as Error).message));
   }, [auth, vaultManager]);
 
   const clearAlerts = () => {
