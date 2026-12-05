@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { YantraAuth } from '../auth/YantraAuth.js';
+import { YantraAuth } from '../auth/yantraAuth.js';
 import { VaultManager } from '../vault/VaultManager.js';
 import { GlobalModelCatalog, StorageProvider, UserSession, VaultRole } from '../types.js';
 
