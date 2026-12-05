@@ -1,237 +1,194 @@
 import { EncryptedPayload, YantraAuth } from '../auth/yantraAuth';
 import { StorageLocation, YantraStorage } from '../storage/yantraStorage';
 
-export type YantraProvider =
-  | 'sarvam'
-  | 'gemini'
-  | 'subq-savant'
-  | 'anthropic'
-  | 'openai'
-  | 'whisper-local'
-  | 'openai-compatible';
+export type ApiProtocol = 'openai-compatible' | 'gemini' | 'sarvam' | 'anthropic' | 'local';
 
-export type ModelCapability =
-  | 'transcription'
-  | 'reflection'
-  | 'synthesis'
-  | 'translation'
-  | 'chat';
-
-export interface CatalogModel {
+export interface RegistryModel {
   id: string;
   label: string;
-  provider: YantraProvider;
+  provider: string; // Free-form: "sarvam", "gemini", "subq", "anthropic", "openai", "lfm", "jev", etc.
+  protocol: ApiProtocol;
   modelId: string;
   baseUrl: string;
-  capabilities: ModelCapability[];
-  contextWindow?: number;
-  notes?: string;
   guardrails?: {
     store?: boolean;
     maxTokens?: number;
     temperature?: number;
   };
-  isCustom?: boolean;
+  isPrivate?: boolean;
 }
 
-export interface RegistryState {
-  version: 1;
-  /** 1 API key per provider */
-  providerKeys: Partial<Record<YantraProvider, string>>;
+export interface UserVaultState {
+  version: 2;
+  /** 1 API key per provider name (case-insensitive key stored lowercase) */
+  providerKeys: Record<string, string>;
   /** Optional per-model key override */
   modelKeyOverrides: Record<string, string>;
-  /** User-added custom models */
-  customModels: CatalogModel[];
-  /** Enabled model IDs per app & function: assignments["saar"]["01_shruti"] = ["sarvam-saaras-v4", "whisper-base"] */
+  /** User's private/unlisted models (LFM, JEV, custom endpoints, etc.) */
+  privateModels: RegistryModel[];
+  /** Per-app, per-function model assignments: assignments["saar"]["01_shruti"] = ["sarvam-saaras-v4", "gemini-4-hydrogen"] */
   assignments: Record<string, Record<string, string[]>>;
 }
 
-export const MASTER_MODEL_CATALOG: CatalogModel[] = [
-  // --- Sarvam AI ---
+/**
+ * Unencrypted, non-sensitive global starter catalog (no API keys, no capability cages).
+ * Any model here can be assigned to any function inside any app.
+ */
+export const GLOBAL_MODEL_CATALOG: RegistryModel[] = [
   {
     id: 'sarvam-saaras-v4',
-    label: 'Sarvam Saaras v4 (Indic / Hinglish STT)',
+    label: 'Sarvam Saaras v4',
     provider: 'sarvam',
+    protocol: 'sarvam',
     modelId: 'saaras:v4',
     baseUrl: 'https://api.sarvam.ai',
-    capabilities: ['transcription'],
-    notes: '22 Indian languages + Global English, codemix & keyterm prompting.',
   },
   {
     id: 'sarvam-105b',
-    label: 'Sarvam 105B (Flagship Reasoning)',
+    label: 'Sarvam 105B',
     provider: 'sarvam',
+    protocol: 'sarvam',
     modelId: 'sarvam-105b',
     baseUrl: 'https://api.sarvam.ai/v2',
-    capabilities: ['reflection', 'synthesis', 'chat'],
-    contextWindow: 128_000,
-  },
-  {
-    id: 'sarvam-105b-conv',
-    label: 'Sarvam 105B Conversations (Fast)',
-    provider: 'sarvam',
-    modelId: 'sarvam-105b-conversations',
-    baseUrl: 'https://api.sarvam.ai/v1',
-    capabilities: ['reflection', 'chat'],
-    contextWindow: 32_000,
   },
   {
     id: 'sarvam-translate',
-    label: 'Sarvam Translate (22 Indic Languages)',
+    label: 'Sarvam Translate',
     provider: 'sarvam',
+    protocol: 'sarvam',
     modelId: 'sarvam-translate:v1',
     baseUrl: 'https://api.sarvam.ai',
-    capabilities: ['translation'],
   },
-  {
-    id: 'sarvam-mayura',
-    label: 'Sarvam Mayura (Colloquial / Hinglish Translate)',
-    provider: 'sarvam',
-    modelId: 'mayura:v1',
-    baseUrl: 'https://api.sarvam.ai',
-    capabilities: ['translation'],
-  },
-
-  // --- Google Gemini ---
   {
     id: 'gemini-4-hydrogen',
-    label: 'Gemini 4 Hydrogen (Fast General)',
+    label: 'Gemini 4 Hydrogen',
     provider: 'gemini',
+    protocol: 'gemini',
     modelId: 'gemini-4-hydrogen',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    capabilities: ['transcription', 'reflection', 'synthesis', 'translation', 'chat'],
   },
   {
     id: 'gemini-4-neon',
-    label: 'Gemini 4 Neon (Deep Reasoning)',
+    label: 'Gemini 4 Neon',
     provider: 'gemini',
+    protocol: 'gemini',
     modelId: 'gemini-4-neon',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    capabilities: ['reflection', 'synthesis', 'chat'],
   },
   {
     id: 'gemini-4-carbon',
-    label: 'Gemini 4 Carbon (Flagship)',
+    label: 'Gemini 4 Carbon',
     provider: 'gemini',
+    protocol: 'gemini',
     modelId: 'gemini-4-carbon',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    capabilities: ['synthesis', 'chat'],
   },
-  {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash-Lite (Low-Cost High Speed)',
-    provider: 'gemini',
-    modelId: 'gemini-3.5-flash-lite',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    capabilities: ['transcription', 'reflection', 'translation', 'chat'],
-  },
-
-  // --- SubQ Savant (4M Context) ---
   {
     id: 'subq-savant-1.4',
-    label: 'SubQ Savant 1.4 (4M Context · Pinned)',
-    provider: 'subq-savant',
+    label: 'SubQ Savant 1.4 (4M Context)',
+    provider: 'subq',
+    protocol: 'openai-compatible',
     modelId: 'subq-savant-1.4',
     baseUrl: 'https://api.subq.ai/v1',
-    capabilities: ['synthesis', 'reflection', 'chat'],
-    contextWindow: 4_000_000,
     guardrails: { store: false, temperature: 0.3 },
   },
   {
-    id: 'subq-savant-latest',
-    label: 'SubQ Savant Latest (4M Context)',
-    provider: 'subq-savant',
-    modelId: 'subq-savant-latest',
-    baseUrl: 'https://api.subq.ai/v1',
-    capabilities: ['synthesis', 'reflection', 'chat'],
-    contextWindow: 4_000_000,
-    guardrails: { store: false, temperature: 0.3 },
+    id: 'claude-sonnet-4-6',
+    label: 'Anthropic Claude Sonnet 4.6',
+    provider: 'anthropic',
+    protocol: 'anthropic',
+    modelId: 'claude-sonnet-4-6',
+    baseUrl: 'https://api.anthropic.com/v1',
   },
-
-  // --- Offline Whisper ---
   {
-    id: 'whisper-base',
-    label: 'Whisper Base (Offline On-Device)',
-    provider: 'whisper-local',
+    id: 'openai-gpt-5-mini',
+    label: 'OpenAI GPT-5 Mini',
+    provider: 'openai',
+    protocol: 'openai-compatible',
+    modelId: 'gpt-5-mini',
+    baseUrl: 'https://api.openai.com/v1',
+  },
+  {
+    id: 'whisper-local-base',
+    label: 'Whisper Base (Offline)',
+    provider: 'local',
+    protocol: 'local',
     modelId: 'whisper-base',
     baseUrl: 'local://whisper',
-    capabilities: ['transcription'],
-  },
-  {
-    id: 'whisper-small',
-    label: 'Whisper Small (Offline Hinglish)',
-    provider: 'whisper-local',
-    modelId: 'whisper-small',
-    baseUrl: 'local://whisper',
-    capabilities: ['transcription'],
   },
 ];
 
-const REGISTRY_FILENAME = 'yantra-registry.enc.json';
+const VAULT_FILENAME = 'yantra-vault.enc.json';
 
 export class YantraRegistry {
-  private state: RegistryState = {
-    version: 1,
+  private vault: UserVaultState = {
+    version: 2,
     providerKeys: {},
     modelKeyOverrides: {},
-    customModels: [],
+    privateModels: [],
     assignments: {},
   };
 
-  /** Returns Master Catalog + user's custom models, optionally filtered by capability. */
-  listCatalog(capability?: ModelCapability): CatalogModel[] {
-    const all = [...MASTER_MODEL_CATALOG, ...this.state.customModels];
-    return capability ? all.filter((m) => m.capabilities.includes(capability)) : all;
+  /** Returns Global Catalog + User's Private Models merged together. */
+  listAllModels(): RegistryModel[] {
+    return [...GLOBAL_MODEL_CATALOG, ...this.vault.privateModels];
   }
 
-  getModel(id: string): CatalogModel | undefined {
-    return this.listCatalog().find((m) => m.id === id);
+  getModel(id: string): RegistryModel | undefined {
+    return this.listAllModels().find((m) => m.id === id);
   }
 
-  /** Set or clear the single API key for a provider. */
-  setProviderKey(provider: YantraProvider, apiKey: string): void {
-    if (apiKey.trim()) {
-      this.state.providerKeys[provider] = apiKey.trim();
-    } else {
-      delete this.state.providerKeys[provider];
+  /** Distinct provider names currently present across Global + Private models. */
+  listProviders(): string[] {
+    const set = new Set<string>();
+    for (const m of this.listAllModels()) {
+      if (m.protocol !== 'local') set.add(m.provider.toLowerCase());
     }
+    return Array.from(set);
   }
 
-  getProviderKey(provider: YantraProvider): string {
-    return this.state.providerKeys[provider] || '';
+  setProviderKey(provider: string, apiKey: string): void {
+    const k = provider.trim().toLowerCase();
+    if (!k) return;
+    if (apiKey.trim()) this.vault.providerKeys[k] = apiKey.trim();
+    else delete this.vault.providerKeys[k];
   }
 
-  /** Resolve the effective API key for a specific model (override -> provider key). */
-  resolveApiKey(model: CatalogModel): string {
-    return (this.state.modelKeyOverrides[model.id] || this.state.providerKeys[model.provider] || '').trim();
+  getProviderKey(provider: string): string {
+    return this.vault.providerKeys[provider.trim().toLowerCase()] || '';
   }
 
-  setModelKeyOverride(modelId: string, apiKey: string): void {
-    if (apiKey.trim()) this.state.modelKeyOverrides[modelId] = apiKey.trim();
-    else delete this.state.modelKeyOverrides[modelId];
+  resolveApiKey(model: RegistryModel): string {
+    return (
+      this.vault.modelKeyOverrides[model.id] ||
+      this.vault.providerKeys[model.provider.trim().toLowerCase()] ||
+      ''
+    ).trim();
   }
 
-  /** CRUD for user-added custom models */
-  upsertCustomModel(model: CatalogModel): void {
-    const entry: CatalogModel = { ...model, isCustom: true };
-    const idx = this.state.customModels.findIndex((m) => m.id === entry.id);
-    if (idx >= 0) this.state.customModels[idx] = entry;
-    else this.state.customModels.push(entry);
+  upsertPrivateModel(model: Omit<RegistryModel, 'isPrivate'>): void {
+    const entry: RegistryModel = {
+      ...model,
+      provider: model.provider.trim().toLowerCase(),
+      isPrivate: true,
+    };
+    const idx = this.vault.privateModels.findIndex((m) => m.id === entry.id);
+    if (idx >= 0) this.vault.privateModels[idx] = entry;
+    else this.vault.privateModels.push(entry);
   }
 
-  deleteCustomModel(id: string): void {
-    this.state.customModels = this.state.customModels.filter((m) => m.id !== id);
-    for (const app of Object.keys(this.state.assignments)) {
-      for (const fn of Object.keys(this.state.assignments[app])) {
-        this.state.assignments[app][fn] = this.state.assignments[app][fn].filter((mId) => mId !== id);
+  deletePrivateModel(id: string): void {
+    this.vault.privateModels = this.vault.privateModels.filter((m) => m.id !== id);
+    for (const app of Object.keys(this.vault.assignments)) {
+      for (const fn of Object.keys(this.vault.assignments[app])) {
+        this.vault.assignments[app][fn] = this.vault.assignments[app][fn].filter((mId) => mId !== id);
       }
     }
   }
 
-  /** Multi-model assignment per app & function (e.g. Saar -> 01_shruti -> [Sarvam, Gemini, Whisper]) */
   setFunctionModels(appId: string, fnId: string, modelIds: string[]): void {
-    if (!this.state.assignments[appId]) this.state.assignments[appId] = {};
-    this.state.assignments[appId][fnId] = Array.from(new Set(modelIds));
+    if (!this.vault.assignments[appId]) this.vault.assignments[appId] = {};
+    this.vault.assignments[appId][fnId] = Array.from(new Set(modelIds));
   }
 
   toggleFunctionModel(appId: string, fnId: string, modelId: string): void {
@@ -243,32 +200,35 @@ export class YantraRegistry {
   }
 
   getFunctionModelIds(appId: string, fnId: string): string[] {
-    return this.state.assignments[appId]?.[fnId] || [];
+    return this.vault.assignments[appId]?.[fnId] || [];
   }
 
-  getFunctionModels(appId: string, fnId: string): CatalogModel[] {
+  getFunctionModels(appId: string, fnId: string): RegistryModel[] {
     return this.getFunctionModelIds(appId, fnId)
       .map((id) => this.getModel(id))
-      .filter((m): m is CatalogModel => Boolean(m));
+      .filter((m): m is RegistryModel => Boolean(m));
   }
 
-  /** Encrypts and saves the entire registry to Local / Google Drive / OneDrive. */
+  async hasExistingVault(storage: YantraStorage, loc: StorageLocation): Promise<boolean> {
+    const raw = await storage.readText(loc, VAULT_FILENAME);
+    return Boolean(raw);
+  }
+
   async saveEncrypted(auth: YantraAuth, storage: YantraStorage, loc: StorageLocation): Promise<void> {
-    const encrypted = await auth.encryptJson(this.state);
-    await storage.saveText(loc, REGISTRY_FILENAME, JSON.stringify(encrypted));
+    const encrypted = await auth.encryptJson(this.vault);
+    await storage.saveText(loc, VAULT_FILENAME, JSON.stringify(encrypted));
   }
 
-  /** Loads and decrypts the registry from Local / Google Drive / OneDrive. */
   async loadEncrypted(
     auth: YantraAuth,
     storage: YantraStorage,
     loc: StorageLocation,
     passwordIfLocked?: string
   ): Promise<boolean> {
-    const raw = await storage.readText(loc, REGISTRY_FILENAME);
+    const raw = await storage.readText(loc, VAULT_FILENAME);
     if (!raw) return false;
     const payload = JSON.parse(raw) as EncryptedPayload;
-    this.state = await auth.decryptJson<RegistryState>(payload, passwordIfLocked);
+    this.vault = await auth.decryptJson<UserVaultState>(payload, passwordIfLocked);
     return true;
   }
 }
