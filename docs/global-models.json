@@ -1,1 +1,10 @@
-[]
+[
+  {
+    "id": "aizasydsmnvi-baxadwr3d58qlnpsk2wmacwtjk-hydrogen",
+    "label": "Gemini",
+    "provider": "aizasydsmnvi-baxadwr3d58qlnpsk2wmacwtjk",
+    "protocol": "gemini",
+    "modelId": "Hydrogen",
+    "baseUrl": "https://generativelanguage.googleapis.com/v1beta"
+  }
+]
