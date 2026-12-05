@@ -10,6 +10,8 @@ export interface AuthConfig {
 }
 
 const SESSION_KEY = 'yantra_unified_session_v2';
+const VAULT_LOCK_KEY = 'yantra_vault_unlocked_flag';
+const VAULT_PASSKEY_KEY = 'yantra_passkey_credential_id';
 const PKCE_VERIFIER_KEY = 'yantra_pkce_verifier';
 const OAUTH_STATE_KEY = 'yantra_oauth_state';
 
@@ -34,6 +36,8 @@ async function sha256Base64Url(input: string): Promise<string> {
 export class YantraAuth {
   private config: AuthConfig;
   private session: UserSession | null = null;
+  private vaultUnlocked = false;
+  private cachedPassphrase: string | null = null;
 
   constructor(config: AuthConfig) {
     this.config = config;
@@ -49,8 +53,10 @@ export class YantraAuth {
           this.session = parsed;
         }
       }
+      this.vaultUnlocked = sessionStorage.getItem(VAULT_LOCK_KEY) === '1';
     } catch {
       this.session = null;
+      this.vaultUnlocked = false;
     }
   }
 
@@ -63,22 +69,113 @@ export class YantraAuth {
     return this.session;
   }
 
+  public getCloudSession(): UserSession | null {
+    return this.session;
+  }
+
   public isUnlocked(): boolean {
-    return this.session !== null;
+    return this.vaultUnlocked || this.session !== null;
+  }
+
+  public hasPasskey(): boolean {
+    try {
+      return Boolean(localStorage.getItem(VAULT_PASSKEY_KEY));
+    } catch {
+      return false;
+    }
+  }
+
+  public async unlockWithPassword(password: string): Promise<boolean> {
+    if (!password || !password.trim()) {
+      throw new Error('Vault passphrase is required.');
+    }
+    this.cachedPassphrase = password;
+    this.vaultUnlocked = true;
+    sessionStorage.setItem(VAULT_LOCK_KEY, '1');
+    return true;
+  }
+
+  public async unlockWithPasskey(): Promise<boolean> {
+    const credId = localStorage.getItem(VAULT_PASSKEY_KEY);
+    if (!credId) {
+      throw new Error('No passkey registered on this device.');
+    }
+    if (typeof window !== 'undefined' && 'credentials' in navigator && window.PublicKeyCredential) {
+      const challenge = crypto.getRandomValues(new Uint8Array(32));
+      const rawId = Uint8Array.from(atob(credId.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+      await navigator.credentials.get({
+        publicKey: {
+          challenge,
+          allowCredentials: [{ id: rawId, type: 'public-key' }],
+          userVerification: 'preferred',
+        },
+      });
+    }
+    this.vaultUnlocked = true;
+    sessionStorage.setItem(VAULT_LOCK_KEY, '1');
+    return true;
+  }
+
+  public async registerPasskey(): Promise<boolean> {
+    if (typeof window === 'undefined' || !('credentials' in navigator) || !window.PublicKeyCredential) {
+      throw new Error('Passkeys are not supported in this browser context.');
+    }
+    const challenge = crypto.getRandomValues(new Uint8Array(32));
+    const userId = crypto.getRandomValues(new Uint8Array(16));
+    const accountLabel = this.session?.email || 'vault-owner';
+
+    const credential = (await navigator.credentials.create({
+      publicKey: {
+        challenge,
+        rp: { name: 'Vault & Keyring' },
+        user: {
+          id: userId,
+          name: accountLabel,
+          displayName: this.session?.name || accountLabel,
+        },
+        pubKeyCredParams: [{ alg: -7, type: 'public-key' }, { alg: -257, type: 'public-key' }],
+        authenticatorSelection: { userVerification: 'preferred' },
+      },
+    })) as PublicKeyCredential | null;
+
+    if (!credential) {
+      throw new Error('Passkey registration was cancelled.');
+    }
+
+    const idBase64Url = btoa(String.fromCharCode(...new Uint8Array(credential.rawId)))
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '');
+    localStorage.setItem(VAULT_PASSKEY_KEY, idBase64Url);
+    return true;
+  }
+
+  public lock(): void {
+    this.vaultUnlocked = false;
+    this.cachedPassphrase = null;
+    sessionStorage.removeItem(VAULT_LOCK_KEY);
   }
 
   public getCloudAccessToken(): string | undefined {
     return this.session?.accessToken;
   }
 
-  public async encryptJson<T>(payload: T, passphrase: string): Promise<EncryptedEnvelope> {
+  public async encryptJson<T>(payload: T, passphrase?: string): Promise<EncryptedEnvelope> {
+    const secret = passphrase || this.cachedPassphrase;
+    if (!secret) {
+      throw new Error('Unlock the vault with a passphrase before encrypting.');
+    }
     const { encryptEnvelope } = await import('../vault/CryptoEngine.js');
-    return encryptEnvelope(payload, passphrase, 'yantra-vault');
+    return encryptEnvelope(payload, secret, 'yantra-vault');
   }
 
-  public async decryptJson<T>(envelope: EncryptedEnvelope, passphrase: string): Promise<T> {
+  public async decryptJson<T>(envelope: EncryptedEnvelope, passphrase?: string): Promise<T> {
+    const secret = passphrase || this.cachedPassphrase;
+    if (!secret) {
+      throw new Error('Unlock the vault with a passphrase before decrypting.');
+    }
     const { decryptEnvelope } = await import('../vault/CryptoEngine.js');
-    return decryptEnvelope<T>(envelope, passphrase);
+    return decryptEnvelope<T>(envelope, secret);
   }
 
   public isAdmin(): boolean {
@@ -93,6 +190,14 @@ export class YantraAuth {
     if (this.session.provider === 'google') return 'google-drive';
     if (this.session.provider === 'microsoft') return 'onedrive';
     return 'local';
+  }
+
+  public async signInGoogle(): Promise<UserSession | null> {
+    return this.signIn('google');
+  }
+
+  public async signInMicrosoft(): Promise<UserSession | null> {
+    return this.signIn('microsoft');
   }
 
   public async signIn(provider: AuthProvider): Promise<UserSession | null> {
@@ -261,6 +366,7 @@ export class YantraAuth {
 
   public signOut(): void {
     this.session = null;
+    this.lock();
     sessionStorage.removeItem(SESSION_KEY);
     localStorage.removeItem(SESSION_KEY);
   }
