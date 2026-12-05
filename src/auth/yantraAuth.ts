@@ -15,8 +15,12 @@ const VAULT_PASSKEY_KEY = 'yantra_passkey_credential_id';
 const PKCE_VERIFIER_KEY = 'yantra_pkce_verifier';
 const OAUTH_STATE_KEY = 'yantra_oauth_state';
 
+function allocBytes(length: number): Uint8Array<ArrayBuffer> {
+  return new Uint8Array(new ArrayBuffer(length));
+}
+
 function randomBase64Url(byteLength = 32): string {
-  const bytes = new Uint8Array(byteLength);
+  const bytes = allocBytes(byteLength);
   crypto.getRandomValues(bytes);
   return btoa(String.fromCharCode(...bytes))
     .replace(/\+/g, '-')
@@ -65,11 +69,11 @@ export class YantraAuth {
     sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
   }
 
-  public getCloudSession(_provider?: unknown): UserSession | null {
+  public getSession(): UserSession | null {
     return this.session;
   }
 
-  public getCloudSession(): UserSession | null {
+  public getCloudSession(_provider?: unknown): UserSession | null {
     return this.session;
   }
 
@@ -101,7 +105,8 @@ export class YantraAuth {
       throw new Error('No passkey registered on this device.');
     }
     if (typeof window !== 'undefined' && 'credentials' in navigator && window.PublicKeyCredential) {
-      const challenge = crypto.getRandomValues(new Uint8Array(32));
+      const challenge = allocBytes(32);
+      crypto.getRandomValues(challenge);
       const rawId = Uint8Array.from(atob(credId.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
       await navigator.credentials.get({
         publicKey: {
@@ -135,7 +140,10 @@ export class YantraAuth {
           name: accountLabel,
           displayName: this.session?.name || accountLabel,
         },
-        pubKeyCredParams: [{ alg: -7, type: 'public-key' }, { alg: -257, type: 'public-key' }],
+        pubKeyCredParams: [
+          { alg: -7, type: 'public-key' },
+          { alg: -257, type: 'public-key' },
+        ],
         authenticatorSelection: { userVerification: 'preferred' },
       },
     })) as PublicKeyCredential | null;
@@ -150,7 +158,6 @@ export class YantraAuth {
       .replace(/=+$/, '');
     localStorage.setItem(VAULT_PASSKEY_KEY, idBase64Url);
     return true;
-  };
   }
 
   public lock(): void {
@@ -343,34 +350,4 @@ export class YantraAuth {
           redirect_uri: redirectUri,
         }),
       });
-      const tokens = await tokenRes.json();
-      if (!tokens.access_token) throw new Error('Microsoft token exchange failed.');
-
-      const userRes = await fetch('https://graph.microsoft.com/v1.0/me', {
-        headers: { Authorization: `Bearer ${tokens.access_token}` },
-      });
-      const profile = await userRes.json();
-      const email = profile.mail || profile.userPrincipalName;
-      const session: UserSession = {
-        id: profile.id,
-        email,
-        name: profile.displayName || email,
-        provider: 'microsoft',
-        accessToken: tokens.access_token,
-        expiresAt: Date.now() + (tokens.expires_in || 3600) * 1000,
-        isAdmin: this.config.adminEmails.map((e) => e.toLowerCase()).includes(email.toLowerCase()),
-      };
-      this.persistSession(session);
-      return session;
-    }
-
-    return this.session;
-  }
-
-  public signOut(): void {
-    this.session = null;
-    this.lock();
-    sessionStorage.removeItem(SESSION_KEY);
-    localStorage.removeItem(SESSION_KEY);
-  }
-}
+      const tokens
