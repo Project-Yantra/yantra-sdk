@@ -3,18 +3,22 @@ import { EncryptedEnvelope } from '../types.js';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+function allocBytes(length: number): Uint8Array<ArrayBuffer> {
+  return new Uint8Array(new ArrayBuffer(length));
+}
+
 function toBase64(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes));
 }
 
-function fromBase64(b64: string): Uint8Array {
+function fromBase64(b64: string): Uint8Array<ArrayBuffer> {
   const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
+  const out = allocBytes(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
 
-async function deriveAesKey(passphrase: string, salt: Uint8Array): Promise<CryptoKey> {
+async function deriveAesKey(passphrase: string, salt: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
   const keyMaterial = await crypto.subtle.importKey(
     'raw',
     encoder.encode(passphrase),
@@ -41,8 +45,11 @@ export async function encryptEnvelope<T>(
   passphrase: string,
   format: 'yantra-vault' | 'yantra-invite'
 ): Promise<EncryptedEnvelope> {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const salt = allocBytes(16);
+  crypto.getRandomValues(salt);
+  const iv = allocBytes(12);
+  crypto.getRandomValues(iv);
+
   const key = await deriveAesKey(passphrase, salt);
   const encrypted = await crypto.subtle.encrypt(
     { name: 'AES-GCM', iv },
