@@ -225,6 +225,16 @@ export class YantraAuth {
    * Browser-native Google Drive OAuth sign-in (Personal Gmail & Google Workspace).
    */
   async signInGoogle(): Promise<CloudSession> {
+    const isCapacitorWebView =
+      typeof window !== 'undefined' &&
+      (window.location.origin === 'https://localhost' ||
+        window.location.protocol === 'capacitor:');
+    if (isCapacitorWebView) {
+      throw new Error(
+        'Google blocks OAuth inside Android WebViews. Sign in via the PWA (https://project-sutra.github.io/Ekam/) or use Local Device storage in the APK until native Google Sign-In is linked.'
+      );
+    }
+
     const clientId = this.config.googleClientId;
     if (!clientId) throw new Error('Google Client ID is not configured.');
     await loadGoogleGsiScript();
