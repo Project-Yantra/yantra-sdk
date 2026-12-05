@@ -1,5 +1,5 @@
 import { ExportFormat, OpenSaveOptions, StorageProvider } from '../types.js';
-import { YantraAuth } from '../auth/YantraAuth.js';
+import { YantraAuth } from '../auth/yantraAuth.js';
 
 const MIME_MAP: Record<ExportFormat, string> = {
   m4a: 'audio/mp4',
