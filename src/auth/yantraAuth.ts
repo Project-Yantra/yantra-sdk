@@ -1,9 +1,11 @@
 export type CloudAuthProvider = 'google' | 'microsoft';
 
+export const DEFAULT_YANTRA_GOOGLE_CLIENT_ID =
+  '1033587747161-qlfa1n06m5pid7br2qf8lqlet0rnb1m6.apps.googleusercontent.com';
+
 export interface CloudAuthConfig {
   googleClientId?: string;
   microsoftClientId?: string;
-  redirectUri?: string;
 }
 
 export interface CloudSession {
@@ -20,7 +22,7 @@ export interface EncryptedPayload {
   ciphertext: string;
 }
 
-export interface PasskeyBinding {
+interface PasskeyBinding {
   credentialId: string;
   prfSalt: string;
   wrappedKey: EncryptedPayload;
@@ -42,13 +44,7 @@ function fromBase64(b64: string): Uint8Array {
 }
 
 async function deriveKeyFromSecret(secretBytes: Uint8Array, salt: Uint8Array): Promise<CryptoKey> {
-  const baseKey = await crypto.subtle.importKey(
-    'raw',
-    secretBytes as BufferSource,
-    'PBKDF2',
-    false,
-    ['deriveKey']
-  );
+  const baseKey = await crypto.subtle.importKey('raw', secretBytes as BufferSource, 'PBKDF2', false, ['deriveKey']);
   return crypto.subtle.deriveKey(
     { name: 'PBKDF2', salt: salt as BufferSource, iterations: 210_000, hash: 'SHA-256' },
     baseKey,
@@ -58,6 +54,28 @@ async function deriveKeyFromSecret(secretBytes: Uint8Array, salt: Uint8Array): P
   );
 }
 
+function loadGoogleGsiScript(): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if ((window as unknown as { google?: { accounts?: unknown } }).google?.accounts) {
+      resolve();
+      return;
+    }
+    const existing = document.querySelector('script[src="https://accounts.google.com/gsi/client"]');
+    if (existing) {
+      existing.addEventListener('load', () => resolve());
+      existing.addEventListener('error', () => reject(new Error('Failed to load Google Sign-In script.')));
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error('Failed to load Google Sign-In script.'));
+    document.head.appendChild(script);
+  });
+}
+
 export class YantraAuth {
   private sessionKey: CryptoKey | null = null;
   private sessionSalt: Uint8Array | null = null;
@@ -65,7 +83,10 @@ export class YantraAuth {
   private config: CloudAuthConfig;
 
   constructor(config: CloudAuthConfig = {}) {
-    this.config = config;
+    this.config = {
+      googleClientId: config.googleClientId || DEFAULT_YANTRA_GOOGLE_CLIENT_ID,
+      microsoftClientId: config.microsoftClientId,
+    };
   }
 
   isUnlocked(): boolean {
@@ -77,9 +98,6 @@ export class YantraAuth {
     this.sessionSalt = null;
   }
 
-  /**
-   * Unlock session using Master Password. Derives the AES-256-GCM key in memory.
-   */
   async unlockWithPassword(password: string, existingSaltB64?: string): Promise<void> {
     if (!password.trim()) throw new Error('Master password is required.');
     const salt = existingSaltB64 ? fromBase64(existingSaltB64) : crypto.getRandomValues(new Uint8Array(16));
@@ -88,12 +106,9 @@ export class YantraAuth {
     this.sessionSalt = salt;
   }
 
-  /**
-   * Encrypt any JSON-serializable object using the active session key.
-   */
   async encryptJson<T>(data: T): Promise<EncryptedPayload> {
     if (!this.sessionKey || !this.sessionSalt) {
-      throw new Error('YantraAuth is locked. Unlock with Master Password or Passkey first.');
+      throw new Error('YantraAuth is locked. Unlock first.');
     }
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const plaintext = new TextEncoder().encode(JSON.stringify(data));
@@ -110,52 +125,34 @@ export class YantraAuth {
     };
   }
 
-  /**
-   * Decrypt an EncryptedPayload using the active session key (or password if locked).
-   */
   async decryptJson<T>(payload: EncryptedPayload, passwordIfLocked?: string): Promise<T> {
     if (!this.sessionKey) {
       if (!passwordIfLocked) throw new Error('YantraAuth is locked.');
       await this.unlockWithPassword(passwordIfLocked, payload.salt);
     }
-    const iv = fromBase64(payload.iv);
-    const cipher = fromBase64(payload.ciphertext);
     const plainBuf = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: iv as BufferSource },
+      { name: 'AES-GCM', iv: fromBase64(payload.iv) as BufferSource },
       this.sessionKey!,
-      cipher as BufferSource
+      fromBase64(payload.ciphertext) as BufferSource
     );
     return JSON.parse(new TextDecoder().decode(plainBuf)) as T;
   }
 
-  /**
-   * Checks if this device has a Passkey registered for 1-tap biometric unlock.
-   */
   hasPasskey(): boolean {
     return typeof localStorage !== 'undefined' && Boolean(localStorage.getItem(PASSKEY_STORE_KEY));
   }
 
-  /**
-   * Registers a device Passkey (WebAuthn PRF) to wrap the active session key for 1-tap unlock.
-   */
   async registerPasskey(userName = 'Yantra User'): Promise<boolean> {
-    if (!this.sessionKey || !this.sessionSalt) {
-      throw new Error('Unlock with Master Password before enabling Passkey.');
-    }
+    if (!this.sessionKey || !this.sessionSalt) throw new Error('Unlock with Master Password first.');
     if (typeof navigator === 'undefined' || !navigator.credentials) {
-      throw new Error('WebAuthn Passkeys are not supported in this browser.');
+      throw new Error('Passkeys are not supported in this browser.');
     }
-
     const prfSalt = crypto.getRandomValues(new Uint8Array(32));
     const cred = (await navigator.credentials.create({
       publicKey: {
         challenge: crypto.getRandomValues(new Uint8Array(32)),
         rp: { name: 'Yantra Vault' },
-        user: {
-          id: crypto.getRandomValues(new Uint8Array(16)),
-          name: userName,
-          displayName: userName,
-        },
+        user: { id: crypto.getRandomValues(new Uint8Array(16)), name: userName, displayName: userName },
         pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
         authenticatorSelection: { userVerification: 'required', residentKey: 'preferred' },
         extensions: { prf: { eval: { first: prfSalt } } } as AuthenticationExtensionsClientInputs,
@@ -165,9 +162,7 @@ export class YantraAuth {
     if (!cred) return false;
     const ext = cred.getClientExtensionResults() as { prf?: { results?: { first?: ArrayBuffer } } };
     const prfOutput = ext?.prf?.results?.first;
-    if (!prfOutput) {
-      throw new Error('This browser/device does not support WebAuthn PRF encryption. Use Master Password.');
-    }
+    if (!prfOutput) throw new Error('This device does not support Passkey PRF encryption. Use Master Password.');
 
     const rawSessionKey = new Uint8Array(await crypto.subtle.exportKey('raw', this.sessionKey));
     const wrapKey = await deriveKeyFromSecret(new Uint8Array(prfOutput), prfSalt);
@@ -192,9 +187,6 @@ export class YantraAuth {
     return true;
   }
 
-  /**
-   * 1-tap biometric unlock using the registered Passkey.
-   */
   async unlockWithPasskey(): Promise<boolean> {
     const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(PASSKEY_STORE_KEY) : null;
     if (!raw) throw new Error('No Passkey registered on this device.');
@@ -213,7 +205,7 @@ export class YantraAuth {
     if (!assertion) return false;
     const ext = assertion.getClientExtensionResults() as { prf?: { results?: { first?: ArrayBuffer } } };
     const prfOutput = ext?.prf?.results?.first;
-    if (!prfOutput) throw new Error('Passkey PRF output unavailable. Use Master Password.');
+    if (!prfOutput) throw new Error('Passkey PRF unavailable. Use Master Password.');
 
     const wrapKey = await deriveKeyFromSecret(new Uint8Array(prfOutput), prfSalt);
     const rawKeyBuf = await crypto.subtle.decrypt(
@@ -221,21 +213,58 @@ export class YantraAuth {
       wrapKey,
       fromBase64(binding.wrappedKey.ciphertext) as BufferSource
     );
-
-    this.sessionKey = await crypto.subtle.importKey(
-      'raw',
-      rawKeyBuf,
-      { name: 'AES-GCM', length: 256 },
-      true,
-      ['encrypt', 'decrypt']
-    );
+    this.sessionKey = await crypto.subtle.importKey('raw', rawKeyBuf, { name: 'AES-GCM', length: 256 }, true, [
+      'encrypt',
+      'decrypt',
+    ]);
     this.sessionSalt = fromBase64(binding.wrappedKey.salt);
     return true;
   }
 
   /**
-   * Store a cloud OAuth access token (from Google Identity Services or MSAL / PKCE popup).
+   * Browser-native Google Drive OAuth sign-in (Personal Gmail & Google Workspace).
    */
+  async signInGoogle(): Promise<CloudSession> {
+    const clientId = this.config.googleClientId;
+    if (!clientId) throw new Error('Google Client ID is not configured.');
+    await loadGoogleGsiScript();
+
+    return new Promise((resolve, reject) => {
+      const g = (window as unknown as {
+        google: {
+          accounts: {
+            oauth2: {
+              initTokenClient: (cfg: {
+                client_id: string;
+                scope: string;
+                callback: (resp: { access_token?: string; expires_in?: number; error?: string }) => void;
+              }) => { requestAccessToken: (opts?: { prompt?: string }) => void };
+            };
+          };
+        };
+      }).google;
+
+      const tokenClient = g.accounts.oauth2.initTokenClient({
+        client_id: clientId,
+        scope: 'https://www.googleapis.com/auth/drive.file',
+        callback: (resp) => {
+          if (resp.error || !resp.access_token) {
+            reject(new Error(resp.error || 'Google sign-in cancelled.'));
+            return;
+          }
+          const session: CloudSession = {
+            provider: 'google',
+            accessToken: resp.access_token,
+            expiresAt: Date.now() + (resp.expires_in || 3500) * 1000,
+          };
+          this.cloudSessions.google = session;
+          resolve(session);
+        },
+      });
+      tokenClient.requestAccessToken({ prompt: '' });
+    });
+  }
+
   setCloudSession(session: CloudSession): void {
     this.cloudSessions[session.provider] = session;
   }
@@ -250,7 +279,7 @@ export class YantraAuth {
     return this.getCloudSession(provider)?.accessToken;
   }
 
-  getCloudConfig(): CloudAuthConfig {
-    return this.config;
+  signOutCloud(provider: CloudAuthProvider): void {
+    delete this.cloudSessions[provider];
   }
 }
