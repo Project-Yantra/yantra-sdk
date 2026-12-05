@@ -97,3 +97,5 @@ export interface OpenSaveOptions {
   suggestedFileName?: string;
   folderId?: string;
 }
+
+export type EncryptedPayload = EncryptedEnvelope;
