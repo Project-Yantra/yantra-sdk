@@ -6,5 +6,13 @@
     "protocol": "gemini",
     "modelId": "Hydrogen",
     "baseUrl": "https://generativelanguage.googleapis.com/v1beta"
+  },
+  {
+    "id": "sk-pyjkmqja-dbmznphul1un8sctdqexjcoq-saarika",
+    "label": "Saarika",
+    "provider": "sk_pyjkmqja_dbmznphul1un8sctdqexjcoq",
+    "protocol": "sarvam",
+    "modelId": "Saarika",
+    "baseUrl": "https://api.sarvam.ai"
   }
 ]
