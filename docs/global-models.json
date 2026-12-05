@@ -1,18 +1,66 @@
-[
-  {
-    "id": "aizasydsmnvi-baxadwr3d58qlnpsk2wmacwtjk-hydrogen",
-    "label": "Gemini",
-    "provider": "aizasydsmnvi-baxadwr3d58qlnpsk2wmacwtjk",
-    "protocol": "gemini",
-    "modelId": "Hydrogen",
-    "baseUrl": "https://generativelanguage.googleapis.com/v1beta"
-  },
-  {
-    "id": "sk-pyjkmqja-dbmznphul1un8sctdqexjcoq-saarika",
-    "label": "Saarika",
-    "provider": "sk_pyjkmqja_dbmznphul1un8sctdqexjcoq",
-    "protocol": "sarvam",
-    "modelId": "Saarika",
-    "baseUrl": "https://api.sarvam.ai"
-  }
-]
+{
+  "version": "2.0.0",
+  "updatedAt": "2026-12-05T17:30:00.000Z",
+  "labs": [
+    {
+      "id": "google",
+      "name": "Google DeepMind / Gemini",
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+      "protocol": "google-gemini",
+      "models": [
+        { "id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro", "size": "Large", "tier": "high", "capabilities": ["chat", "audio", "vision", "reasoning"], "enabled": true },
+        { "id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash", "size": "Medium", "tier": "medium", "capabilities": ["chat", "audio", "vision"], "enabled": true },
+        { "id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash-Lite", "size": "Compact", "tier": "low", "capabilities": ["chat", "audio"], "enabled": true }
+      ]
+    },
+    {
+      "id": "sarvam",
+      "name": "Sarvam AI",
+      "baseUrl": "https://api.sarvam.ai",
+      "protocol": "sarvam",
+      "models": [
+        { "id": "saaras:v2", "label": "Saaras v2 (Indic Speech-to-Text)", "size": "Medium", "tier": "high", "capabilities": ["audio", "transcription"], "enabled": true },
+        { "id": "sarvam-m", "label": "Sarvam-M (Multilingual Reasoning)", "size": "Medium", "tier": "medium", "capabilities": ["chat", "reasoning"], "enabled": true }
+      ]
+    },
+    {
+      "id": "anthropic",
+      "name": "Anthropic",
+      "baseUrl": "https://api.anthropic.com/v1",
+      "protocol": "anthropic",
+      "models": [
+        { "id": "claude-opus-4-1", "label": "Claude Opus", "size": "Large", "tier": "high", "capabilities": ["chat", "vision", "reasoning"], "enabled": true },
+        { "id": "claude-sonnet-4-5", "label": "Claude Sonnet", "size": "Medium", "tier": "medium", "capabilities": ["chat", "vision", "reasoning"], "enabled": true }
+      ]
+    },
+    {
+      "id": "openai",
+      "name": "OpenAI",
+      "baseUrl": "https://api.openai.com/v1",
+      "protocol": "openai-compatible",
+      "models": [
+        { "id": "gpt-5.1", "label": "GPT-5.1", "size": "Large", "tier": "high", "capabilities": ["chat", "vision", "reasoning"], "enabled": true },
+        { "id": "whisper-1", "label": "Whisper v3", "size": "Medium", "tier": "medium", "capabilities": ["audio", "transcription"], "enabled": true }
+      ]
+    },
+    {
+      "id": "groq",
+      "name": "Groq",
+      "baseUrl": "https://api.groq.com/openai/v1",
+      "protocol": "openai-compatible",
+      "models": [
+        { "id": "llama-4-maverick-17b", "label": "Llama 4 Maverick", "size": "Large", "tier": "medium", "capabilities": ["chat", "vision"], "enabled": true },
+        { "id": "whisper-large-v3-turbo", "label": "Whisper Large v3 Turbo", "size": "Medium", "tier": "low", "capabilities": ["audio", "transcription"], "enabled": true }
+      ]
+    },
+    {
+      "id": "mistral",
+      "name": "Mistral AI",
+      "baseUrl": "https://api.mistral.ai/v1",
+      "protocol": "openai-compatible",
+      "models": [
+        { "id": "mistral-large-latest", "label": "Mistral Large", "size": "Large", "tier": "high", "capabilities": ["chat", "reasoning"], "enabled": true }
+      ]
+    }
+  ]
+}
