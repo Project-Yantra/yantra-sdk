@@ -6,7 +6,7 @@ export type ApiProtocol = 'openai-compatible' | 'gemini' | 'sarvam' | 'anthropic
 export interface RegistryModel {
   id: string;
   label: string;
-  provider: string; // Free-form: "sarvam", "gemini", "subq", "anthropic", "openai", "lfm", "jev", etc.
+  provider: string;
   protocol: ApiProtocol;
   modelId: string;
   baseUrl: string;
@@ -18,109 +18,28 @@ export interface RegistryModel {
   isPrivate?: boolean;
 }
 
+export interface UserProfile {
+  displayName: string;
+  createdAt: string;
+}
+
 export interface UserVaultState {
   version: 2;
-  /** 1 API key per provider name (case-insensitive key stored lowercase) */
+  profile?: UserProfile;
   providerKeys: Record<string, string>;
-  /** Optional per-model key override */
   modelKeyOverrides: Record<string, string>;
-  /** User's private/unlisted models (LFM, JEV, custom endpoints, etc.) */
   privateModels: RegistryModel[];
-  /** Per-app, per-function model assignments: assignments["saar"]["01_shruti"] = ["sarvam-saaras-v4", "gemini-4-hydrogen"] */
   assignments: Record<string, Record<string, string[]>>;
 }
 
-/**
- * Unencrypted, non-sensitive global starter catalog (no API keys, no capability cages).
- * Any model here can be assigned to any function inside any app.
- */
-export const GLOBAL_MODEL_CATALOG: RegistryModel[] = [
-  {
-    id: 'sarvam-saaras-v4',
-    label: 'Sarvam Saaras v4',
-    provider: 'sarvam',
-    protocol: 'sarvam',
-    modelId: 'saaras:v4',
-    baseUrl: 'https://api.sarvam.ai',
-  },
-  {
-    id: 'sarvam-105b',
-    label: 'Sarvam 105B',
-    provider: 'sarvam',
-    protocol: 'sarvam',
-    modelId: 'sarvam-105b',
-    baseUrl: 'https://api.sarvam.ai/v2',
-  },
-  {
-    id: 'sarvam-translate',
-    label: 'Sarvam Translate',
-    provider: 'sarvam',
-    protocol: 'sarvam',
-    modelId: 'sarvam-translate:v1',
-    baseUrl: 'https://api.sarvam.ai',
-  },
-  {
-    id: 'gemini-4-hydrogen',
-    label: 'Gemini 4 Hydrogen',
-    provider: 'gemini',
-    protocol: 'gemini',
-    modelId: 'gemini-4-hydrogen',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-  },
-  {
-    id: 'gemini-4-neon',
-    label: 'Gemini 4 Neon',
-    provider: 'gemini',
-    protocol: 'gemini',
-    modelId: 'gemini-4-neon',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-  },
-  {
-    id: 'gemini-4-carbon',
-    label: 'Gemini 4 Carbon',
-    provider: 'gemini',
-    protocol: 'gemini',
-    modelId: 'gemini-4-carbon',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-  },
-  {
-    id: 'subq-savant-1.4',
-    label: 'SubQ Savant 1.4 (4M Context)',
-    provider: 'subq',
-    protocol: 'openai-compatible',
-    modelId: 'subq-savant-1.4',
-    baseUrl: 'https://api.subq.ai/v1',
-    guardrails: { store: false, temperature: 0.3 },
-  },
-  {
-    id: 'claude-sonnet-4-6',
-    label: 'Anthropic Claude Sonnet 4.6',
-    provider: 'anthropic',
-    protocol: 'anthropic',
-    modelId: 'claude-sonnet-4-6',
-    baseUrl: 'https://api.anthropic.com/v1',
-  },
-  {
-    id: 'openai-gpt-5-mini',
-    label: 'OpenAI GPT-5 Mini',
-    provider: 'openai',
-    protocol: 'openai-compatible',
-    modelId: 'gpt-5-mini',
-    baseUrl: 'https://api.openai.com/v1',
-  },
-  {
-    id: 'whisper-local-base',
-    label: 'Whisper Base (Offline)',
-    provider: 'local',
-    protocol: 'local',
-    modelId: 'whisper-base',
-    baseUrl: 'local://whisper',
-  },
-];
+export const DEFAULT_GLOBAL_REGISTRY_URL =
+  'https://project-yantra.github.io/yantra-sdk/global-models.json';
 
+const GLOBAL_CACHE_KEY = 'yantra_global_models_cache_v1';
 const VAULT_FILENAME = 'yantra-vault.enc.json';
 
 export class YantraRegistry {
+  private globalModels: RegistryModel[] = [];
   private vault: UserVaultState = {
     version: 2,
     providerKeys: {},
@@ -129,22 +48,73 @@ export class YantraRegistry {
     assignments: {},
   };
 
-  /** Returns Global Catalog + User's Private Models merged together. */
+  constructor() {
+    this.loadCachedGlobalModels();
+  }
+
+  private loadCachedGlobalModels(): void {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      const raw = localStorage.getItem(GLOBAL_CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) this.globalModels = parsed;
+      }
+    } catch {
+      // ignore cache errors
+    }
+  }
+
+  /** Fetches the live, unencrypted global model catalog (zero static entries). */
+  async syncGlobalRegistry(url = DEFAULT_GLOBAL_REGISTRY_URL): Promise<RegistryModel[]> {
+    const res = await fetch(`${url}?t=${Date.now()}`);
+    if (!res.ok) throw new Error(`Global registry fetch failed (HTTP ${res.status}).`);
+    const data = await res.json();
+    if (!Array.isArray(data)) throw new Error('Invalid global registry format.');
+    this.globalModels = data as RegistryModel[];
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(GLOBAL_CACHE_KEY, JSON.stringify(this.globalModels));
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+    return this.globalModels;
+  }
+
+  listGlobalModels(): RegistryModel[] {
+    return [...this.globalModels];
+  }
+
+  listPrivateModels(): RegistryModel[] {
+    return [...this.vault.privateModels];
+  }
+
   listAllModels(): RegistryModel[] {
-    return [...GLOBAL_MODEL_CATALOG, ...this.vault.privateModels];
+    return [...this.globalModels, ...this.vault.privateModels];
   }
 
   getModel(id: string): RegistryModel | undefined {
     return this.listAllModels().find((m) => m.id === id);
   }
 
-  /** Distinct provider names currently present across Global + Private models. */
   listProviders(): string[] {
     const set = new Set<string>();
     for (const m of this.listAllModels()) {
       if (m.protocol !== 'local') set.add(m.provider.toLowerCase());
     }
     return Array.from(set);
+  }
+
+  setProfile(displayName: string): void {
+    this.vault.profile = {
+      displayName: displayName.trim(),
+      createdAt: this.vault.profile?.createdAt || new Date().toISOString(),
+    };
+  }
+
+  getProfile(): UserProfile | undefined {
+    return this.vault.profile;
   }
 
   setProviderKey(provider: string, apiKey: string): void {
@@ -210,8 +180,12 @@ export class YantraRegistry {
   }
 
   async hasExistingVault(storage: YantraStorage, loc: StorageLocation): Promise<boolean> {
-    const raw = await storage.readText(loc, VAULT_FILENAME);
-    return Boolean(raw);
+    try {
+      const raw = await storage.readText(loc, VAULT_FILENAME);
+      return Boolean(raw);
+    } catch {
+      return false;
+    }
   }
 
   async saveEncrypted(auth: YantraAuth, storage: YantraStorage, loc: StorageLocation): Promise<void> {
