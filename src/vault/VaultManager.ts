@@ -313,4 +313,48 @@ export class VaultManager {
       updatedAt: new Date().toISOString(),
     };
   }
+
+  // --- 6. BACKWARD-COMPATIBILITY SHIMS FOR SAAR V1 CALL SITES ---
+
+  public getFunctionModels(stage?: string): Array<{
+    id: string;
+    label: string;
+    labId: string;
+    labName: string;
+    tier: string;
+    enabled: boolean;
+  }> {
+    const normalized = (stage || '').toLowerCase();
+    const capability = normalized === 'shruti' ? 'transcription' : 'chat';
+    const matches = this.getEnabledModelsForStage(capability);
+    const list = matches.length > 0 ? matches : this.getEnabledModelsForStage();
+    return list.map(({ labId, labName, model }) => ({
+      id: model.id,
+      label: `${labName} — ${model.label}`,
+      labId,
+      labName,
+      tier: model.tier,
+      enabled: model.enabled,
+    }));
+  }
+
+  public getModelsForFunction(stage?: string) {
+    return this.getFunctionModels(stage);
+  }
+
+  public getActiveModels(stage?: string) {
+    return this.getFunctionModels(stage);
+  }
+
+  public listModels(stage?: string) {
+    return this.getFunctionModels(stage);
+  }
+
+  public getSelectedModel(stage?: string) {
+    return this.getFunctionModels(stage)[0] || null;
+  }
+
+  public async getCatalog() {
+    return this.fetchGlobalCatalog();
+  }
 }
