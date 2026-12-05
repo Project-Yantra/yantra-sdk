@@ -357,4 +357,49 @@ export class VaultManager {
   public async getCatalog() {
     return this.fetchGlobalCatalog();
   }
+
+  public listAllModels(stage?: string) {
+    if (!this.catalog) return [];
+    const results: Array<{
+      id: string;
+      label: string;
+      labId: string;
+      labName: string;
+      tier: string;
+      enabled: boolean;
+      capabilities: string[];
+    }> = [];
+
+    for (const lab of this.catalog.labs) {
+      for (const model of lab.models) {
+        results.push({
+          id: model.id,
+          label: `${lab.name} — ${model.label}`,
+          labId: lab.id,
+          labName: lab.name,
+          tier: model.tier,
+          enabled: model.enabled,
+          capabilities: model.capabilities,
+        });
+      }
+    }
+
+    if (!stage) return results;
+    const normalized = stage.toLowerCase();
+    const capability = normalized === 'shruti' ? 'transcription' : 'chat';
+    const filtered = results.filter((m) => m.capabilities.includes(capability));
+    return filtered.length > 0 ? filtered : results;
+  }
+
+  public getAllModels(stage?: string) {
+    return this.listAllModels(stage);
+  }
+
+  public getLabs() {
+    return this.catalog?.labs || [];
+  }
+
+  public getLab(labId: string) {
+    return this.catalog?.labs.find((l) => l.id === labId) || null;
+  }
 }
