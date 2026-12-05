@@ -1,5 +1,22 @@
 import { AuthProvider, StorageProvider, UserSession } from '../types.js';
 
+public isUnlocked(): boolean {
+    return this.session !== null;
+  }
+
+  public getCloudAccessToken(): string | undefined {
+    return this.session?.accessToken;
+  }
+
+  public async encryptJson<T>(payload: T, passphrase: string): Promise<EncryptedEnvelope> {
+    const { encryptEnvelope } = await import('../vault/CryptoEngine.js');
+    return encryptEnvelope(payload, passphrase, 'yantra-vault');
+  }
+
+  public async decryptJson<T>(envelope: EncryptedEnvelope, passphrase: string): Promise<T> {
+    const { decryptEnvelope } = await import('../vault/CryptoEngine.js');
+    return decryptEnvelope<T>(envelope, passphrase);
+  }
 export interface AuthConfig {
   googleClientId?: string;
   microsoftClientId?: string;
