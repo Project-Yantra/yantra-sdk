@@ -9,7 +9,7 @@ import {
   StorageProvider,
   VaultRole,
 } from '../types.js';
-import { YantraAuth } from '../auth/YantraAuth.js';
+import { YantraAuth } from '../auth/yantraAuth.js';
 import { ByodStorage } from '../storage/ByodStorage.js';
 import { decryptEnvelope, encryptEnvelope } from './CryptoEngine.js';
 
