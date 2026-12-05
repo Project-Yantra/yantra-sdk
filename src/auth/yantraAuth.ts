@@ -350,4 +350,34 @@ export class YantraAuth {
           redirect_uri: redirectUri,
         }),
       });
-      const tokens
+      const tokens = await tokenRes.json();
+      if (!tokens.access_token) throw new Error('Microsoft token exchange failed.');
+
+      const userRes = await fetch('https://graph.microsoft.com/v1.0/me', {
+        headers: { Authorization: `Bearer ${tokens.access_token}` },
+      });
+      const profile = await userRes.json();
+      const email = profile.mail || profile.userPrincipalName;
+      const session: UserSession = {
+        id: profile.id,
+        email,
+        name: profile.displayName || email,
+        provider: 'microsoft',
+        accessToken: tokens.access_token,
+        expiresAt: Date.now() + (tokens.expires_in || 3600) * 1000,
+        isAdmin: this.config.adminEmails.map((e) => e.toLowerCase()).includes(email.toLowerCase()),
+      };
+      this.persistSession(session);
+      return session;
+    }
+
+    return this.session;
+  }
+
+  public signOut(): void {
+    this.session = null;
+    this.lock();
+    sessionStorage.removeItem(SESSION_KEY);
+    localStorage.removeItem(SESSION_KEY);
+  }
+}
