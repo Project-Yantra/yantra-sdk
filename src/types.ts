@@ -1,6 +1,6 @@
 export type AuthProvider = 'google' | 'microsoft' | 'apple' | 'local';
 export type StorageProvider = 'google-drive' | 'onedrive' | 'local';
-export type VaultRole = 'owner' | 'beneficiary'; // UI maps to: 'My Vault' | 'Shared Access'
+export type VaultRole = 'owner' | 'beneficiary';
 export type ModelTier = 'high' | 'medium' | 'low';
 export type ApiProtocol = 'openai-compatible' | 'google-gemini' | 'anthropic' | 'sarvam' | 'local' | 'custom';
 
@@ -13,6 +13,51 @@ export type ExportFormat =
 export interface StorageLocation {
   target: StorageProvider;
   folderName: string;
+}
+
+export interface StorageLocationConfig {
+  id: string;
+  label: string;
+  provider: StorageProvider;
+  folderName: string;
+  folderId?: string;
+  createdAt: string;
+}
+
+export interface KeyVaultDescriptor {
+  id: string;
+  name: string;
+  role: VaultRole;
+  storageProvider: StorageProvider;
+  fileName: string;
+  shareUrl?: string;
+  createdAt: string;
+}
+
+export interface WorkspaceConfig {
+  id: string;
+  name: string;
+  storageLocationId: string;
+  keyVaultId: string;
+  updatedAt: string;
+}
+
+export interface IssuedInviteRecord {
+  id: string;
+  label: string;
+  allowedLabs?: string[];
+  issuedAt: string;
+}
+
+export interface ModelRegistryOverrides {
+  disabledModelIds: string[];
+  customModels: Array<{
+    labId: string;
+    labName: string;
+    baseUrl: string;
+    protocol: ApiProtocol;
+    model: ModelSpec;
+  }>;
 }
 
 export interface UserSession {
@@ -74,6 +119,7 @@ export interface KeyVaultPayload {
   ownerEmail: string;
   updatedAt: string;
   labKeys: Record<string, LabKeyEntry>;
+  issuedInvites?: IssuedInviteRecord[];
   standaloneModelKeys?: Record<string, { apiKey: string; baseUrl: string; protocol: ApiProtocol }>;
 }
 
