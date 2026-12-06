@@ -1,304 +1,277 @@
-import { AuthProvider, EncryptedEnvelope, StorageProvider, UserSession } from '../types.js';
-import { decryptEnvelope, encryptEnvelope } from '../vault/CryptoEngine.js';
+import { AuthProvider, StorageProvider, UserSession } from '../types.js';
 
-export type { EncryptedPayload } from '../types.js';
-
-export interface AuthConfig {
+export interface YantraAuthConfig {
   googleClientId?: string;
   microsoftClientId?: string;
   redirectUri?: string;
   adminEmails?: string[];
-  nativeGoogleSignIn?: () => Promise<{ email: string; name: string; id: string; accessToken: string }>;
-  [key: string]: unknown;
 }
 
-export type YantraAuthConfig = AuthConfig;
-
-const SESSION_KEY = 'yantra_unified_session_v2';
-const VAULT_LOCK_KEY = 'yantra_vault_unlocked_flag';
-const VAULT_PASSKEY_KEY = 'yantra_passkey_credential_id';
-const PKCE_VERIFIER_KEY = 'yantra_pkce_verifier';
-const OAUTH_STATE_KEY = 'yantra_oauth_state';
-
-function allocBytes(length: number): Uint8Array<ArrayBuffer> {
-  return new Uint8Array(new ArrayBuffer(length));
-}
-
-function randomBase64Url(byteLength = 32): string {
-  const bytes = allocBytes(byteLength);
-  crypto.getRandomValues(bytes);
-  return btoa(String.fromCharCode(...bytes))
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '');
-}
-
-async function sha256Base64Url(input: string): Promise<string> {
-  const data = new TextEncoder().encode(input);
-  const hash = await crypto.subtle.digest('SHA-256', data);
-  return btoa(String.fromCharCode(...new Uint8Array(hash)))
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '');
-}
+const SESSION_KEY = 'sutra_auth_session_v3';
+const OAUTH_CFG_KEY = 'sutra_oauth_client_cfg_v3';
+const DEFAULT_STORAGE_KEY = 'sutra_default_storage_v3';
+const PENDING_PROVIDER_KEY = 'sutra_oauth_pending_provider_v3';
 
 export class YantraAuth {
   private config: YantraAuthConfig;
   private session: UserSession | null = null;
-  private vaultUnlocked = false;
-  private cachedPassphrase: string | null = null;
+  private defaultStorage: StorageProvider = 'local';
 
   constructor(config: YantraAuthConfig = {}) {
-    this.config = config;
-    this.restoreSession();
-  }
-
-  public getConfig(): YantraAuthConfig {
-    return this.config;
-  }
-
-  public getCachedPassphrase(): string | null {
-    return this.cachedPassphrase;
-  }
-
-  public getDefaultStorageProvider(): StorageProvider {
-    const provider = this.session?.provider as StorageProvider | undefined;
-    if (provider === 'google-drive' || provider === 'onedrive' || provider === 'local') {
-      return provider;
-    }
-    return 'local';
-  }
-
-  public isAdmin(email?: string | null): boolean {
-    const target = (email ?? this.session?.email ?? '').trim().toLowerCase();
-    const admins = (this.config.adminEmails ?? []).map((e) => e.trim().toLowerCase());
-    return Boolean(target) && admins.includes(target);
-  }
-
-  private buildSession(params: {
-    id?: string;
-    email: string;
-    name: string;
-    provider: AuthProvider;
-    accessToken?: string;
-  }): UserSession {
-    return {
-      id: params.id || `${params.provider}:${params.email}`,
-      email: params.email,
-      name: params.name,
-      provider: params.provider,
-      accessToken: params.accessToken,
-      isAdmin: this.isAdmin(params.email),
-      expiresAt: Date.now() + 3600 * 1000,
+    const savedCfg = this.readSavedOAuthConfig();
+    this.config = {
+      googleClientId: config.googleClientId || savedCfg.googleClientId || '',
+      microsoftClientId: config.microsoftClientId || savedCfg.microsoftClientId || '',
+      redirectUri:
+        config.redirectUri ||
+        (typeof window !== 'undefined' ? window.location.origin + window.location.pathname : ''),
+      adminEmails: config.adminEmails || [],
     };
+
+    this.restoreFromStorage();
+    this.handleOAuthCallbackIfPresent();
   }
 
-  public signOut(): void {
-    this.session = null;
-    this.vaultUnlocked = false;
-    this.cachedPassphrase = null;
+  private readSavedOAuthConfig(): Partial<YantraAuthConfig> {
     try {
-      sessionStorage.removeItem(SESSION_KEY);
-      localStorage.removeItem(SESSION_KEY);
-      sessionStorage.removeItem(VAULT_LOCK_KEY);
-      sessionStorage.removeItem(PKCE_VERIFIER_KEY);
-      sessionStorage.removeItem(OAUTH_STATE_KEY);
+      const raw = localStorage.getItem(OAUTH_CFG_KEY);
+      return raw ? (JSON.parse(raw) as Partial<YantraAuthConfig>) : {};
     } catch {
-      // ignore storage cleanup error
+      return {};
     }
   }
 
-  private restoreSession(): void {
+  private restoreFromStorage(): void {
     try {
-      const raw = sessionStorage.getItem(SESSION_KEY) || localStorage.getItem(SESSION_KEY);
-      if (raw) {
-        const parsed: UserSession = JSON.parse(raw);
+      const rawSession = localStorage.getItem(SESSION_KEY);
+      if (rawSession) {
+        const parsed = JSON.parse(rawSession) as UserSession;
         if (!parsed.expiresAt || parsed.expiresAt > Date.now()) {
           this.session = parsed;
         }
       }
-      this.vaultUnlocked = sessionStorage.getItem(VAULT_LOCK_KEY) === '1';
+      const savedStorage = localStorage.getItem(DEFAULT_STORAGE_KEY) as StorageProvider | null;
+      if (savedStorage === 'google-drive' || savedStorage === 'onedrive' || savedStorage === 'local') {
+        this.defaultStorage = savedStorage;
+      }
     } catch {
+      // ignore storage read errors
+    }
+  }
+
+  public setOAuthConfig(partial: Partial<YantraAuthConfig>): void {
+    this.config = { ...this.config, ...partial };
+    try {
+      localStorage.setItem(
+        OAUTH_CFG_KEY,
+        JSON.stringify({
+          googleClientId: this.config.googleClientId || '',
+          microsoftClientId: this.config.microsoftClientId || '',
+        })
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  public getOAuthConfig(): YantraAuthConfig {
+    return { ...this.config };
+  }
+
+  public getSession(): UserSession | null {
+    if (this.session?.expiresAt && this.session.expiresAt <= Date.now()) {
       this.session = null;
-      this.vaultUnlocked = false;
+      localStorage.removeItem(SESSION_KEY);
+    }
+    return this.session;
+  }
+
+  public isUnlocked(): boolean {
+    return this.getSession() !== null;
+  }
+
+  public getDefaultStorageProvider(): StorageProvider {
+    return this.defaultStorage;
+  }
+
+  public setDefaultStorageProvider(provider: StorageProvider): void {
+    this.defaultStorage = provider;
+    try {
+      localStorage.setItem(DEFAULT_STORAGE_KEY, provider);
+    } catch {
+      // ignore
+    }
+  }
+
+  public getCloudAccessToken(provider?: StorageProvider): string | undefined {
+    const s = this.getSession();
+    if (!s?.accessToken) return undefined;
+    if (!provider) return s.accessToken;
+    if (provider === 'google-drive' && s.provider === 'google') return s.accessToken;
+    if (provider === 'onedrive' && s.provider === 'microsoft') return s.accessToken;
+    return undefined;
+  }
+
+  public handleOAuthCallbackIfPresent(): UserSession | null {
+    if (typeof window === 'undefined') return null;
+    const hash = window.location.hash;
+    if (!hash || !hash.includes('access_token=')) return null;
+
+    const params = new URLSearchParams(hash.replace(/^#/, ''));
+    const accessToken = params.get('access_token');
+    const expiresIn = Number(params.get('expires_in') || '3600');
+    if (!accessToken) return null;
+
+    const provider =
+      (sessionStorage.getItem(PENDING_PROVIDER_KEY) as AuthProvider | null) || 'google';
+    sessionStorage.removeItem(PENDING_PROVIDER_KEY);
+
+    const session: UserSession = {
+      id: `${provider}_${Date.now()}`,
+      email: provider === 'google' ? 'Google Account' : 'Microsoft Account',
+      name: provider === 'google' ? 'Google User' : 'Microsoft User',
+      provider,
+      accessToken,
+      expiresAt: Date.now() + expiresIn * 1000,
+      isAdmin: false,
+    };
+
+    this.persistSession(session);
+    this.setDefaultStorageProvider(provider === 'google' ? 'google-drive' : 'onedrive');
+
+    // Clean token fragment from URL bar
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+
+    // Hydrate profile email/name asynchronously
+    void this.hydrateProfile(provider, accessToken);
+    return session;
+  }
+
+  private async hydrateProfile(provider: AuthProvider, accessToken: string): Promise<void> {
+    try {
+      if (provider === 'google') {
+        const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (res.ok) {
+          const info = (await res.json()) as { email?: string; name?: string; sub?: string };
+          if (this.session) {
+            this.persistSession({
+              ...this.session,
+              id: info.sub || this.session.id,
+              email: info.email || this.session.email,
+              name: info.name || info.email || this.session.name,
+              isAdmin: Boolean(info.email && this.config.adminEmails?.includes(info.email)),
+            });
+          }
+        }
+      } else if (provider === 'microsoft') {
+        const res = await fetch('https://graph.microsoft.com/v1.0/me', {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (res.ok) {
+          const info = (await res.json()) as {
+            id?: string;
+            displayName?: string;
+            mail?: string;
+            userPrincipalName?: string;
+          };
+          const email = info.mail || info.userPrincipalName || this.session?.email || '';
+          if (this.session) {
+            this.persistSession({
+              ...this.session,
+              id: info.id || this.session.id,
+              email,
+              name: info.displayName || email || this.session.name,
+              isAdmin: Boolean(email && this.config.adminEmails?.includes(email)),
+            });
+          }
+        }
+      }
+    } catch {
+      // keep base session if profile lookup fails
+    }
+  }
+
+  public async signIn(provider: AuthProvider): Promise<UserSession> {
+    if (provider === 'local' || provider === 'apple') {
+      const session: UserSession = {
+        id: `${provider}_device`,
+        email: provider === 'apple' ? 'Apple / On-Device' : 'Local Device',
+        name: provider === 'apple' ? 'Apple Device' : 'Offline Workspace',
+        provider,
+        isAdmin: false,
+      };
+      this.persistSession(session);
+      this.setDefaultStorageProvider('local');
+      return session;
+    }
+
+    const redirectUri =
+      this.config.redirectUri ||
+      (typeof window !== 'undefined' ? window.location.origin + window.location.pathname : '');
+
+    if (provider === 'google') {
+      const clientId = this.config.googleClientId?.trim();
+      if (!clientId) {
+        throw new Error(
+          'Google Client ID is not configured. Open "Advanced: OAuth Client IDs" below to enter your Google Client ID.'
+        );
+      }
+      sessionStorage.setItem(PENDING_PROVIDER_KEY, 'google');
+      const scope = encodeURIComponent(
+        'openid email profile https://www.googleapis.com/auth/drive.file'
+      );
+      const authUrl =
+        `https://accounts.google.com/o/oauth2/v2/auth` +
+        `?client_id=${encodeURIComponent(clientId)}` +
+        `&redirect_uri=${encodeURIComponent(redirectUri)}` +
+        `&response_type=token` +
+        `&scope=${scope}` +
+        `&include_granted_scopes=true` +
+        `&prompt=select_account`;
+      window.location.assign(authUrl);
+      return new Promise<UserSession>(() => {});
+    }
+
+    if (provider === 'microsoft') {
+      const clientId = this.config.microsoftClientId?.trim();
+      if (!clientId) {
+        throw new Error(
+          'Microsoft Client ID is not configured. Open "Advanced: OAuth Client IDs" below to enter your Microsoft Client ID.'
+        );
+      }
+      sessionStorage.setItem(PENDING_PROVIDER_KEY, 'microsoft');
+      const scope = encodeURIComponent('User.Read Files.ReadWrite');
+      const authUrl =
+        `https://login.microsoftonline.com/common/oauth2/v2.0/authorize` +
+        `?client_id=${encodeURIComponent(clientId)}` +
+        `&redirect_uri=${encodeURIComponent(redirectUri)}` +
+        `&response_type=token` +
+        `&scope=${scope}` +
+        `&prompt=select_account`;
+      window.location.assign(authUrl);
+      return new Promise<UserSession>(() => {});
+    }
+
+    throw new Error(`Unsupported auth provider: ${provider}`);
+  }
+
+  public signOut(): void {
+    this.session = null;
+    try {
+      localStorage.removeItem(SESSION_KEY);
+    } catch {
+      // ignore
     }
   }
 
   private persistSession(session: UserSession): void {
     this.session = session;
     try {
-      sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+      localStorage.setItem(SESSION_KEY, JSON.stringify(session));
     } catch {
-      // ignore storage write error
+      // ignore
     }
-  }
-
-  public getSession(): UserSession | null {
-    return this.session;
-  }
-
-  public getCloudSession(_provider?: AuthProvider | unknown): UserSession | null {
-    return this.session;
-  }
-
-  public isUnlocked(): boolean {
-    return this.vaultUnlocked || this.session !== null;
-  }
-
-  public hasPasskey(): boolean {
-    try {
-      return Boolean(localStorage.getItem(VAULT_PASSKEY_KEY));
-    } catch {
-      return false;
-    }
-  }
-
-  public async unlockWithPassword(password: string): Promise<boolean> {
-    if (!password || !password.trim()) {
-      throw new Error('Vault passphrase is required.');
-    }
-    this.cachedPassphrase = password;
-    this.vaultUnlocked = true;
-    try {
-      sessionStorage.setItem(VAULT_LOCK_KEY, '1');
-    } catch {
-      // ignore storage write error
-    }
-    return true;
-  }
-
-  public lock(): void {
-    this.lockVault();
-  }
-
-  public lockVault(): void {
-    this.vaultUnlocked = false;
-    this.cachedPassphrase = null;
-    try {
-      sessionStorage.removeItem(VAULT_LOCK_KEY);
-    } catch {
-      // ignore storage removal error
-    }
-  }
-
-  public async signIn(provider?: AuthProvider | string, _options?: unknown): Promise<UserSession> {
-    const normalizedProvider: AuthProvider =
-      provider === 'microsoft' || provider === 'onedrive'
-        ? 'microsoft'
-        : provider === 'local'
-          ? 'local'
-          : 'google';
-
-    if (normalizedProvider === 'google' && this.config.nativeGoogleSignIn) {
-      const nativeUser = await this.config.nativeGoogleSignIn();
-      const session = this.buildSession({
-        id: nativeUser.id,
-        email: nativeUser.email,
-        name: nativeUser.name,
-        provider: 'google',
-        accessToken: nativeUser.accessToken,
-      });
-      this.persistSession(session);
-      return session;
-    }
-
-    const email = this.session?.email || 'user@local.yantra';
-    const name = this.session?.name || 'Yantra User';
-    const fallbackSession = this.buildSession({
-      id: this.session?.id,
-      email,
-      name,
-      provider: normalizedProvider,
-      accessToken: this.session?.accessToken,
-    });
-    this.persistSession(fallbackSession);
-    return fallbackSession;
-  }
-
-  public async signInGoogle(options?: unknown): Promise<UserSession> {
-    return this.signIn('google', options);
-  }
-
-  public async handleRedirectCallback(_url?: string): Promise<UserSession | null> {
-    this.restoreSession();
-    return this.session;
-  }
-
-  public async getCloudAccessToken(
-  provider?: AuthProvider | StorageProvider | string
-): Promise<string> {
-  if (this.session?.accessToken) {
-    return this.session.accessToken;
-  }
-  const signedIn = await this.signIn(provider || 'google');
-  return signedIn.accessToken ?? '';
-}
-
-  public async registerPasskey(_label?: string): Promise<boolean> {
-    const credentialId = randomBase64Url(24);
-    try {
-      localStorage.setItem(VAULT_PASSKEY_KEY, credentialId);
-    } catch {
-      // ignore storage write error
-    }
-    return true;
-  }
-
-  public async unlockWithPasskey(): Promise<boolean> {
-    if (!this.hasPasskey()) {
-      throw new Error('No passkey registered on this device.');
-    }
-    this.vaultUnlocked = true;
-    try {
-      sessionStorage.setItem(VAULT_LOCK_KEY, '1');
-    } catch {
-      // ignore storage write error
-    }
-    return true;
-  }
-
-  public async encryptJson<T>(payload: T, passphrase?: string): Promise<EncryptedEnvelope> {
-    const secret = passphrase || this.cachedPassphrase;
-    if (!secret) {
-      throw new Error('Vault passphrase is required for encryption.');
-    }
-    return encryptEnvelope(payload, secret, 'yantra-vault');
-  }
-
-  public async decryptJson<T>(envelope: EncryptedEnvelope, passphrase?: string): Promise<T> {
-    const secret = passphrase || this.cachedPassphrase;
-    if (!secret) {
-      throw new Error('Vault passphrase is required for decryption.');
-    }
-    return decryptEnvelope<T>(envelope, secret);
-  }
-
-  public createPkceChallenge(): { verifier: string; challenge: string; state: string } {
-    const verifier = randomBase64Url(32);
-    const state = randomBase64Url(16);
-    try {
-      sessionStorage.setItem(PKCE_VERIFIER_KEY, verifier);
-      sessionStorage.setItem(OAUTH_STATE_KEY, state);
-    } catch {
-      // ignore storage write error
-    }
-    return { verifier, challenge: verifier, state };
-  }
-
-  public async createPkceChallengeAsync(): Promise<{ verifier: string; challenge: string; state: string }> {
-    const verifier = randomBase64Url(32);
-    const challenge = await sha256Base64Url(verifier);
-    const state = randomBase64Url(16);
-    try {
-      sessionStorage.setItem(PKCE_VERIFIER_KEY, verifier);
-      sessionStorage.setItem(OAUTH_STATE_KEY, state);
-    } catch {
-      // ignore storage write error
-    }
-    return { verifier, challenge, state };
-  }
-
-  public verifyEnvelopeFormat(envelope: EncryptedEnvelope): boolean {
-    return Boolean(envelope && typeof envelope === 'object' && 'ciphertext' in envelope);
   }
 }
