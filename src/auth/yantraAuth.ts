@@ -1,4 +1,7 @@
-import { AuthProvider, StorageProvider, UserSession } from '../types.js';
+import { AuthProvider, EncryptedPayload, StorageProvider, UserSession } from '../types.js';
+import { decryptEnvelope, encryptEnvelope } from '../vault/CryptoEngine.js';
+
+export type { EncryptedPayload } from '../types.js';
 
 export interface YantraAuthConfig {
   googleClientId?: string;
@@ -121,14 +124,12 @@ export class YantraAuth {
     this.setDefaultStorageProvider(provider === 'google' ? 'google-drive' : 'onedrive');
     this.persistSession();
 
-    // Clean hash from URL
     try {
       window.history.replaceState(null, '', window.location.pathname + window.location.search);
     } catch {
       // ignore
     }
 
-    // Hydrate profile email/name in background
     void this.hydrateProfile(provider, accessToken);
   }
 
@@ -188,11 +189,17 @@ export class YantraAuth {
     return this.getSession() !== null;
   }
 
-  public getCloudAccessToken(provider?: StorageProvider): string | undefined {
+  public getCloudAccessToken(
+    provider?: StorageProvider | 'google' | 'microsoft'
+  ): string | undefined {
     const s = this.getSession();
     if (!s || !s.accessToken) return undefined;
-    if (provider === 'google-drive' && s.provider !== 'google') return undefined;
-    if (provider === 'onedrive' && s.provider !== 'microsoft') return undefined;
+    if ((provider === 'google-drive' || provider === 'google') && s.provider !== 'google') {
+      return undefined;
+    }
+    if ((provider === 'onedrive' || provider === 'microsoft') && s.provider !== 'microsoft') {
+      return undefined;
+    }
     return s.accessToken;
   }
 
@@ -207,6 +214,17 @@ export class YantraAuth {
     } catch {
       // ignore
     }
+  }
+
+  public async encryptJson(data: unknown, passphrase = 'local-session'): Promise<EncryptedPayload> {
+    return encryptEnvelope(data, passphrase, 'yantra-vault');
+  }
+
+  public async decryptJson<T = unknown>(
+    payload: EncryptedPayload,
+    passphrase = 'local-session'
+  ): Promise<T> {
+    return decryptEnvelope<T>(payload, passphrase);
   }
 
   public async signIn(provider: AuthProvider): Promise<UserSession> {
