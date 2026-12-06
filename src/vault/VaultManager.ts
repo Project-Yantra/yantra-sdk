@@ -60,7 +60,9 @@ export class VaultManager {
     }
   }
 
-  public saveStorageLocationConfig(loc: Omit<StorageLocationConfig, 'id' | 'createdAt'> & { id?: string }): StorageLocationConfig {
+  public saveStorageLocationConfig(
+    loc: Omit<StorageLocationConfig, 'id' | 'createdAt'> & { id?: string }
+  ): StorageLocationConfig {
     const existing = this.listStorageLocations();
     const record: StorageLocationConfig = {
       id: loc.id || `stor_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -84,7 +86,9 @@ export class VaultManager {
     }
   }
 
-  public saveVaultDescriptor(desc: Omit<KeyVaultDescriptor, 'id' | 'createdAt'> & { id?: string }): KeyVaultDescriptor {
+  public saveVaultDescriptor(
+    desc: Omit<KeyVaultDescriptor, 'id' | 'createdAt'> & { id?: string }
+  ): KeyVaultDescriptor {
     const existing = this.listVaultDescriptors();
     const record: KeyVaultDescriptor = {
       id: desc.id || `vlt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -109,7 +113,9 @@ export class VaultManager {
     }
   }
 
-  public saveWorkspace(ws: Omit<WorkspaceConfig, 'id' | 'updatedAt'> & { id?: string }): WorkspaceConfig {
+  public saveWorkspace(
+    ws: Omit<WorkspaceConfig, 'id' | 'updatedAt'> & { id?: string }
+  ): WorkspaceConfig {
     const existing = this.listWorkspaces();
     const record: WorkspaceConfig = {
       id: ws.id || `ws_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -299,269 +305,3 @@ export class VaultManager {
   }
 
   public getFunctionModels(_appId?: string, stageId?: string): RegistryModel[] {
-    const all = this.listAllModels();
-    if (!stageId) return all;
-
-    const normalized = stageId.toLowerCase();
-    const isAudio = normalized.includes('shruti') || normalized.includes('01');
-    const filtered = all.filter((m) =>
-      isAudio
-        ? m.capabilities.includes('transcription') || m.capabilities.includes('audio')
-        : m.capabilities.includes('chat') || m.capabilities.includes('reasoning')
-    );
-    return filtered.length > 0 ? filtered : all;
-  }
-
-  public getProviderKey(providerId: string): string {
-    if (!this.activeVault || !providerId) return '';
-    const direct = this.activeVault.labKeys[providerId]?.apiKey;
-    if (direct) return direct;
-
-    const normalized = providerId.toLowerCase();
-    for (const [labId, entry] of Object.entries(this.activeVault.labKeys)) {
-      if (
-        labId.toLowerCase().includes(normalized) ||
-        entry.customProtocol?.toLowerCase().includes(normalized)
-      ) {
-        if (entry.apiKey) return entry.apiKey;
-      }
-    }
-    return '';
-  }
-
-  public getMaskedLabKeys(): Record<string, { masked: string; updatedAt: string }> {
-    if (!this.activeVault) return {};
-    const out: Record<string, { masked: string; updatedAt: string }> = {};
-    for (const [labId, entry] of Object.entries(this.activeVault.labKeys)) {
-      const k = entry.apiKey || '';
-      const masked = k.length > 6 ? `${'•'.repeat(8)}${k.slice(-4)}` : k ? '••••••' : '';
-      out[labId] = { masked, updatedAt: entry.updatedAt };
-    }
-    return out;
-  }
-
-  // --- 2. KEY VAULT (OWNER: MY VAULT) ---
-
-  public getRole(): VaultRole {
-    return this.activeRole;
-  }
-
-  public isVaultUnlocked(): boolean {
-    return this.activeVault !== null;
-  }
-
-  public createNewOwnerVault(passphrase: string, vaultId?: string): KeyVaultPayload {
-    const email = this.auth?.getSession()?.email || 'local@device';
-    this.activePassphrase = passphrase;
-    this.activeRole = 'owner';
-    this.activeVaultId = vaultId || `vlt_${Date.now()}`;
-    this.activeVault = {
-      version: '2.0',
-      ownerEmail: email,
-      updatedAt: new Date().toISOString(),
-      labKeys: {},
-      issuedInvites: [],
-    };
-    return this.activeVault;
-  }
-
-  public setLabApiKey(entry: Omit<LabKeyEntry, 'updatedAt'>): void {
-    if (this.activeRole !== 'owner' || !this.activeVault) {
-      throw new Error('Only the vault owner can modify API keys.');
-    }
-    this.activeVault.labKeys[entry.labId] = {
-      ...entry,
-      updatedAt: new Date().toISOString(),
-    };
-    this.activeVault.updatedAt = new Date().toISOString();
-  }
-
-  public getConfiguredLabIds(): string[] {
-    if (!this.activeVault) return [];
-    return Object.keys(this.activeVault.labKeys).filter((id) =>
-      Boolean(this.activeVault?.labKeys[id]?.apiKey)
-    );
-  }
-
-  public async saveOwnerVault(
-    provider?: StorageProvider,
-    suggestedFileName = 'my-key-vault'
-  ): Promise<string | undefined> {
-    if (this.activeRole !== 'owner' || !this.activeVault || !this.activePassphrase) {
-      throw new Error('Unlock your vault before saving.');
-    }
-    const storage = this.requireStorage();
-    const envelope = await encryptEnvelope(this.activeVault, this.activePassphrase, 'yantra-vault');
-    const saved = await storage.saveVaultOrFile(
-      JSON.stringify(envelope, null, 2),
-      'yantra-vault',
-      {
-        purpose: 'key-vault',
-        preferredProvider: provider,
-        suggestedFileName,
-      }
-    );
-    if (saved.shareUrl) this.activeVaultUrl = saved.shareUrl;
-    return saved.shareUrl;
-  }
-
-  public async unlockOwnerVault(
-    passphrase: string,
-    provider?: StorageProvider,
-    vaultId?: string,
-    suggestedFileName = 'my-key-vault'
-  ): Promise<void> {
-    const storage = this.requireStorage();
-    const picked = await storage.openVaultOrFile({
-      purpose: 'key-vault',
-      preferredProvider: provider,
-      acceptFormats: ['yantra-vault'],
-      suggestedFileName,
-    });
-    if (!picked.contentText) throw new Error('Selected vault file is empty.');
-    const envelope = JSON.parse(picked.contentText) as EncryptedEnvelope;
-    this.activeVault = await decryptEnvelope<KeyVaultPayload>(envelope, passphrase);
-    this.activePassphrase = passphrase;
-    this.activeRole = 'owner';
-    this.activeVaultId = vaultId || this.activeVaultId || `vlt_${Date.now()}`;
-    if (picked.shareUrl) this.activeVaultUrl = picked.shareUrl;
-  }
-
-  // --- 3. SHARED ACCESS INVITES & REVOCATION ---
-
-  public listIssuedInvites(): IssuedInviteRecord[] {
-    return this.activeVault?.issuedInvites || [];
-  }
-
-  public buildPullAccessRequestMessage(ownerHint?: string): string {
-    const session = this.auth?.getSession();
-    const requester = session ? `${session.name} (${session.email})` : 'A team/family member';
-    return [
-      `Hi${ownerHint ? ` ${ownerHint}` : ''},`,
-      `${requester} is requesting Shared Access to your Key Vault.`,
-      `Please generate an encrypted invite bundle and share your vault file as View-Only.`,
-    ].join('\n');
-  }
-
-  public async generatePushInviteBundle(
-    invitePasscode: string,
-    overrideVaultShareUrl?: string,
-    allowedLabs?: string[],
-    recipientLabel = 'Shared Member'
-  ): Promise<void> {
-    if (this.activeRole !== 'owner' || !this.activeVault || !this.activePassphrase) {
-      throw new Error('Unlock your own vault first to share access.');
-    }
-    const vaultUrl = overrideVaultShareUrl || this.activeVaultUrl;
-    if (!vaultUrl) {
-      throw new Error('Save your vault to Google Drive or OneDrive first so it has a cloud link.');
-    }
-    const storage = this.requireStorage();
-
-    const invitePayload: InviteDecryptedPayload = {
-      ownerEmail: this.activeVault.ownerEmail,
-      vaultUrl,
-      vaultPassphrase: this.activePassphrase,
-      sourceCloud: this.auth?.getDefaultStorageProvider() || 'local',
-      allowedLabs,
-      issuedAt: new Date().toISOString(),
-    };
-
-    const envelope = await encryptEnvelope(invitePayload, invitePasscode, 'yantra-invite');
-    await storage.saveVaultOrFile(JSON.stringify(envelope, null, 2), 'yantra-invite', {
-      purpose: 'invite-bundle',
-      preferredProvider: 'local',
-      suggestedFileName: 'shared-access-invite',
-    });
-
-    const record: IssuedInviteRecord = {
-      id: `inv_${Date.now()}`,
-      label: recipientLabel.trim() || 'Shared Member',
-      allowedLabs,
-      issuedAt: invitePayload.issuedAt,
-    };
-    this.activeVault.issuedInvites = [record, ...(this.activeVault.issuedInvites || [])];
-    this.activeVault.updatedAt = new Date().toISOString();
-  }
-
-  public async revokeAndRotatePassphrase(
-    newPassphrase: string,
-    provider?: StorageProvider,
-    suggestedFileName = 'my-key-vault'
-  ): Promise<void> {
-    if (this.activeRole !== 'owner' || !this.activeVault) {
-      throw new Error('Only the vault owner can revoke invites and rotate the passphrase.');
-    }
-    if (!newPassphrase || newPassphrase.trim().length < 4) {
-      throw new Error('Enter a new passphrase (at least 4 characters) to rotate your vault.');
-    }
-    this.activePassphrase = newPassphrase;
-    this.activeVault.issuedInvites = [];
-    this.activeVault.updatedAt = new Date().toISOString();
-    await this.saveOwnerVault(provider, suggestedFileName);
-  }
-
-  public async acceptSharedAccessInvite(
-    invitePasscode: string,
-    provider?: StorageProvider,
-    vaultId?: string
-  ): Promise<void> {
-    const storage = this.requireStorage();
-    const picked = await storage.openVaultOrFile({
-      purpose: 'invite-bundle',
-      preferredProvider: provider,
-      acceptFormats: ['yantra-invite'],
-      suggestedFileName: 'shared-access-invite',
-    });
-    if (!picked.contentText) throw new Error('Selected invite file is empty.');
-
-    const inviteEnvelope = JSON.parse(picked.contentText) as EncryptedEnvelope;
-    const invite = await decryptEnvelope<InviteDecryptedPayload>(inviteEnvelope, invitePasscode);
-
-    const remoteRes = await this.fetchCrossCloudVault(invite.vaultUrl);
-    const vaultEnvelope = (await remoteRes.json()) as EncryptedEnvelope;
-    const decryptedVault = await decryptEnvelope<KeyVaultPayload>(vaultEnvelope, invite.vaultPassphrase);
-
-    if (invite.allowedLabs?.length) {
-      const filtered: Record<string, LabKeyEntry> = {};
-      for (const labId of invite.allowedLabs) {
-        if (decryptedVault.labKeys[labId]) filtered[labId] = decryptedVault.labKeys[labId];
-      }
-      decryptedVault.labKeys = filtered;
-    }
-
-    this.activeVault = decryptedVault;
-    this.activeRole = 'beneficiary';
-    this.activePassphrase = null;
-    this.activeVaultUrl = null;
-    this.activeVaultId = vaultId || `shared_${Date.now()}`;
-  }
-
-  private async fetchCrossCloudVault(vaultUrl: string): Promise<Response> {
-    const normalizedUrl = this.normalizeDirectDownloadUrl(vaultUrl);
-    const res = await fetch(normalizedUrl, { mode: 'cors' });
-    if (!res.ok) {
-      throw new Error(
-        'Could not reach the shared cloud vault. Confirm View-Only link sharing is enabled.'
-      );
-    }
-    return res;
-  }
-
-  private normalizeDirectDownloadUrl(url: string): string {
-    const driveMatch = url.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
-    if (driveMatch?.[1]) {
-      return `https://drive.google.com/uc?export=download&id=${driveMatch[1]}`;
-    }
-    if (url.includes('1drv.ms') || url.includes('onedrive.live.com')) {
-      return url.includes('?') ? `${url}&download=1` : `${url}?download=1`;
-    }
-    return url;
-  }
-
-  // --- 4. OPAQUE AI EXECUTION ---
-
-  public async executeModelRequest(params: {
-    labId: string;
-    modelId: string;
-    endp
