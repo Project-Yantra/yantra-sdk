@@ -45,13 +45,12 @@ export interface YantraAuthConfig {
 }
 
 export class YantraAuth {
-  private config: AuthConfig;
-  private session: UserSession | null = null;
-  private vaultUnlocked = false;
-  private cachedPassphrase: string | null = null;
+  private config: YantraAuthConfig;
+  // ... keep your existing fields
 
   constructor(config: YantraAuthConfig = {}) {
-    // keep your existing constructor initialization using `config`
+    this.config = config;
+    // ... keep your existing constructor initialization
   }
 
   private restoreSession(): void {
