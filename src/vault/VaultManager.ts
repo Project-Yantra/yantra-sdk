@@ -6,6 +6,7 @@ import {
   KeyVaultPayload,
   LabKeyEntry,
   ModelSpec,
+  RegistryModel,
   StorageProvider,
   VaultRole,
 } from '../types.js';
@@ -13,16 +14,7 @@ import { YantraAuth } from '../auth/yantraAuth.js';
 import { ByodStorage } from '../storage/ByodStorage.js';
 import { decryptEnvelope, encryptEnvelope } from './CryptoEngine.js';
 
-export interface CatalogModelSummary {
-  id: string;
-  label: string;
-  provider: string;
-  labId: string;
-  labName: string;
-  tier: string;
-  enabled: boolean;
-  capabilities: Array<'chat' | 'audio' | 'transcription' | 'vision' | 'reasoning'>;
-}
+export type CatalogModelSummary = RegistryModel;
 
 export class VaultManager {
   private catalog: GlobalModelCatalog | null = null;
@@ -61,12 +53,15 @@ export class VaultManager {
   public getEnabledModelsForStage(
     capability?: 'chat' | 'audio' | 'transcription' | 'vision' | 'reasoning'
   ): Array<{ labId: string; labName: string; model: ModelSpec }> {
-    if (!this.catalog) return [];
+    if (!this.catalog) {
+      void this.fetchGlobalCatalog().catch(() => {});
+      return [];
+    }
     const results: Array<{ labId: string; labName: string; model: ModelSpec }> = [];
 
     for (const lab of this.catalog.labs) {
       const hasKey = this.activeVault ? Boolean(this.activeVault.labKeys[lab.id]?.apiKey) : true;
-      if (!hasKey) continue;
+      if (!hasKey && lab.protocol !== 'local') continue;
 
       for (const model of lab.models) {
         if (!model.enabled) continue;
@@ -77,13 +72,13 @@ export class VaultManager {
     return results;
   }
 
-  public listAllModels(): CatalogModelSummary[] {
+  public listAllModels(): RegistryModel[] {
     if (!this.catalog) {
       void this.fetchGlobalCatalog().catch(() => {});
       return [];
     }
 
-    const results: CatalogModelSummary[] = [];
+    const results: RegistryModel[] = [];
     for (const lab of this.catalog.labs) {
       for (const model of lab.models) {
         if (!model.enabled) continue;
@@ -93,6 +88,7 @@ export class VaultManager {
           provider: lab.id,
           labId: lab.id,
           labName: lab.name,
+          protocol: lab.protocol,
           tier: model.tier,
           enabled: model.enabled,
           capabilities: model.capabilities,
@@ -102,7 +98,12 @@ export class VaultManager {
     return results;
   }
 
-  public getFunctionModels(_appId?: string, stageId?: string): CatalogModelSummary[] {
+  public getModel(modelId: string): RegistryModel | undefined {
+    if (!modelId) return undefined;
+    return this.listAllModels().find((m) => m.id === modelId);
+  }
+
+  public getFunctionModels(_appId?: string, stageId?: string): RegistryModel[] {
     const all = this.listAllModels();
     if (!stageId) return all;
 
