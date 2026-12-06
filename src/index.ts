@@ -4,6 +4,9 @@ export * from './storage/ByodStorage.js';
 export * from './vault/CryptoEngine.js';
 export * from './vault/VaultManager.js';
 export * from './ui/VaultPanel.js';
+export * from './ui/AuthGatePanel.js';
+export * from './ui/WorkspaceGatePanel.js';
+export * from './ui/ModelRegistryPanel.js';
 
 export { ByodStorage as YantraStorage } from './storage/ByodStorage.js';
 export { VaultManager as YantraRegistry } from './vault/VaultManager.js';
