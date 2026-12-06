@@ -1,20 +1,32 @@
 import {
+  ApiProtocol,
   ContentManifestItem,
   EncryptedEnvelope,
   GlobalModelCatalog,
   InviteDecryptedPayload,
+  IssuedInviteRecord,
+  KeyVaultDescriptor,
   KeyVaultPayload,
   LabKeyEntry,
+  ModelRegistryOverrides,
   ModelSpec,
   RegistryModel,
+  StorageLocationConfig,
   StorageProvider,
   VaultRole,
+  WorkspaceConfig,
 } from '../types.js';
 import { YantraAuth } from '../auth/yantraAuth.js';
 import { ByodStorage } from '../storage/ByodStorage.js';
 import { decryptEnvelope, encryptEnvelope } from './CryptoEngine.js';
 
 export type CatalogModelSummary = RegistryModel;
+
+const STORAGE_LOCS_KEY = 'sutra_storage_locations_v3';
+const VAULT_DESCS_KEY = 'sutra_vault_descriptors_v3';
+const WORKSPACES_KEY = 'sutra_workspaces_v3';
+const ACTIVE_WS_KEY = 'sutra_active_workspace_id_v3';
+const MODEL_OVERRIDES_KEY = 'sutra_model_registry_overrides_v3';
 
 export class VaultManager {
   private catalog: GlobalModelCatalog | null = null;
@@ -31,12 +43,127 @@ export class VaultManager {
 
   private requireStorage(): ByodStorage {
     if (!this.storage) {
-      throw new Error('BYOD storage adapter is not initialized.');
+      throw new Error('Storage adapter is not initialized.');
     }
     return this.storage;
   }
 
-  // --- 1. GLOBAL MODEL REGISTRY (READ-ONLY) ---
+  // --- 0. WORKSPACE, STORAGE LOCATION & VAULT METADATA CACHE (NON-SENSITIVE) ---
+
+  public listStorageLocations(): StorageLocationConfig[] {
+    try {
+      const raw = localStorage.getItem(STORAGE_LOCS_KEY);
+      return raw ? (JSON.parse(raw) as StorageLocationConfig[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  public saveStorageLocation(loc: StorageLocationConfig): StorageLocationConfig[] {
+    const existing = this.listStorageLocations().filter((l) => l.id !== loc.id);
+    const next = [loc, ...existing];
+    localStorage.setItem(STORAGE_LOCS_KEY, JSON.stringify(next));
+    return next;
+  }
+
+  public listVaultDescriptors(): KeyVaultDescriptor[] {
+    try {
+      const raw = localStorage.getItem(VAULT_DESCS_KEY);
+      return raw ? (JSON.parse(raw) as KeyVaultDescriptor[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  public saveVaultDescriptor(desc: KeyVaultDescriptor): KeyVaultDescriptor[] {
+    const existing = this.listVaultDescriptors().filter((v) => v.id !== desc.id);
+    const next = [desc, ...existing];
+    localStorage.setItem(VAULT_DESCS_KEY, JSON.stringify(next));
+    return next;
+  }
+
+  public listWorkspaces(): WorkspaceConfig[] {
+    try {
+      const raw = localStorage.getItem(WORKSPACES_KEY);
+      return raw ? (JSON.parse(raw) as WorkspaceConfig[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  public saveWorkspace(ws: WorkspaceConfig): WorkspaceConfig[] {
+    const existing = this.listWorkspaces().filter((w) => w.id !== ws.id);
+    const next = [ws, ...existing];
+    localStorage.setItem(WORKSPACES_KEY, JSON.stringify(next));
+    return next;
+  }
+
+  public getActiveWorkspace(): WorkspaceConfig | null {
+    const id = localStorage.getItem(ACTIVE_WS_KEY);
+    if (!id) return null;
+    return this.listWorkspaces().find((w) => w.id === id) || null;
+  }
+
+  public setActiveWorkspace(workspaceId: string): WorkspaceConfig | null {
+    const ws = this.listWorkspaces().find((w) => w.id === workspaceId) || null;
+    if (ws) {
+      localStorage.setItem(ACTIVE_WS_KEY, ws.id);
+      const loc = this.listStorageLocations().find((l) => l.id === ws.storageLocationId);
+      if (loc && this.auth) {
+        this.auth.setDefaultStorageProvider(loc.provider);
+      }
+    }
+    return ws;
+  }
+
+  // --- 1. GLOBAL MODEL REGISTRY & OVERRIDES ---
+
+  public getModelOverrides(): ModelRegistryOverrides {
+    try {
+      const raw = localStorage.getItem(MODEL_OVERRIDES_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as ModelRegistryOverrides;
+        return {
+          disabledModelIds: Array.isArray(parsed.disabledModelIds) ? parsed.disabledModelIds : [],
+          customModels: Array.isArray(parsed.customModels) ? parsed.customModels : [],
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return { disabledModelIds: [], customModels: [] };
+  }
+
+  private saveModelOverrides(overrides: ModelRegistryOverrides): void {
+    localStorage.setItem(MODEL_OVERRIDES_KEY, JSON.stringify(overrides));
+  }
+
+  public toggleModelEnabled(modelId: string, enabled: boolean): void {
+    const overrides = this.getModelOverrides();
+    const set = new Set(overrides.disabledModelIds);
+    if (enabled) {
+      set.delete(modelId);
+    } else {
+      set.add(modelId);
+    }
+    overrides.disabledModelIds = Array.from(set);
+    this.saveModelOverrides(overrides);
+  }
+
+  public addCustomModel(entry: {
+    labId: string;
+    labName: string;
+    baseUrl: string;
+    protocol: ApiProtocol;
+    model: ModelSpec;
+  }): void {
+    const overrides = this.getModelOverrides();
+    overrides.customModels = [
+      entry,
+      ...overrides.customModels.filter((c) => c.model.id !== entry.model.id),
+    ];
+    this.saveModelOverrides(overrides);
+  }
 
   public async fetchGlobalCatalog(forceRefresh = false): Promise<GlobalModelCatalog> {
     if (this.catalog && !forceRefresh) return this.catalog;
@@ -53,54 +180,80 @@ export class VaultManager {
   public getEnabledModelsForStage(
     capability?: 'chat' | 'audio' | 'transcription' | 'vision' | 'reasoning'
   ): Array<{ labId: string; labName: string; model: ModelSpec }> {
-    if (!this.catalog) {
-      void this.fetchGlobalCatalog().catch(() => {});
-      return [];
-    }
+    const all = this.listAllModels().filter((m) => m.enabled);
     const results: Array<{ labId: string; labName: string; model: ModelSpec }> = [];
 
-    for (const lab of this.catalog.labs) {
-      const hasKey = this.activeVault ? Boolean(this.activeVault.labKeys[lab.id]?.apiKey) : true;
-      if (!hasKey && lab.protocol !== 'local') continue;
+    for (const m of all) {
+      const hasKey = this.activeVault ? Boolean(this.activeVault.labKeys[m.labId]?.apiKey) : true;
+      if (!hasKey && m.protocol !== 'local') continue;
+      if (capability && !m.capabilities.includes(capability)) continue;
 
-      for (const model of lab.models) {
-        if (!model.enabled) continue;
-        if (capability && !model.capabilities.includes(capability)) continue;
-        results.push({ labId: lab.id, labName: lab.name, model });
-      }
+      results.push({
+        labId: m.labId,
+        labName: m.labName,
+        model: {
+          id: m.id,
+          label: m.label,
+          tier: m.tier,
+          capabilities: m.capabilities,
+          enabled: m.enabled,
+        },
+      });
     }
     return results;
   }
 
-  public listAllModels(): RegistryModel[] {
+  public listAllModels(includeDisabled = false): RegistryModel[] {
     if (!this.catalog) {
       void this.fetchGlobalCatalog().catch(() => {});
-      return [];
     }
 
+    const overrides = this.getModelOverrides();
+    const disabledSet = new Set(overrides.disabledModelIds);
     const results: RegistryModel[] = [];
-    for (const lab of this.catalog.labs) {
-      for (const model of lab.models) {
-        if (!model.enabled) continue;
-        results.push({
-          id: model.id,
-          label: `${lab.name} — ${model.label}`,
-          provider: lab.id,
-          labId: lab.id,
-          labName: lab.name,
-          protocol: lab.protocol,
-          tier: model.tier,
-          enabled: model.enabled,
-          capabilities: model.capabilities,
-        });
+
+    if (this.catalog) {
+      for (const lab of this.catalog.labs) {
+        for (const model of lab.models) {
+          const isEnabled = model.enabled && !disabledSet.has(model.id);
+          if (!includeDisabled && !isEnabled) continue;
+          results.push({
+            id: model.id,
+            label: `${lab.name} — ${model.label}`,
+            provider: lab.id,
+            labId: lab.id,
+            labName: lab.name,
+            protocol: lab.protocol,
+            tier: model.tier,
+            enabled: isEnabled,
+            capabilities: model.capabilities,
+          });
+        }
       }
     }
+
+    for (const custom of overrides.customModels) {
+      const isEnabled = custom.model.enabled && !disabledSet.has(custom.model.id);
+      if (!includeDisabled && !isEnabled) continue;
+      results.push({
+        id: custom.model.id,
+        label: `${custom.labName} — ${custom.model.label}`,
+        provider: custom.labId,
+        labId: custom.labId,
+        labName: custom.labName,
+        protocol: custom.protocol,
+        tier: custom.model.tier,
+        enabled: isEnabled,
+        capabilities: custom.model.capabilities,
+      });
+    }
+
     return results;
   }
 
   public getModel(modelId: string): RegistryModel | undefined {
     if (!modelId) return undefined;
-    return this.listAllModels().find((m) => m.id === modelId);
+    return this.listAllModels(true).find((m) => m.id === modelId);
   }
 
   public getFunctionModels(_appId?: string, stageId?: string): RegistryModel[] {
@@ -153,6 +306,7 @@ export class VaultManager {
       ownerEmail: email,
       updatedAt: new Date().toISOString(),
       labKeys: {},
+      issuedInvites: [],
     };
     return this.activeVault;
   }
@@ -173,7 +327,14 @@ export class VaultManager {
     return Object.keys(this.activeVault.labKeys);
   }
 
-  public async saveOwnerVault(provider?: StorageProvider): Promise<string | undefined> {
+  public listIssuedInvites(): IssuedInviteRecord[] {
+    return this.activeVault?.issuedInvites || [];
+  }
+
+  public async saveOwnerVault(
+    provider?: StorageProvider,
+    suggestedFileName = 'my-key-vault'
+  ): Promise<string | undefined> {
     if (this.activeRole !== 'owner' || !this.activeVault || !this.activePassphrase) {
       throw new Error('Unlock your vault before saving.');
     }
@@ -185,20 +346,24 @@ export class VaultManager {
       {
         purpose: 'key-vault',
         preferredProvider: provider,
-        suggestedFileName: 'my-key-vault',
+        suggestedFileName,
       }
     );
     if (saved.shareUrl) this.activeVaultUrl = saved.shareUrl;
     return saved.shareUrl;
   }
 
-  public async unlockOwnerVault(passphrase: string, provider?: StorageProvider): Promise<void> {
+  public async unlockOwnerVault(
+    passphrase: string,
+    provider?: StorageProvider,
+    suggestedFileName = 'my-key-vault'
+  ): Promise<void> {
     const storage = this.requireStorage();
     const picked = await storage.openVaultOrFile({
       purpose: 'key-vault',
       preferredProvider: provider,
       acceptFormats: ['yantra-vault'],
-      suggestedFileName: 'my-key-vault',
+      suggestedFileName,
     });
     if (!picked.contentText) throw new Error('Selected vault file is empty.');
     const envelope = JSON.parse(picked.contentText) as EncryptedEnvelope;
@@ -208,7 +373,24 @@ export class VaultManager {
     if (picked.shareUrl) this.activeVaultUrl = picked.shareUrl;
   }
 
-  // --- 3. PUSH / PULL SHARED ACCESS INVITES (CROSS-CLOUD OPAQUE) ---
+  public async revokeAndRotatePassphrase(
+    newPassphrase: string,
+    provider?: StorageProvider,
+    suggestedFileName = 'my-key-vault'
+  ): Promise<string | undefined> {
+    if (this.activeRole !== 'owner' || !this.activeVault) {
+      throw new Error('Unlock your owner vault before rotating the passphrase.');
+    }
+    if (!newPassphrase.trim()) {
+      throw new Error('Enter a new passphrase to rotate and revoke previous invites.');
+    }
+    this.activePassphrase = newPassphrase;
+    this.activeVault.issuedInvites = [];
+    this.activeVault.updatedAt = new Date().toISOString();
+    return this.saveOwnerVault(provider, suggestedFileName);
+  }
+
+  // --- 3. PUSH / PULL SHARED ACCESS INVITES ---
 
   public buildPullAccessRequestMessage(ownerHint?: string): string {
     const session = this.auth?.getSession();
@@ -216,14 +398,15 @@ export class VaultManager {
     return [
       `Hi${ownerHint ? ` ${ownerHint}` : ''},`,
       `${requester} is requesting Shared Access to your AI Key Vault.`,
-      `Please generate an encrypted .yantra-invite bundle and share your vault file as View-Only.`,
+      `Please generate an encrypted invite bundle and share your vault file as View-Only.`,
     ].join('\n');
   }
 
   public async generatePushInviteBundle(
     invitePasscode: string,
     overrideVaultShareUrl?: string,
-    allowedLabs?: string[]
+    allowedLabs?: string[],
+    inviteLabel = 'Shared Invite'
   ): Promise<void> {
     if (this.activeRole !== 'owner' || !this.activeVault || !this.activePassphrase) {
       throw new Error('Unlock your own vault first to share access.');
@@ -253,6 +436,14 @@ export class VaultManager {
         suggestedFileName: 'shared-access-invite',
       }
     );
+
+    const record: IssuedInviteRecord = {
+      id: `inv_${Date.now()}`,
+      label: inviteLabel,
+      allowedLabs,
+      issuedAt: invitePayload.issuedAt,
+    };
+    this.activeVault.issuedInvites = [record, ...(this.activeVault.issuedInvites || [])];
   }
 
   public async acceptSharedAccessInvite(invitePasscode: string, provider?: StorageProvider): Promise<void> {
@@ -306,7 +497,7 @@ export class VaultManager {
     return url;
   }
 
-  // --- 4. OPAQUE AI EXECUTION (KEYS NEVER RETURNED TO BENEFICIARY UI) ---
+  // --- 4. OPAQUE AI EXECUTION ---
 
   public async executeModelRequest(params: {
     labId: string;
@@ -314,7 +505,7 @@ export class VaultManager {
     endpointPath: string;
     body: unknown;
   }): Promise<Response> {
-    if (!this.activeVault) throw new Error('Unlock My Vault or connect Shared Access first.');
+    if (!this.activeVault) throw new Error('Unlock your Key Vault or connect Shared Access first.');
     const catalog = await this.fetchGlobalCatalog();
     const lab = catalog.labs.find((l) => l.id === params.labId);
     const keyEntry = this.activeVault.labKeys[params.labId];
@@ -346,7 +537,7 @@ export class VaultManager {
     });
   }
 
-  // --- 5. CONTENT VAULT (MANAN & MANTHAN: PRIVATE DRAFT -> 1-TAP PUBLISH) ---
+  // --- 5. CONTENT VAULT ---
 
   public async savePrivateDraft(
     item: Omit<ContentManifestItem, 'visibility' | 'updatedAt' | 'authorEmail' | 'authorName'>,
