@@ -21,11 +21,11 @@ export class VaultManager {
   private activeVaultUrl: string | null = null;
 
   constructor(
-    private auth: YantraAuth,
-    private storage: ByodStorage,
+    private auth?: YantraAuth,
+    private storage?: ByodStorage,
     private registryUrl = 'https://project-yantra.github.io/yantra-sdk/global-models.json'
   ) {}
-
+  
   // --- 1. GLOBAL MODEL REGISTRY (READ-ONLY) ---
 
   public async fetchGlobalCatalog(forceRefresh = false): Promise<GlobalModelCatalog> {
