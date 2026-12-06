@@ -2,13 +2,18 @@ export type AuthProvider = 'google' | 'microsoft' | 'apple' | 'local';
 export type StorageProvider = 'google-drive' | 'onedrive' | 'local';
 export type VaultRole = 'owner' | 'beneficiary'; // UI maps to: 'My Vault' | 'Shared Access'
 export type ModelTier = 'high' | 'medium' | 'low';
-export type ApiProtocol = 'openai-compatible' | 'google-gemini' | 'anthropic' | 'sarvam' | 'custom';
+export type ApiProtocol = 'openai-compatible' | 'google-gemini' | 'anthropic' | 'sarvam' | 'local' | 'custom';
 
 export type ExportFormat =
   | 'm4a' | 'webm' | 'wav'
   | 'md' | 'pdf' | 'docx' | 'txt'
   | 'json' | 'opml' | 'mm' | 'svg' | 'png'
   | 'yantra-vault' | 'yantra-invite';
+
+export interface StorageLocation {
+  target: StorageProvider;
+  folderName: string;
+}
 
 export interface UserSession {
   id: string;
@@ -27,6 +32,18 @@ export interface ModelSpec {
   tier: ModelTier;
   capabilities: Array<'chat' | 'audio' | 'transcription' | 'vision' | 'reasoning'>;
   enabled: boolean;
+}
+
+export interface RegistryModel {
+  id: string;
+  label: string;
+  provider: string;
+  labId: string;
+  labName: string;
+  protocol: ApiProtocol;
+  tier: ModelTier;
+  enabled: boolean;
+  capabilities: Array<'chat' | 'audio' | 'transcription' | 'vision' | 'reasoning'>;
 }
 
 export interface LabDefinition {
