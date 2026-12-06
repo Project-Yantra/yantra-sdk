@@ -224,13 +224,15 @@ export class YantraAuth {
     return this.session;
   }
 
-  public async getCloudAccessToken(provider?: AuthProvider | StorageProvider | string): Promise<string> {
-    if (this.session?.accessToken) {
-      return Promise.resolve(this.session.accessToken);
-    }
-    const signedIn = await this.signIn(provider || 'google');
-    return signedIn.accessToken ?? '';
+  public async getCloudAccessToken(
+  provider?: AuthProvider | StorageProvider | string
+): Promise<string> {
+  if (this.session?.accessToken) {
+    return this.session.accessToken;
   }
+  const signedIn = await this.signIn(provider || 'google');
+  return signedIn.accessToken ?? '';
+}
 
   public async registerPasskey(_label?: string): Promise<boolean> {
     const credentialId = randomBase64Url(24);
