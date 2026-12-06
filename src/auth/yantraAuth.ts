@@ -75,6 +75,24 @@ export class YantraAuth {
     return Boolean(target) && admins.includes(target);
   }
 
+  private buildSession(params: {
+    id?: string;
+    email: string;
+    name: string;
+    provider: AuthProvider;
+    accessToken?: string;
+  }): UserSession {
+    return {
+      id: params.id || `${params.provider}:${params.email}`,
+      email: params.email,
+      name: params.name,
+      provider: params.provider,
+      accessToken: params.accessToken,
+      isAdmin: this.isAdmin(params.email),
+      expiresAt: Date.now() + 3600 * 1000,
+    };
+  }
+
   public signOut(): void {
     this.session = null;
     this.vaultUnlocked = false;
@@ -149,6 +167,10 @@ export class YantraAuth {
     return true;
   }
 
+  public lock(): void {
+    this.lockVault();
+  }
+
   public lockVault(): void {
     this.vaultUnlocked = false;
     this.cachedPassphrase = null;
@@ -169,23 +191,26 @@ export class YantraAuth {
 
     if (normalizedProvider === 'google' && this.config.nativeGoogleSignIn) {
       const nativeUser = await this.config.nativeGoogleSignIn();
-      const session: UserSession = {
+      const session = this.buildSession({
+        id: nativeUser.id,
         email: nativeUser.email,
         name: nativeUser.name,
         provider: 'google',
         accessToken: nativeUser.accessToken,
-        expiresAt: Date.now() + 3600 * 1000,
-      };
+      });
       this.persistSession(session);
       return session;
     }
 
-    const fallbackSession: UserSession = {
-      email: this.session?.email || 'user@local.yantra',
-      name: this.session?.name || 'Yantra User',
+    const email = this.session?.email || 'user@local.yantra';
+    const name = this.session?.name || 'Yantra User';
+    const fallbackSession = this.buildSession({
+      id: this.session?.id,
+      email,
+      name,
       provider: normalizedProvider,
-      expiresAt: Date.now() + 3600 * 1000,
-    };
+      accessToken: this.session?.accessToken,
+    });
     this.persistSession(fallbackSession);
     return fallbackSession;
   }
@@ -200,9 +225,11 @@ export class YantraAuth {
   }
 
   public async getCloudAccessToken(provider?: AuthProvider | StorageProvider | string): Promise<string> {
-    if (this.session?.accessToken) return this.session.accessToken;
+    if (this.session?.accessToken) {
+      return Promise.resolve(this.session.accessToken);
+    }
     const signedIn = await this.signIn(provider || 'google');
-    return signedIn.accessToken || '';
+    return signedIn.accessToken ?? '';
   }
 
   public async registerPasskey(_label?: string): Promise<boolean> {
