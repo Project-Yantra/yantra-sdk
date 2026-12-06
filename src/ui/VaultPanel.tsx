@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { YantraAuth } from '../auth/yantraAuth.js';
 import { VaultManager } from '../vault/VaultManager.js';
-import { GlobalModelCatalog, StorageProvider, UserSession, VaultRole } from '../types.js';
+import { GlobalModelCatalog } from '../types.js';
 
 export interface VaultPanelProps {
   auth: YantraAuth;
@@ -14,287 +14,324 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   vaultManager,
   onVaultStateChange,
 }) => {
-  const [session, setSession] = useState<UserSession | null>(auth.getSession());
-  const [role, setRole] = useState<VaultRole>('owner');
-  const [catalog, setCatalog] = useState<GlobalModelCatalog | null>(null);
-  const [storageProvider, setStorageProvider] = useState<StorageProvider>(
-    auth.getDefaultStorageProvider()
+  const [catalog, setCatalog] = useState<GlobalModelCatalog | null>(() =>
+    vaultManager.getCachedCatalog()
   );
-
-  // Owner state
-  const [passphrase, setPassphrase] = useState('');
-  const [selectedLabId, setSelectedLabId] = useState('');
-  const [labKeyInput, setLabKeyInput] = useState('');
+  const [draftKeys, setDraftKeys] = useState<Record<string, string>>({});
+  const [inviteLabel, setInviteLabel] = useState('');
   const [invitePasscode, setInvitePasscode] = useState('');
-  const [cloudShareLink, setCloudShareLink] = useState('');
-
-  // Shared Access state
-  const [acceptPasscode, setAcceptPasscode] = useState('');
-  const [pullRequestText, setPullRequestText] = useState('');
-
-  // Feedback
-  const [statusMsg, setStatusMsg] = useState<string>('');
-  const [errorMsg, setErrorMsg] = useState<string>('');
+  const [vaultShareUrl, setVaultShareUrl] = useState('');
+  const [rotatePassphrase, setRotatePassphrase] = useState('');
+  const [feedback, setFeedback] = useState('');
+  const [tick, setTick] = useState(0);
 
   useEffect(() => {
-    auth.handleRedirectCallback()
-      .then((s: UserSession | null) => {
-        if (s) {
-          setSession(s);
-          setStorageProvider(auth.getDefaultStorageProvider());
-        }
-      })
-      .catch((err: unknown) => setErrorMsg((err as Error).message));
+    vaultManager
+      .fetchGlobalCatalog()
+      .then((c) => setCatalog(c))
+      .catch(() => {});
+  }, [vaultManager]);
 
-    vaultManager.fetchGlobalCatalog()
-      .then((cat: GlobalModelCatalog) => {
-        setCatalog(cat);
-        if (cat.labs.length > 0) setSelectedLabId(cat.labs[0].id);
-      })
-      .catch((err: unknown) => setErrorMsg((err as Error).message));
-  }, [auth, vaultManager]);
+  const isOwner = vaultManager.getRole() === 'owner';
+  const isUnlocked = vaultManager.isVaultUnlocked();
+  const maskedKeys = vaultManager.getMaskedLabKeys();
+  const issuedInvites = vaultManager.listIssuedInvites();
+  const activeStorage = auth.getDefaultStorageProvider();
 
-  const clearAlerts = () => {
-    setStatusMsg('');
-    setErrorMsg('');
-  };
-
-  const handleCreateOrUnlockOwner = async (mode: 'create' | 'unlock') => {
-    clearAlerts();
+  const handleSaveKey = (labId: string) => {
+    const val = (draftKeys[labId] || '').trim();
+    if (!val) return;
     try {
-      if (!passphrase.trim()) throw new Error('Enter a vault passphrase.');
-      if (mode === 'create') {
-        vaultManager.createNewOwnerVault(passphrase);
-        setStatusMsg('New personal vault created in memory. Add your Lab keys and save to drive.');
-      } else {
-        await vaultManager.unlockOwnerVault(passphrase, storageProvider);
-        setStatusMsg('My Vault unlocked.');
-      }
+      vaultManager.setLabApiKey({ labId, apiKey: val });
+      setDraftKeys((prev) => ({ ...prev, [labId]: '' }));
+      setFeedback(`Updated API key for ${labId}. Click "Save Encrypted Vault" to persist.`);
+      setTick((t) => t + 1);
       onVaultStateChange?.();
     } catch (err) {
-      setErrorMsg((err as Error).message);
+      setFeedback((err as Error).message);
     }
   };
 
-  const handleSaveLabKey = async () => {
-    clearAlerts();
+  const handlePersistVault = async () => {
+    setFeedback('');
     try {
-      if (!selectedLabId || !labKeyInput.trim()) {
-        throw new Error('Select a lab and paste its API key.');
-      }
-      vaultManager.setLabApiKey({ labId: selectedLabId, apiKey: labKeyInput.trim() });
-      const savedUrl = await vaultManager.saveOwnerVault(storageProvider);
-      if (savedUrl) setCloudShareLink(savedUrl);
-      setLabKeyInput('');
-      setStatusMsg('Lab API key saved and vault synced.');
+      const shareUrl = await vaultManager.saveOwnerVault(activeStorage);
+      if (shareUrl) setVaultShareUrl(shareUrl);
+      setFeedback(`Encrypted vault saved to ${activeStorage}.`);
       onVaultStateChange?.();
     } catch (err) {
-      setErrorMsg((err as Error).message);
+      setFeedback((err as Error).message);
     }
   };
 
-  const handleGeneratePushInvite = async () => {
-    clearAlerts();
+  const handleSendInvite = async () => {
+    setFeedback('');
     try {
-      if (!invitePasscode.trim()) throw new Error('Set an invite passcode to share with the recipient.');
-      await vaultManager.generatePushInviteBundle(invitePasscode.trim(), cloudShareLink.trim() || undefined);
-      setStatusMsg('Encrypted Shared Access invite downloaded. Send the file and passcode to your recipient.');
+      if (!invitePasscode.trim()) throw new Error('Enter a one-time invite passcode.');
+      await vaultManager.generatePushInviteBundle(
+        invitePasscode.trim(),
+        vaultShareUrl.trim() || undefined,
+        undefined,
+        inviteLabel.trim() || 'Shared Member'
+      );
+      setInviteLabel('');
+      setInvitePasscode('');
+      setTick((t) => t + 1);
+      setFeedback('Encrypted invite bundle downloaded. Share the file and passcode separately.');
     } catch (err) {
-      setErrorMsg((err as Error).message);
+      setFeedback((err as Error).message);
     }
   };
 
-  const handleAcceptInvite = async () => {
-    clearAlerts();
+  const handleRevokeRotate = async () => {
+    setFeedback('');
     try {
-      if (!acceptPasscode.trim()) throw new Error('Enter the invite passcode provided by the owner.');
-      await vaultManager.acceptSharedAccessInvite(acceptPasscode.trim(), storageProvider);
-      setStatusMsg('Connected to Shared Access vault. Keys remain hidden and managed automatically.');
+      await vaultManager.revokeAndRotatePassphrase(rotatePassphrase.trim(), activeStorage);
+      setRotatePassphrase('');
+      setTick((t) => t + 1);
+      setFeedback('Vault passphrase rotated and re-encrypted. All previous invites are now revoked.');
       onVaultStateChange?.();
     } catch (err) {
-      setErrorMsg((err as Error).message);
+      setFeedback((err as Error).message);
     }
   };
+
+  const btnStyle: React.CSSProperties = {
+    padding: '8px 12px',
+    borderRadius: '6px',
+    border: '1px solid #C8BFB2',
+    background: '#FAF7F0',
+    color: '#2B2622',
+    fontSize: '12.5px',
+    fontWeight: 600,
+    cursor: 'pointer',
+  };
+
+  const primaryBtnStyle: React.CSSProperties = {
+    ...btnStyle,
+    background: '#B85D3B',
+    borderColor: '#B85D3B',
+    color: '#FAF7F0',
+  };
+
+  const inputStyle: React.CSSProperties = {
+    padding: '8px 10px',
+    borderRadius: '6px',
+    border: '1px solid #C8BFB2',
+    background: '#FBF8F1',
+    color: '#2B2622',
+    fontSize: '12.5px',
+  };
+
+  if (!isUnlocked) {
+    return (
+      <div
+        style={{
+          padding: '16px',
+          borderRadius: '10px',
+          border: '1px solid #D6CFC4',
+          background: '#FAF7F0',
+          fontSize: '13px',
+          color: '#5C544C',
+        }}
+      >
+        Vault is currently locked. Switch or unlock a Workspace to manage API keys and invites.
+      </div>
+    );
+  }
 
   return (
-    <div className="vault-account-container" style={{ display: 'grid', gap: '1rem' }}>
-      {/* 1. Unified Identity & BYOD Cloud Connection */}
-      <section style={{ padding: '1rem', border: '1px solid #d6cfc7', borderRadius: '10px' }}>
-        <h3 style={{ marginTop: 0 }}>Account & Cloud Drive (BYOD)</h3>
-        {!session ? (
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-            <button type="button" onClick={() => auth.signIn('google')}>
-              Continue with Google (Personal / Workspace)
+    <div key={tick} style={{ display: 'grid', gap: '16px' }}>
+      {/* API Keys Card */}
+      <section
+        style={{
+          padding: '16px',
+          borderRadius: '10px',
+          border: '1px solid #D6CFC4',
+          background: '#FAF7F0',
+          display: 'grid',
+          gap: '12px',
+        }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+          <h3
+            style={{
+              margin: 0,
+              fontFamily: 'Garamond, "EB Garamond", Georgia, serif',
+              fontSize: '20px',
+            }}
+          >
+            AI Provider Keys
+          </h3>
+          {isOwner && (
+            <button type="button" style={primaryBtnStyle} onClick={handlePersistVault}>
+              Save Encrypted Vault
             </button>
-            <button type="button" onClick={() => auth.signIn('microsoft')}>
-              Continue with Microsoft (Personal / Work)
-            </button>
-            <button type="button" onClick={() => auth.signIn('local').then(setSession)}>
-              Use Local Device Only
-            </button>
-          </div>
+          )}
+        </div>
+
+        {!isOwner ? (
+          <p style={{ margin: 0, fontSize: '13px', color: '#635B52' }}>
+            Connected via Shared Access. Keys are active in memory and never exposed to the UI.
+          </p>
         ) : (
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-            <div>
-              <strong>{session.name}</strong> ({session.email}) — <em>{session.provider}</em>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                auth.signOut();
-                setSession(null);
-              }}
-            >
-              Sign Out
-            </button>
-          </div>
-        )}
-
-        <div style={{ marginTop: '0.75rem' }}>
-          <label>
-            Active Storage Location:{' '}
-            <select
-              value={storageProvider}
-              onChange={(e) => setStorageProvider(e.target.value as StorageProvider)}
-            >
-              <option value="google-drive">Google Drive</option>
-              <option value="onedrive">Microsoft OneDrive</option>
-              <option value="local">Local Device</option>
-            </select>
-          </label>
-        </div>
-      </section>
-
-      {/* 2. Role Switcher: My Vault vs. Shared Access */}
-      <section style={{ padding: '1rem', border: '1px solid #d6cfc7', borderRadius: '10px' }}>
-        <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '1rem' }}>
-          <button
-            type="button"
-            onClick={() => { clearAlerts(); setRole('owner'); }}
-            style={{ fontWeight: role === 'owner' ? 'bold' : 'normal' }}
-          >
-            My Vault (Own Keys)
-          </button>
-          <button
-            type="button"
-            onClick={() => { clearAlerts(); setRole('beneficiary'); }}
-            style={{ fontWeight: role === 'beneficiary' ? 'bold' : 'normal' }}
-          >
-            Shared Access (Use Invited Keys)
-          </button>
-        </div>
-
-        {role === 'owner' ? (
-          <div style={{ display: 'grid', gap: '0.75rem' }}>
-            <div>
-              <input
-                type="password"
-                placeholder="Vault Passphrase"
-                value={passphrase}
-                onChange={(e) => setPassphrase(e.target.value)}
-              />
-              <button type="button" onClick={() => handleCreateOrUnlockOwner('unlock')} style={{ marginLeft: '0.5rem' }}>
-                Unlock Existing Vault
-              </button>
-              <button type="button" onClick={() => handleCreateOrUnlockOwner('create')} style={{ marginLeft: '0.5rem' }}>
-                Create New Vault
-              </button>
-            </div>
-
-            {vaultManager.isVaultUnlocked() && (
-              <>
-                <div style={{ borderTop: '1px solid #e6e0d8', paddingTop: '0.75rem' }}>
-                  <strong>Lab API Key (One Key per Lab)</strong>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginTop: '0.5rem' }}>
-                    <select value={selectedLabId} onChange={(e) => setSelectedLabId(e.target.value)}>
-                      {catalog?.labs.map((lab) => (
-                        <option key={lab.id} value={lab.id}>
-                          {lab.name} ({lab.models.filter((m) => m.enabled).length} models)
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="password"
-                      placeholder="Paste Lab API Key"
-                      value={labKeyInput}
-                      onChange={(e) => setLabKeyInput(e.target.value)}
-                    />
-                    <button type="button" onClick={handleSaveLabKey}>
-                      Save Key & Sync Vault
-                    </button>
-                  </div>
-                  <small>
-                    Configured Labs: {vaultManager.getConfiguredLabIds().join(', ') || 'None yet'}
-                  </small>
-                </div>
-
-                <div style={{ borderTop: '1px solid #e6e0d8', paddingTop: '0.75rem' }}>
-                  <strong>Share Access (Generate Encrypted Invite)</strong>
-                  <div style={{ display: 'grid', gap: '0.5rem', marginTop: '0.5rem' }}>
-                    <input
-                      type="text"
-                      placeholder="View-Only Cloud Share Link to your Vault file"
-                      value={cloudShareLink}
-                      onChange={(e) => setCloudShareLink(e.target.value)}
-                    />
-                    <div style={{ display: 'flex', gap: '0.5rem' }}>
+          <div style={{ display: 'grid', gap: '10px' }}>
+            {(catalog?.labs || [])
+              .filter((lab) => lab.protocol !== 'local')
+              .map((lab) => {
+                const existing = maskedKeys[lab.id];
+                return (
+                  <div
+                    key={lab.id}
+                    style={{
+                      display: 'grid',
+                      gap: '6px',
+                      padding: '10px 12px',
+                      borderRadius: '8px',
+                      border: '1px solid #E5DED2',
+                      background: '#FBF8F1',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <strong style={{ fontSize: '13.5px' }}>{lab.name}</strong>
+                      <span
+                        style={{
+                          fontFamily: 'ui-monospace, monospace',
+                          fontSize: '10.5px',
+                          color: existing?.masked ? '#2E6B3E' : '#8A7F73',
+                        }}
+                      >
+                        {existing?.masked ? `● ACTIVE (${existing.masked})` : '○ NO KEY'}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', gap: '8px' }}>
                       <input
                         type="password"
-                        placeholder="Set One-Time Invite Passcode"
-                        value={invitePasscode}
-                        onChange={(e) => setInvitePasscode(e.target.value)}
+                        value={draftKeys[lab.id] || ''}
+                        onChange={(e) =>
+                          setDraftKeys((prev) => ({ ...prev, [lab.id]: e.target.value }))
+                        }
+                        placeholder={existing?.masked ? 'Enter new key to replace' : `Enter ${lab.name} API key`}
+                        style={{ ...inputStyle, flex: 1 }}
                       />
-                      <button type="button" onClick={handleGeneratePushInvite}>
-                        Download Encrypted Invite
+                      <button type="button" style={btnStyle} onClick={() => handleSaveKey(lab.id)}>
+                        Apply
                       </button>
                     </div>
                   </div>
-                </div>
-              </>
-            )}
-          </div>
-        ) : (
-          <div style={{ display: 'grid', gap: '0.75rem' }}>
-            <div>
-              <strong>Accept Shared Access Invite</strong>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginTop: '0.5rem' }}>
-                <input
-                  type="password"
-                  placeholder="Enter Invite Passcode"
-                  value={acceptPasscode}
-                  onChange={(e) => setAcceptPasscode(e.target.value)}
-                />
-                <button type="button" onClick={handleAcceptInvite}>
-                  Select Invite File & Connect
-                </button>
-              </div>
-            </div>
-
-            <div style={{ borderTop: '1px solid #e6e0d8', paddingTop: '0.75rem' }}>
-              <strong>Request Shared Access (Pull)</strong>
-              <div style={{ marginTop: '0.5rem' }}>
-                <button
-                  type="button"
-                  onClick={() => setPullRequestText(vaultManager.buildPullAccessRequestMessage())}
-                >
-                  Generate Request Message
-                </button>
-                {pullRequestText && (
-                  <textarea
-                    readOnly
-                    rows={3}
-                    value={pullRequestText}
-                    style={{ width: '100%', marginTop: '0.5rem' }}
-                  />
-                )}
-              </div>
-            </div>
+                );
+              })}
           </div>
         )}
       </section>
 
-      {statusMsg && <div style={{ color: '#1b5e20', fontWeight: 500 }}>{statusMsg}</div>}
-      {errorMsg && <div style={{ color: '#b71c1c', fontWeight: 500 }}>{errorMsg}</div>}
+      {/* Invites & Revocation Card (Owner Only) */}
+      {isOwner && (
+        <section
+          style={{
+            padding: '16px',
+            borderRadius: '10px',
+            border: '1px solid #D6CFC4',
+            background: '#FAF7F0',
+            display: 'grid',
+            gap: '12px',
+          }}
+        >
+          <h3
+            style={{
+              margin: 0,
+              fontFamily: 'Garamond, "EB Garamond", Georgia, serif',
+              fontSize: '20px',
+            }}
+          >
+            Shared Access &amp; Revocation
+          </h3>
+
+          <div style={{ display: 'grid', gap: '8px' }}>
+            <input
+              type="text"
+              value={inviteLabel}
+              onChange={(e) => setInviteLabel(e.target.value)}
+              placeholder="Recipient label (e.g. Family, Teammate)"
+              style={inputStyle}
+            />
+            <input
+              type="text"
+              value={vaultShareUrl}
+              onChange={(e) => setVaultShareUrl(e.target.value)}
+              placeholder="View-Only cloud link to your .vault file"
+              style={inputStyle}
+            />
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <input
+                type="password"
+                value={invitePasscode}
+                onChange={(e) => setInvitePasscode(e.target.value)}
+                placeholder="One-time invite passcode"
+                style={{ ...inputStyle, flex: 1 }}
+              />
+              <button type="button" style={btnStyle} onClick={handleSendInvite}>
+                Generate Invite
+              </button>
+            </div>
+          </div>
+
+          {issuedInvites.length > 0 && (
+            <div style={{ fontSize: '12px', color: '#5C544C', display: 'grid', gap: '4px' }}>
+              <strong>Issued Invites ({issuedInvites.length}):</strong>
+              {issuedInvites.map((inv) => (
+                <div key={inv.id}>
+                  · {inv.label} — {new Date(inv.issuedAt).toLocaleDateString()}
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div
+            style={{
+              borderTop: '1px solid #E5DED2',
+              paddingTop: '12px',
+              display: 'flex',
+              gap: '8px',
+              flexWrap: 'wrap',
+            }}
+          >
+            <input
+              type="password"
+              value={rotatePassphrase}
+              onChange={(e) => setRotatePassphrase(e.target.value)}
+              placeholder="New vault passphrase to revoke all invites"
+              style={{ ...inputStyle, flex: 1, minWidth: '200px' }}
+            />
+            <button
+              type="button"
+              onClick={handleRevokeRotate}
+              style={{
+                ...btnStyle,
+                borderColor: '#A33E2B',
+                color: '#A33E2B',
+              }}
+            >
+              Revoke &amp; Rotate Key
+            </button>
+          </div>
+        </section>
+      )}
+
+      {feedback && (
+        <div
+          style={{
+            padding: '10px 12px',
+            borderRadius: '6px',
+            background: '#F3EFE6',
+            border: '1px solid #C8BFB2',
+            fontSize: '12.5px',
+            color: '#3B342D',
+          }}
+        >
+          {feedback}
+        </div>
+      )}
     </div>
   );
 };
