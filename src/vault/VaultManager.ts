@@ -13,6 +13,17 @@ import { YantraAuth } from '../auth/yantraAuth.js';
 import { ByodStorage } from '../storage/ByodStorage.js';
 import { decryptEnvelope, encryptEnvelope } from './CryptoEngine.js';
 
+export interface CatalogModelSummary {
+  id: string;
+  label: string;
+  provider: string;
+  labId: string;
+  labName: string;
+  tier: string;
+  enabled: boolean;
+  capabilities: Array<'chat' | 'audio' | 'transcription' | 'vision' | 'reasoning'>;
+}
+
 export class VaultManager {
   private catalog: GlobalModelCatalog | null = null;
   private activeVault: KeyVaultPayload | null = null;
@@ -25,7 +36,14 @@ export class VaultManager {
     private storage?: ByodStorage,
     private registryUrl = 'https://project-yantra.github.io/yantra-sdk/global-models.json'
   ) {}
-  
+
+  private requireStorage(): ByodStorage {
+    if (!this.storage) {
+      throw new Error('BYOD storage adapter is not initialized.');
+    }
+    return this.storage;
+  }
+
   // --- 1. GLOBAL MODEL REGISTRY (READ-ONLY) ---
 
   public async fetchGlobalCatalog(forceRefresh = false): Promise<GlobalModelCatalog> {
@@ -36,6 +54,10 @@ export class VaultManager {
     return this.catalog;
   }
 
+  public getCachedCatalog(): GlobalModelCatalog | null {
+    return this.catalog;
+  }
+
   public getEnabledModelsForStage(
     capability?: 'chat' | 'audio' | 'transcription' | 'vision' | 'reasoning'
   ): Array<{ labId: string; labName: string; model: ModelSpec }> {
@@ -43,7 +65,6 @@ export class VaultManager {
     const results: Array<{ labId: string; labName: string; model: ModelSpec }> = [];
 
     for (const lab of this.catalog.labs) {
-      // Only surface labs that have a key in the unlocked vault (or all enabled if vault locked)
       const hasKey = this.activeVault ? Boolean(this.activeVault.labKeys[lab.id]?.apiKey) : true;
       if (!hasKey) continue;
 
@@ -54,6 +75,62 @@ export class VaultManager {
       }
     }
     return results;
+  }
+
+  public listAllModels(): CatalogModelSummary[] {
+    if (!this.catalog) {
+      void this.fetchGlobalCatalog().catch(() => {});
+      return [];
+    }
+
+    const results: CatalogModelSummary[] = [];
+    for (const lab of this.catalog.labs) {
+      for (const model of lab.models) {
+        if (!model.enabled) continue;
+        results.push({
+          id: model.id,
+          label: `${lab.name} — ${model.label}`,
+          provider: lab.id,
+          labId: lab.id,
+          labName: lab.name,
+          tier: model.tier,
+          enabled: model.enabled,
+          capabilities: model.capabilities,
+        });
+      }
+    }
+    return results;
+  }
+
+  public getFunctionModels(_appId?: string, stageId?: string): CatalogModelSummary[] {
+    const all = this.listAllModels();
+    if (!stageId) return all;
+
+    const normalized = stageId.toLowerCase();
+    const isAudio = normalized.includes('shruti') || normalized.includes('01');
+    const filtered = all.filter((m) =>
+      isAudio
+        ? m.capabilities.includes('transcription') || m.capabilities.includes('audio')
+        : m.capabilities.includes('chat') || m.capabilities.includes('reasoning')
+    );
+    return filtered.length > 0 ? filtered : all;
+  }
+
+  public getProviderKey(providerId: string): string {
+    if (!this.activeVault || !providerId) return '';
+    const direct = this.activeVault.labKeys[providerId]?.apiKey;
+    if (direct) return direct;
+
+    const normalized = providerId.toLowerCase();
+    for (const [labId, entry] of Object.entries(this.activeVault.labKeys)) {
+      if (
+        labId.toLowerCase().includes(normalized) ||
+        entry.customProtocol?.toLowerCase().includes(normalized)
+      ) {
+        if (entry.apiKey) return entry.apiKey;
+      }
+    }
+    return '';
   }
 
   // --- 2. KEY VAULT (OWNER: MY VAULT) ---
@@ -67,7 +144,7 @@ export class VaultManager {
   }
 
   public createNewOwnerVault(passphrase: string): KeyVaultPayload {
-    const email = this.auth.getSession()?.email || 'local@device';
+    const email = this.auth?.getSession()?.email || 'local@device';
     this.activePassphrase = passphrase;
     this.activeRole = 'owner';
     this.activeVault = {
@@ -99,8 +176,9 @@ export class VaultManager {
     if (this.activeRole !== 'owner' || !this.activeVault || !this.activePassphrase) {
       throw new Error('Unlock your vault before saving.');
     }
+    const storage = this.requireStorage();
     const envelope = await encryptEnvelope(this.activeVault, this.activePassphrase, 'yantra-vault');
-    const saved = await this.storage.saveVaultOrFile(
+    const saved = await storage.saveVaultOrFile(
       JSON.stringify(envelope, null, 2),
       'yantra-vault',
       {
@@ -114,7 +192,8 @@ export class VaultManager {
   }
 
   public async unlockOwnerVault(passphrase: string, provider?: StorageProvider): Promise<void> {
-    const picked = await this.storage.openVaultOrFile({
+    const storage = this.requireStorage();
+    const picked = await storage.openVaultOrFile({
       purpose: 'key-vault',
       preferredProvider: provider,
       acceptFormats: ['yantra-vault'],
@@ -131,7 +210,7 @@ export class VaultManager {
   // --- 3. PUSH / PULL SHARED ACCESS INVITES (CROSS-CLOUD OPAQUE) ---
 
   public buildPullAccessRequestMessage(ownerHint?: string): string {
-    const session = this.auth.getSession();
+    const session = this.auth?.getSession();
     const requester = session ? `${session.name} (${session.email})` : 'A team/family member';
     return [
       `Hi${ownerHint ? ` ${ownerHint}` : ''},`,
@@ -152,18 +231,19 @@ export class VaultManager {
     if (!vaultUrl) {
       throw new Error('Save your vault to Google Drive or OneDrive first so it has a cloud link.');
     }
+    const storage = this.requireStorage();
 
     const invitePayload: InviteDecryptedPayload = {
       ownerEmail: this.activeVault.ownerEmail,
       vaultUrl,
       vaultPassphrase: this.activePassphrase,
-      sourceCloud: this.auth.getDefaultStorageProvider(),
+      sourceCloud: this.auth?.getDefaultStorageProvider() || 'local',
       allowedLabs,
       issuedAt: new Date().toISOString(),
     };
 
     const envelope = await encryptEnvelope(invitePayload, invitePasscode, 'yantra-invite');
-    await this.storage.saveVaultOrFile(
+    await storage.saveVaultOrFile(
       JSON.stringify(envelope, null, 2),
       'yantra-invite',
       {
@@ -175,7 +255,8 @@ export class VaultManager {
   }
 
   public async acceptSharedAccessInvite(invitePasscode: string, provider?: StorageProvider): Promise<void> {
-    const picked = await this.storage.openVaultOrFile({
+    const storage = this.requireStorage();
+    const picked = await storage.openVaultOrFile({
       purpose: 'invite-bundle',
       preferredProvider: provider,
       acceptFormats: ['yantra-invite'],
@@ -186,12 +267,10 @@ export class VaultManager {
     const inviteEnvelope = JSON.parse(picked.contentText) as EncryptedEnvelope;
     const invite = await decryptEnvelope<InviteDecryptedPayload>(inviteEnvelope, invitePasscode);
 
-    // Cross-cloud HTTPS fetch with CORS-safe fallback
     const remoteRes = await this.fetchCrossCloudVault(invite.vaultUrl);
     const vaultEnvelope = (await remoteRes.json()) as EncryptedEnvelope;
     const decryptedVault = await decryptEnvelope<KeyVaultPayload>(vaultEnvelope, invite.vaultPassphrase);
 
-    // Restrict labs if Owner scoped the invite
     if (invite.allowedLabs?.length) {
       const filtered: Record<string, LabKeyEntry> = {};
       for (const labId of invite.allowedLabs) {
@@ -200,7 +279,6 @@ export class VaultManager {
       decryptedVault.labKeys = filtered;
     }
 
-    // Stored in memory only—UI never exposes raw keys or invite.vaultUrl
     this.activeVault = decryptedVault;
     this.activeRole = 'beneficiary';
     this.activePassphrase = null;
@@ -217,12 +295,10 @@ export class VaultManager {
   }
 
   private normalizeDirectDownloadUrl(url: string): string {
-    // Convert standard Google Drive share links to direct media links
     const driveMatch = url.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
     if (driveMatch?.[1]) {
       return `https://drive.google.com/uc?export=download&id=${driveMatch[1]}`;
     }
-    // Convert standard OneDrive share links to direct download
     if (url.includes('1drv.ms') || url.includes('onedrive.live.com')) {
       return url.includes('?') ? `${url}&download=1` : `${url}?download=1`;
     }
@@ -275,7 +351,8 @@ export class VaultManager {
     item: Omit<ContentManifestItem, 'visibility' | 'updatedAt' | 'authorEmail' | 'authorName'>,
     content: string | Blob | ArrayBuffer
   ): Promise<ContentManifestItem> {
-    const session = this.auth.getSession();
+    const storage = this.requireStorage();
+    const session = this.auth?.getSession();
     const record: ContentManifestItem = {
       ...item,
       authorEmail: session?.email || 'local@device',
@@ -284,7 +361,7 @@ export class VaultManager {
       updatedAt: new Date().toISOString(),
     };
 
-    await this.storage.saveVaultOrFile(content, item.format, {
+    await storage.saveVaultOrFile(content, item.format, {
       purpose: 'content',
       suggestedFileName: `draft-${item.fileName}`,
     });
@@ -298,8 +375,9 @@ export class VaultManager {
     sharedFolderId: string,
     targetProvider?: StorageProvider
   ): Promise<ContentManifestItem> {
+    const storage = this.requireStorage();
     const publishedName = `${draft.stage}-${draft.authorName.replace(/\s+/g, '_')}-${Date.now()}.${draft.format}`;
-    await this.storage.saveVaultOrFile(content, draft.format, {
+    await storage.saveVaultOrFile(content, draft.format, {
       purpose: 'content',
       preferredProvider: targetProvider,
       folderId: sharedFolderId,
@@ -312,94 +390,5 @@ export class VaultManager {
       visibility: 'shared',
       updatedAt: new Date().toISOString(),
     };
-  }
-
-  // --- 6. BACKWARD-COMPATIBILITY SHIMS FOR SAAR V1 CALL SITES ---
-
-  public getFunctionModels(stage?: string): Array<{
-    id: string;
-    label: string;
-    labId: string;
-    labName: string;
-    tier: string;
-    enabled: boolean;
-  }> {
-    const normalized = (stage || '').toLowerCase();
-    const capability = normalized === 'shruti' ? 'transcription' : 'chat';
-    const matches = this.getEnabledModelsForStage(capability);
-    const list = matches.length > 0 ? matches : this.getEnabledModelsForStage();
-    return list.map(({ labId, labName, model }) => ({
-      id: model.id,
-      label: `${labName} — ${model.label}`,
-      labId,
-      labName,
-      tier: model.tier,
-      enabled: model.enabled,
-    }));
-  }
-
-  public getModelsForFunction(stage?: string) {
-    return this.getFunctionModels(stage);
-  }
-
-  public getActiveModels(stage?: string) {
-    return this.getFunctionModels(stage);
-  }
-
-  public listModels(stage?: string) {
-    return this.getFunctionModels(stage);
-  }
-
-  public getSelectedModel(stage?: string) {
-    return this.getFunctionModels(stage)[0] || null;
-  }
-
-  public async getCatalog() {
-    return this.fetchGlobalCatalog();
-  }
-
-  public listAllModels(stage?: string) {
-    if (!this.catalog) return [];
-    const results: Array<{
-      id: string;
-      label: string;
-      labId: string;
-      labName: string;
-      tier: string;
-      enabled: boolean;
-      capabilities: string[];
-    }> = [];
-
-    for (const lab of this.catalog.labs) {
-      for (const model of lab.models) {
-        results.push({
-          id: model.id,
-          label: `${lab.name} — ${model.label}`,
-          labId: lab.id,
-          labName: lab.name,
-          tier: model.tier,
-          enabled: model.enabled,
-          capabilities: model.capabilities,
-        });
-      }
-    }
-
-    if (!stage) return results;
-    const normalized = stage.toLowerCase();
-    const capability = normalized === 'shruti' ? 'transcription' : 'chat';
-    const filtered = results.filter((m) => m.capabilities.includes(capability));
-    return filtered.length > 0 ? filtered : results;
-  }
-
-  public getAllModels(stage?: string) {
-    return this.listAllModels(stage);
-  }
-
-  public getLabs() {
-    return this.catalog?.labs || [];
-  }
-
-  public getLab(labId: string) {
-    return this.catalog?.labs.find((l) => l.id === labId) || null;
   }
 }
