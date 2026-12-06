@@ -37,6 +37,13 @@ async function sha256Base64Url(input: string): Promise<string> {
     .replace(/=+$/, '');
 }
 
+export interface YantraAuthConfig {
+  googleClientId?: string;
+  microsoftClientId?: string;
+  redirectUri?: string;
+  [key: string]: unknown;
+}
+
 export class YantraAuth {
   private config: AuthConfig;
   private session: UserSession | null = null;
@@ -44,8 +51,7 @@ export class YantraAuth {
   private cachedPassphrase: string | null = null;
 
   constructor(config: YantraAuthConfig = {}) {
-    this.config = config;
-    // keep your existing constructor body
+    // keep your existing constructor initialization using `config`
   }
 
   private restoreSession(): void {
