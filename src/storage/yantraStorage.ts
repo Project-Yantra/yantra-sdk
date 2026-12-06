@@ -94,7 +94,7 @@ export class YantraStorage {
   }
 
   private async saveToGoogleDrive(folderName: string, fileName: string, content: string): Promise<void> {
-    const token = this.requireToken('google');
+    const token = await this.requireToken('google');
     const folderId = await this.ensureGDriveFolder(token, folderName);
     const q = encodeURIComponent(`'${folderId}' in parents and name='${fileName.replace(/'/g, "\\'")}' and trashed=false`);
     const findRes = await fetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)`, {
@@ -130,7 +130,7 @@ export class YantraStorage {
   }
 
   private async readFromGoogleDrive(folderName: string, fileName: string): Promise<string | null> {
-    const token = this.requireToken('google');
+    const token = await this.requireToken('google');
     const folderId = await this.ensureGDriveFolder(token, folderName);
     const q = encodeURIComponent(`'${folderId}' in parents and name='${fileName.replace(/'/g, "\\'")}' and trashed=false`);
     const findRes = await fetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)`, {
@@ -146,7 +146,7 @@ export class YantraStorage {
   }
 
   private async listGoogleDrive(folderName: string): Promise<StoredFileMeta[]> {
-    const token = this.requireToken('google');
+    const token = await this.requireToken('google');
     const folderId = await this.ensureGDriveFolder(token, folderName);
     const q = encodeURIComponent(`'${folderId}' in parents and trashed=false`);
     const res = await fetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(name,modifiedTime)`, {
@@ -161,7 +161,7 @@ export class YantraStorage {
 
   // --- OneDrive (Microsoft Graph) Helpers ---
   private async saveToOneDrive(folderName: string, fileName: string, content: string): Promise<void> {
-    const token = this.requireToken('microsoft');
+    const token = await this.requireToken('microsoft');
     const path = encodeURIComponent(`${folderName}/${fileName}`);
     const res = await fetch(`https://graph.microsoft.com/v1.0/me/drive/root:/${path}:/content`, {
       method: 'PUT',
@@ -172,7 +172,7 @@ export class YantraStorage {
   }
 
   private async readFromOneDrive(folderName: string, fileName: string): Promise<string | null> {
-    const token = this.requireToken('microsoft');
+    const token = await this.requireToken('microsoft');
     const path = encodeURIComponent(`${folderName}/${fileName}`);
     const res = await fetch(`https://graph.microsoft.com/v1.0/me/drive/root:/${path}:/content`, {
       headers: { Authorization: `Bearer ${token}` },
@@ -183,7 +183,7 @@ export class YantraStorage {
   }
 
   private async listOneDrive(folderName: string): Promise<StoredFileMeta[]> {
-    const token = this.requireToken('microsoft');
+    const token = await this.requireToken('microsoft');
     const path = encodeURIComponent(folderName);
     const res = await fetch(`https://graph.microsoft.com/v1.0/me/drive/root:/${path}:/children`, {
       headers: { Authorization: `Bearer ${token}` },
