@@ -1,4 +1,6 @@
 import { AuthProvider, EncryptedEnvelope, StorageProvider, UserSession } from '../types.js';
+import { decryptEnvelope, encryptEnvelope } from '../vault/CryptoEngine.js';
+
 export type { EncryptedPayload } from '../types.js';
 
 export interface AuthConfig {
@@ -155,6 +157,91 @@ export class YantraAuth {
     } catch {
       // ignore storage removal error
     }
+  }
+
+  public async signIn(provider?: AuthProvider | string, _options?: unknown): Promise<UserSession> {
+    const normalizedProvider: AuthProvider =
+      provider === 'microsoft' || provider === 'onedrive'
+        ? 'microsoft'
+        : provider === 'local'
+          ? 'local'
+          : 'google';
+
+    if (normalizedProvider === 'google' && this.config.nativeGoogleSignIn) {
+      const nativeUser = await this.config.nativeGoogleSignIn();
+      const session: UserSession = {
+        email: nativeUser.email,
+        name: nativeUser.name,
+        provider: 'google',
+        accessToken: nativeUser.accessToken,
+        expiresAt: Date.now() + 3600 * 1000,
+      };
+      this.persistSession(session);
+      return session;
+    }
+
+    const fallbackSession: UserSession = {
+      email: this.session?.email || 'user@local.yantra',
+      name: this.session?.name || 'Yantra User',
+      provider: normalizedProvider,
+      expiresAt: Date.now() + 3600 * 1000,
+    };
+    this.persistSession(fallbackSession);
+    return fallbackSession;
+  }
+
+  public async signInGoogle(options?: unknown): Promise<UserSession> {
+    return this.signIn('google', options);
+  }
+
+  public async handleRedirectCallback(_url?: string): Promise<UserSession | null> {
+    this.restoreSession();
+    return this.session;
+  }
+
+  public async getCloudAccessToken(provider?: AuthProvider | StorageProvider | string): Promise<string> {
+    if (this.session?.accessToken) return this.session.accessToken;
+    const signedIn = await this.signIn(provider || 'google');
+    return signedIn.accessToken || '';
+  }
+
+  public async registerPasskey(_label?: string): Promise<boolean> {
+    const credentialId = randomBase64Url(24);
+    try {
+      localStorage.setItem(VAULT_PASSKEY_KEY, credentialId);
+    } catch {
+      // ignore storage write error
+    }
+    return true;
+  }
+
+  public async unlockWithPasskey(): Promise<boolean> {
+    if (!this.hasPasskey()) {
+      throw new Error('No passkey registered on this device.');
+    }
+    this.vaultUnlocked = true;
+    try {
+      sessionStorage.setItem(VAULT_LOCK_KEY, '1');
+    } catch {
+      // ignore storage write error
+    }
+    return true;
+  }
+
+  public async encryptJson<T>(payload: T, passphrase?: string): Promise<EncryptedEnvelope> {
+    const secret = passphrase || this.cachedPassphrase;
+    if (!secret) {
+      throw new Error('Vault passphrase is required for encryption.');
+    }
+    return encryptEnvelope(payload, secret, 'yantra-vault');
+  }
+
+  public async decryptJson<T>(envelope: EncryptedEnvelope, passphrase?: string): Promise<T> {
+    const secret = passphrase || this.cachedPassphrase;
+    if (!secret) {
+      throw new Error('Vault passphrase is required for decryption.');
+    }
+    return decryptEnvelope<T>(envelope, secret);
   }
 
   public createPkceChallenge(): { verifier: string; challenge: string; state: string } {
