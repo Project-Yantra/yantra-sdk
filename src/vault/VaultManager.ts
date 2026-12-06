@@ -22,11 +22,11 @@ import { decryptEnvelope, encryptEnvelope } from './CryptoEngine.js';
 
 export type CatalogModelSummary = RegistryModel;
 
-const STORAGE_LOCS_KEY = 'sutra_storage_locations_v3';
-const VAULT_DESCS_KEY = 'sutra_vault_descriptors_v3';
-const WORKSPACES_KEY = 'sutra_workspaces_v3';
-const ACTIVE_WS_KEY = 'sutra_active_workspace_id_v3';
-const MODEL_OVERRIDES_KEY = 'sutra_model_registry_overrides_v3';
+const STORAGE_LOCS_CACHE_KEY = 'sutra_storage_locations_v2';
+const VAULT_DESCS_CACHE_KEY = 'sutra_vault_descriptors_v2';
+const WORKSPACES_CACHE_KEY = 'sutra_workspaces_v2';
+const ACTIVE_WORKSPACE_KEY = 'sutra_active_workspace_id_v2';
+const MODEL_OVERRIDES_KEY = 'sutra_model_overrides_v2';
 
 export class VaultManager {
   private catalog: GlobalModelCatalog | null = null;
@@ -34,6 +34,7 @@ export class VaultManager {
   private activeRole: VaultRole = 'owner';
   private activePassphrase: string | null = null;
   private activeVaultUrl: string | null = null;
+  private activeVaultId: string | null = null;
 
   constructor(
     private auth?: YantraAuth,
@@ -48,72 +49,113 @@ export class VaultManager {
     return this.storage;
   }
 
-  // --- 0. WORKSPACE, STORAGE LOCATION & VAULT METADATA CACHE (NON-SENSITIVE) ---
+  // --- 0. LOCAL METADATA CACHE (WORKSPACES, STORAGES, VAULT DESCRIPTORS) ---
 
   public listStorageLocations(): StorageLocationConfig[] {
     try {
-      const raw = localStorage.getItem(STORAGE_LOCS_KEY);
+      const raw = localStorage.getItem(STORAGE_LOCS_CACHE_KEY);
       return raw ? (JSON.parse(raw) as StorageLocationConfig[]) : [];
     } catch {
       return [];
     }
   }
 
-  public saveStorageLocation(loc: StorageLocationConfig): StorageLocationConfig[] {
-    const existing = this.listStorageLocations().filter((l) => l.id !== loc.id);
-    const next = [loc, ...existing];
-    localStorage.setItem(STORAGE_LOCS_KEY, JSON.stringify(next));
-    return next;
+  public saveStorageLocationConfig(loc: Omit<StorageLocationConfig, 'id' | 'createdAt'> & { id?: string }): StorageLocationConfig {
+    const existing = this.listStorageLocations();
+    const record: StorageLocationConfig = {
+      id: loc.id || `stor_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      label: loc.label.trim() || `${loc.provider} / ${loc.folderName}`,
+      provider: loc.provider,
+      folderName: loc.folderName.trim() || 'SaarWorkspace',
+      folderId: loc.folderId,
+      createdAt: new Date().toISOString(),
+    };
+    const next = [record, ...existing.filter((x) => x.id !== record.id)];
+    localStorage.setItem(STORAGE_LOCS_CACHE_KEY, JSON.stringify(next));
+    return record;
   }
 
   public listVaultDescriptors(): KeyVaultDescriptor[] {
     try {
-      const raw = localStorage.getItem(VAULT_DESCS_KEY);
+      const raw = localStorage.getItem(VAULT_DESCS_CACHE_KEY);
       return raw ? (JSON.parse(raw) as KeyVaultDescriptor[]) : [];
     } catch {
       return [];
     }
   }
 
-  public saveVaultDescriptor(desc: KeyVaultDescriptor): KeyVaultDescriptor[] {
-    const existing = this.listVaultDescriptors().filter((v) => v.id !== desc.id);
-    const next = [desc, ...existing];
-    localStorage.setItem(VAULT_DESCS_KEY, JSON.stringify(next));
-    return next;
+  public saveVaultDescriptor(desc: Omit<KeyVaultDescriptor, 'id' | 'createdAt'> & { id?: string }): KeyVaultDescriptor {
+    const existing = this.listVaultDescriptors();
+    const record: KeyVaultDescriptor = {
+      id: desc.id || `vlt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: desc.name.trim() || 'Personal Vault',
+      role: desc.role,
+      storageProvider: desc.storageProvider,
+      fileName: desc.fileName.trim() || 'my-key-vault',
+      shareUrl: desc.shareUrl,
+      createdAt: new Date().toISOString(),
+    };
+    const next = [record, ...existing.filter((x) => x.id !== record.id)];
+    localStorage.setItem(VAULT_DESCS_CACHE_KEY, JSON.stringify(next));
+    return record;
   }
 
   public listWorkspaces(): WorkspaceConfig[] {
     try {
-      const raw = localStorage.getItem(WORKSPACES_KEY);
+      const raw = localStorage.getItem(WORKSPACES_CACHE_KEY);
       return raw ? (JSON.parse(raw) as WorkspaceConfig[]) : [];
     } catch {
       return [];
     }
   }
 
-  public saveWorkspace(ws: WorkspaceConfig): WorkspaceConfig[] {
-    const existing = this.listWorkspaces().filter((w) => w.id !== ws.id);
-    const next = [ws, ...existing];
-    localStorage.setItem(WORKSPACES_KEY, JSON.stringify(next));
-    return next;
+  public saveWorkspace(ws: Omit<WorkspaceConfig, 'id' | 'updatedAt'> & { id?: string }): WorkspaceConfig {
+    const existing = this.listWorkspaces();
+    const record: WorkspaceConfig = {
+      id: ws.id || `ws_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: ws.name.trim() || 'Personal Workspace',
+      storageId: ws.storageId,
+      vaultId: ws.vaultId,
+      updatedAt: new Date().toISOString(),
+    };
+    const next = [record, ...existing.filter((x) => x.id !== record.id)];
+    localStorage.setItem(WORKSPACES_CACHE_KEY, JSON.stringify(next));
+    this.setActiveWorkspace(record.id);
+    return record;
+  }
+
+  public deleteWorkspace(workspaceId: string): void {
+    const next = this.listWorkspaces().filter((w) => w.id !== workspaceId);
+    localStorage.setItem(WORKSPACES_CACHE_KEY, JSON.stringify(next));
+    if (localStorage.getItem(ACTIVE_WORKSPACE_KEY) === workspaceId) {
+      localStorage.removeItem(ACTIVE_WORKSPACE_KEY);
+    }
   }
 
   public getActiveWorkspace(): WorkspaceConfig | null {
-    const id = localStorage.getItem(ACTIVE_WS_KEY);
-    if (!id) return null;
-    return this.listWorkspaces().find((w) => w.id === id) || null;
+    const activeId = localStorage.getItem(ACTIVE_WORKSPACE_KEY);
+    const all = this.listWorkspaces();
+    if (activeId) {
+      const match = all.find((w) => w.id === activeId);
+      if (match) return match;
+    }
+    return all[0] || null;
   }
 
   public setActiveWorkspace(workspaceId: string): WorkspaceConfig | null {
-    const ws = this.listWorkspaces().find((w) => w.id === workspaceId) || null;
-    if (ws) {
-      localStorage.setItem(ACTIVE_WS_KEY, ws.id);
-      const loc = this.listStorageLocations().find((l) => l.id === ws.storageLocationId);
-      if (loc && this.auth) {
-        this.auth.setDefaultStorageProvider(loc.provider);
+    const match = this.listWorkspaces().find((w) => w.id === workspaceId) || null;
+    if (match) {
+      localStorage.setItem(ACTIVE_WORKSPACE_KEY, match.id);
+      const storageLoc = this.listStorageLocations().find((s) => s.id === match.storageId);
+      if (storageLoc && this.auth) {
+        this.auth.setDefaultStorageProvider(storageLoc.provider);
       }
     }
-    return ws;
+    return match;
+  }
+
+  public getActiveVaultId(): string | null {
+    return this.activeVaultId;
   }
 
   // --- 1. GLOBAL MODEL REGISTRY & OVERRIDES ---
@@ -146,8 +188,7 @@ export class VaultManager {
     } else {
       set.add(modelId);
     }
-    overrides.disabledModelIds = Array.from(set);
-    this.saveModelOverrides(overrides);
+    this.saveModelOverrides({ ...overrides, disabledModelIds: Array.from(set) });
   }
 
   public addCustomModel(entry: {
@@ -158,11 +199,11 @@ export class VaultManager {
     model: ModelSpec;
   }): void {
     const overrides = this.getModelOverrides();
-    overrides.customModels = [
-      entry,
-      ...overrides.customModels.filter((c) => c.model.id !== entry.model.id),
-    ];
-    this.saveModelOverrides(overrides);
+    const filtered = overrides.customModels.filter((c) => c.model.id !== entry.model.id);
+    this.saveModelOverrides({
+      ...overrides,
+      customModels: [...filtered, entry],
+    });
   }
 
   public async fetchGlobalCatalog(forceRefresh = false): Promise<GlobalModelCatalog> {
@@ -180,43 +221,45 @@ export class VaultManager {
   public getEnabledModelsForStage(
     capability?: 'chat' | 'audio' | 'transcription' | 'vision' | 'reasoning'
   ): Array<{ labId: string; labName: string; model: ModelSpec }> {
-    const all = this.listAllModels().filter((m) => m.enabled);
+    const overrides = this.getModelOverrides();
+    const disabled = new Set(overrides.disabledModelIds);
     const results: Array<{ labId: string; labName: string; model: ModelSpec }> = [];
 
-    for (const m of all) {
-      const hasKey = this.activeVault ? Boolean(this.activeVault.labKeys[m.labId]?.apiKey) : true;
-      if (!hasKey && m.protocol !== 'local') continue;
-      if (capability && !m.capabilities.includes(capability)) continue;
+    if (!this.catalog) {
+      void this.fetchGlobalCatalog().catch(() => {});
+    } else {
+      for (const lab of this.catalog.labs) {
+        const hasKey = this.activeVault ? Boolean(this.activeVault.labKeys[lab.id]?.apiKey) : true;
+        if (!hasKey && lab.protocol !== 'local') continue;
 
-      results.push({
-        labId: m.labId,
-        labName: m.labName,
-        model: {
-          id: m.id,
-          label: m.label,
-          tier: m.tier,
-          capabilities: m.capabilities,
-          enabled: m.enabled,
-        },
-      });
+        for (const model of lab.models) {
+          if (!model.enabled || disabled.has(model.id)) continue;
+          if (capability && !model.capabilities.includes(capability)) continue;
+          results.push({ labId: lab.id, labName: lab.name, model });
+        }
+      }
     }
+
+    for (const custom of overrides.customModels) {
+      if (!custom.model.enabled || disabled.has(custom.model.id)) continue;
+      if (capability && !custom.model.capabilities.includes(capability)) continue;
+      results.push({ labId: custom.labId, labName: custom.labName, model: custom.model });
+    }
+
     return results;
   }
 
-  public listAllModels(includeDisabled = false): RegistryModel[] {
-    if (!this.catalog) {
-      void this.fetchGlobalCatalog().catch(() => {});
-    }
-
+  public listAllModels(): RegistryModel[] {
     const overrides = this.getModelOverrides();
-    const disabledSet = new Set(overrides.disabledModelIds);
+    const disabled = new Set(overrides.disabledModelIds);
     const results: RegistryModel[] = [];
 
-    if (this.catalog) {
+    if (!this.catalog) {
+      void this.fetchGlobalCatalog().catch(() => {});
+    } else {
       for (const lab of this.catalog.labs) {
         for (const model of lab.models) {
-          const isEnabled = model.enabled && !disabledSet.has(model.id);
-          if (!includeDisabled && !isEnabled) continue;
+          if (!model.enabled || disabled.has(model.id)) continue;
           results.push({
             id: model.id,
             label: `${lab.name} — ${model.label}`,
@@ -225,7 +268,7 @@ export class VaultManager {
             labName: lab.name,
             protocol: lab.protocol,
             tier: model.tier,
-            enabled: isEnabled,
+            enabled: model.enabled,
             capabilities: model.capabilities,
           });
         }
@@ -233,8 +276,7 @@ export class VaultManager {
     }
 
     for (const custom of overrides.customModels) {
-      const isEnabled = custom.model.enabled && !disabledSet.has(custom.model.id);
-      if (!includeDisabled && !isEnabled) continue;
+      if (!custom.model.enabled || disabled.has(custom.model.id)) continue;
       results.push({
         id: custom.model.id,
         label: `${custom.labName} — ${custom.model.label}`,
@@ -243,7 +285,7 @@ export class VaultManager {
         labName: custom.labName,
         protocol: custom.protocol,
         tier: custom.model.tier,
-        enabled: isEnabled,
+        enabled: custom.model.enabled,
         capabilities: custom.model.capabilities,
       });
     }
@@ -253,7 +295,7 @@ export class VaultManager {
 
   public getModel(modelId: string): RegistryModel | undefined {
     if (!modelId) return undefined;
-    return this.listAllModels(true).find((m) => m.id === modelId);
+    return this.listAllModels().find((m) => m.id === modelId);
   }
 
   public getFunctionModels(_appId?: string, stageId?: string): RegistryModel[] {
@@ -287,6 +329,17 @@ export class VaultManager {
     return '';
   }
 
+  public getMaskedLabKeys(): Record<string, { masked: string; updatedAt: string }> {
+    if (!this.activeVault) return {};
+    const out: Record<string, { masked: string; updatedAt: string }> = {};
+    for (const [labId, entry] of Object.entries(this.activeVault.labKeys)) {
+      const k = entry.apiKey || '';
+      const masked = k.length > 6 ? `${'•'.repeat(8)}${k.slice(-4)}` : k ? '••••••' : '';
+      out[labId] = { masked, updatedAt: entry.updatedAt };
+    }
+    return out;
+  }
+
   // --- 2. KEY VAULT (OWNER: MY VAULT) ---
 
   public getRole(): VaultRole {
@@ -297,10 +350,11 @@ export class VaultManager {
     return this.activeVault !== null;
   }
 
-  public createNewOwnerVault(passphrase: string): KeyVaultPayload {
+  public createNewOwnerVault(passphrase: string, vaultId?: string): KeyVaultPayload {
     const email = this.auth?.getSession()?.email || 'local@device';
     this.activePassphrase = passphrase;
     this.activeRole = 'owner';
+    this.activeVaultId = vaultId || `vlt_${Date.now()}`;
     this.activeVault = {
       version: '2.0',
       ownerEmail: email,
@@ -324,11 +378,9 @@ export class VaultManager {
 
   public getConfiguredLabIds(): string[] {
     if (!this.activeVault) return [];
-    return Object.keys(this.activeVault.labKeys);
-  }
-
-  public listIssuedInvites(): IssuedInviteRecord[] {
-    return this.activeVault?.issuedInvites || [];
+    return Object.keys(this.activeVault.labKeys).filter((id) =>
+      Boolean(this.activeVault?.labKeys[id]?.apiKey)
+    );
   }
 
   public async saveOwnerVault(
@@ -356,6 +408,7 @@ export class VaultManager {
   public async unlockOwnerVault(
     passphrase: string,
     provider?: StorageProvider,
+    vaultId?: string,
     suggestedFileName = 'my-key-vault'
   ): Promise<void> {
     const storage = this.requireStorage();
@@ -370,34 +423,22 @@ export class VaultManager {
     this.activeVault = await decryptEnvelope<KeyVaultPayload>(envelope, passphrase);
     this.activePassphrase = passphrase;
     this.activeRole = 'owner';
+    this.activeVaultId = vaultId || this.activeVaultId || `vlt_${Date.now()}`;
     if (picked.shareUrl) this.activeVaultUrl = picked.shareUrl;
   }
 
-  public async revokeAndRotatePassphrase(
-    newPassphrase: string,
-    provider?: StorageProvider,
-    suggestedFileName = 'my-key-vault'
-  ): Promise<string | undefined> {
-    if (this.activeRole !== 'owner' || !this.activeVault) {
-      throw new Error('Unlock your owner vault before rotating the passphrase.');
-    }
-    if (!newPassphrase.trim()) {
-      throw new Error('Enter a new passphrase to rotate and revoke previous invites.');
-    }
-    this.activePassphrase = newPassphrase;
-    this.activeVault.issuedInvites = [];
-    this.activeVault.updatedAt = new Date().toISOString();
-    return this.saveOwnerVault(provider, suggestedFileName);
-  }
+  // --- 3. SHARED ACCESS INVITES & REVOCATION ---
 
-  // --- 3. PUSH / PULL SHARED ACCESS INVITES ---
+  public listIssuedInvites(): IssuedInviteRecord[] {
+    return this.activeVault?.issuedInvites || [];
+  }
 
   public buildPullAccessRequestMessage(ownerHint?: string): string {
     const session = this.auth?.getSession();
     const requester = session ? `${session.name} (${session.email})` : 'A team/family member';
     return [
       `Hi${ownerHint ? ` ${ownerHint}` : ''},`,
-      `${requester} is requesting Shared Access to your AI Key Vault.`,
+      `${requester} is requesting Shared Access to your Key Vault.`,
       `Please generate an encrypted invite bundle and share your vault file as View-Only.`,
     ].join('\n');
   }
@@ -406,7 +447,7 @@ export class VaultManager {
     invitePasscode: string,
     overrideVaultShareUrl?: string,
     allowedLabs?: string[],
-    inviteLabel = 'Shared Invite'
+    recipientLabel = 'Shared Member'
   ): Promise<void> {
     if (this.activeRole !== 'owner' || !this.activeVault || !this.activePassphrase) {
       throw new Error('Unlock your own vault first to share access.');
@@ -427,26 +468,44 @@ export class VaultManager {
     };
 
     const envelope = await encryptEnvelope(invitePayload, invitePasscode, 'yantra-invite');
-    await storage.saveVaultOrFile(
-      JSON.stringify(envelope, null, 2),
-      'yantra-invite',
-      {
-        purpose: 'invite-bundle',
-        preferredProvider: 'local',
-        suggestedFileName: 'shared-access-invite',
-      }
-    );
+    await storage.saveVaultOrFile(JSON.stringify(envelope, null, 2), 'yantra-invite', {
+      purpose: 'invite-bundle',
+      preferredProvider: 'local',
+      suggestedFileName: 'shared-access-invite',
+    });
 
     const record: IssuedInviteRecord = {
       id: `inv_${Date.now()}`,
-      label: inviteLabel,
+      label: recipientLabel.trim() || 'Shared Member',
       allowedLabs,
       issuedAt: invitePayload.issuedAt,
     };
     this.activeVault.issuedInvites = [record, ...(this.activeVault.issuedInvites || [])];
+    this.activeVault.updatedAt = new Date().toISOString();
   }
 
-  public async acceptSharedAccessInvite(invitePasscode: string, provider?: StorageProvider): Promise<void> {
+  public async revokeAndRotatePassphrase(
+    newPassphrase: string,
+    provider?: StorageProvider,
+    suggestedFileName = 'my-key-vault'
+  ): Promise<void> {
+    if (this.activeRole !== 'owner' || !this.activeVault) {
+      throw new Error('Only the vault owner can revoke invites and rotate the passphrase.');
+    }
+    if (!newPassphrase || newPassphrase.trim().length < 4) {
+      throw new Error('Enter a new passphrase (at least 4 characters) to rotate your vault.');
+    }
+    this.activePassphrase = newPassphrase;
+    this.activeVault.issuedInvites = [];
+    this.activeVault.updatedAt = new Date().toISOString();
+    await this.saveOwnerVault(provider, suggestedFileName);
+  }
+
+  public async acceptSharedAccessInvite(
+    invitePasscode: string,
+    provider?: StorageProvider,
+    vaultId?: string
+  ): Promise<void> {
     const storage = this.requireStorage();
     const picked = await storage.openVaultOrFile({
       purpose: 'invite-bundle',
@@ -475,13 +534,16 @@ export class VaultManager {
     this.activeRole = 'beneficiary';
     this.activePassphrase = null;
     this.activeVaultUrl = null;
+    this.activeVaultId = vaultId || `shared_${Date.now()}`;
   }
 
   private async fetchCrossCloudVault(vaultUrl: string): Promise<Response> {
     const normalizedUrl = this.normalizeDirectDownloadUrl(vaultUrl);
     const res = await fetch(normalizedUrl, { mode: 'cors' });
     if (!res.ok) {
-      throw new Error('Could not reach the shared cloud vault. Confirm View-Only link sharing is enabled.');
+      throw new Error(
+        'Could not reach the shared cloud vault. Confirm View-Only link sharing is enabled.'
+      );
     }
     return res;
   }
@@ -502,85 +564,4 @@ export class VaultManager {
   public async executeModelRequest(params: {
     labId: string;
     modelId: string;
-    endpointPath: string;
-    body: unknown;
-  }): Promise<Response> {
-    if (!this.activeVault) throw new Error('Unlock your Key Vault or connect Shared Access first.');
-    const catalog = await this.fetchGlobalCatalog();
-    const lab = catalog.labs.find((l) => l.id === params.labId);
-    const keyEntry = this.activeVault.labKeys[params.labId];
-
-    if (!lab || !keyEntry?.apiKey) {
-      throw new Error(`No active API key configured for ${lab?.name || params.labId}.`);
-    }
-
-    const baseUrl = (keyEntry.customBaseUrl || lab.baseUrl).replace(/\/$/, '');
-    const protocol = keyEntry.customProtocol || lab.protocol;
-    const url = `${baseUrl}${params.endpointPath.startsWith('/') ? '' : '/'}${params.endpointPath}`;
-
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (protocol === 'anthropic') {
-      headers['x-api-key'] = keyEntry.apiKey;
-      headers['anthropic-version'] = '2023-06-01';
-    } else if (protocol === 'sarvam') {
-      headers['api-subscription-key'] = keyEntry.apiKey;
-    } else if (protocol === 'google-gemini') {
-      headers['x-goog-api-key'] = keyEntry.apiKey;
-    } else {
-      headers['Authorization'] = `Bearer ${keyEntry.apiKey}`;
-    }
-
-    return fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(params.body),
-    });
-  }
-
-  // --- 5. CONTENT VAULT ---
-
-  public async savePrivateDraft(
-    item: Omit<ContentManifestItem, 'visibility' | 'updatedAt' | 'authorEmail' | 'authorName'>,
-    content: string | Blob | ArrayBuffer
-  ): Promise<ContentManifestItem> {
-    const storage = this.requireStorage();
-    const session = this.auth?.getSession();
-    const record: ContentManifestItem = {
-      ...item,
-      authorEmail: session?.email || 'local@device',
-      authorName: session?.name || 'Local User',
-      visibility: 'private-draft',
-      updatedAt: new Date().toISOString(),
-    };
-
-    await storage.saveVaultOrFile(content, item.format, {
-      purpose: 'content',
-      suggestedFileName: `draft-${item.fileName}`,
-    });
-
-    return record;
-  }
-
-  public async publishDraftToSharedFolder(
-    draft: ContentManifestItem,
-    content: string | Blob | ArrayBuffer,
-    sharedFolderId: string,
-    targetProvider?: StorageProvider
-  ): Promise<ContentManifestItem> {
-    const storage = this.requireStorage();
-    const publishedName = `${draft.stage}-${draft.authorName.replace(/\s+/g, '_')}-${Date.now()}.${draft.format}`;
-    await storage.saveVaultOrFile(content, draft.format, {
-      purpose: 'content',
-      preferredProvider: targetProvider,
-      folderId: sharedFolderId,
-      suggestedFileName: publishedName,
-    });
-
-    return {
-      ...draft,
-      fileName: publishedName,
-      visibility: 'shared',
-      updatedAt: new Date().toISOString(),
-    };
-  }
-}
+    endp
