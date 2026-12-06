@@ -1,6 +1,6 @@
 export type AuthProvider = 'google' | 'microsoft' | 'apple' | 'local';
 export type StorageProvider = 'google-drive' | 'onedrive' | 'local';
-export type VaultRole = 'owner' | 'beneficiary';
+export type VaultRole = 'owner' | 'beneficiary'; // UI maps to: 'My Vault' | 'Shared Access'
 export type ModelTier = 'high' | 'medium' | 'low';
 export type ApiProtocol = 'openai-compatible' | 'google-gemini' | 'anthropic' | 'sarvam' | 'local' | 'custom';
 
@@ -37,8 +37,8 @@ export interface KeyVaultDescriptor {
 export interface WorkspaceConfig {
   id: string;
   name: string;
-  storageLocationId: string;
-  keyVaultId: string;
+  storageId: string;
+  vaultId: string;
   updatedAt: string;
 }
 
