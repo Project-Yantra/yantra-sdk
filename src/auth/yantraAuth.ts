@@ -43,9 +43,9 @@ export class YantraAuth {
   private vaultUnlocked = false;
   private cachedPassphrase: string | null = null;
 
-  constructor(config: AuthConfig) {
+  constructor(config: YantraAuthConfig = {}) {
     this.config = config;
-    this.restoreSession();
+    // keep your existing constructor body
   }
 
   private restoreSession(): void {
