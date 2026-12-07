@@ -79,6 +79,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
     return vaultManager.saveWorkspace({
       name: wsName.trim() || 'Personal Workspace',
       storageId: loc.id,
+      vaultId: `vlt_${Date.now()}`,
     });
   };
 
