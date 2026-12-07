@@ -547,6 +547,8 @@ export class VaultManager {
       ? 'mannan'
       : normalized.includes('manthan')
       ? 'manthan'
+      : normalized.includes('translation') || normalized.includes('04')
+      ? 'translation'
       : '';
 
     const assignedModelId = stageKey ? this.activeVault?.stageAssignments?.[stageKey]?.modelId : '';
