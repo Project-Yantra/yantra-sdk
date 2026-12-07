@@ -1,4 +1,4 @@
-import { ApiProtocol, RegistryModel, YantraRegistry } from '../registry/yantraRegistry';
+import { ApiProtocol, RegistryModel } from '../types.js';
 
 export interface GenerateRequest {
   modelCatalogId: string;
@@ -27,45 +27,92 @@ export interface KeyValidationResult {
   message: string;
 }
 
+interface RegistryLike {
+  getModel(modelId: string): RegistryModel | undefined;
+  resolveApiKey?(model: RegistryModel): string;
+  getProviderKey?(providerId: string): string;
+  getCachedCatalog?(): {
+    labs?: Array<{ id: string; baseUrl?: string; protocol?: ApiProtocol }>;
+  } | null;
+}
+
 async function blobToBase64(blob: Blob): Promise<string> {
   const buf = await blob.arrayBuffer();
   const bytes = new Uint8Array(buf);
+  const chunkSize = 0x8000;
   let bin = '';
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
   return btoa(bin);
 }
 
-export class YantraModelAPI {
-  private registry: YantraRegistry;
+function isGeminiProtocol(protocol: string): boolean {
+  return protocol === 'gemini' || protocol === 'google-gemini';
+}
 
-  constructor(registry: YantraRegistry) {
+export class YantraModelAPI {
+  private registry: RegistryLike;
+
+  constructor(registry: RegistryLike) {
     this.registry = registry;
   }
 
-  private resolve(modelCatalogId: string): { model: RegistryModel; apiKey: string } {
+  private resolve(modelCatalogId: string): {
+    model: RegistryModel;
+    modelId: string;
+    baseUrl: string;
+    apiKey: string;
+  } {
     const model = this.registry.getModel(modelCatalogId);
-    if (!model) throw new Error(`Model "${modelCatalogId}" not found in Yantra Registry.`);
-    const apiKey = this.registry.resolveApiKey(model);
-    if (model.protocol !== 'local' && !apiKey) {
-      throw new Error(`Missing API key for provider "${model.provider}". Add it in Yantra Vault.`);
+    if (!model) {
+      throw new Error(`Model "${modelCatalogId}" not found in Yantra Registry.`);
     }
-    return { model, apiKey };
+
+    const labId = (model as unknown as { labId?: string }).labId || model.provider;
+    const apiKey =
+      (typeof this.registry.resolveApiKey === 'function'
+        ? this.registry.resolveApiKey(model)
+        : '') ||
+      (typeof this.registry.getProviderKey === 'function'
+        ? this.registry.getProviderKey(labId) || this.registry.getProviderKey(model.provider)
+        : '');
+
+    if (model.protocol !== 'local' && !apiKey) {
+      throw new Error(`Missing API key for provider "${labId}". Add it in Yantra Vault.`);
+    }
+
+    const catalogLab = this.registry
+      .getCachedCatalog?.()
+      ?.labs?.find((l) => l.id === labId || l.id === model.provider);
+
+    const baseUrl = (
+      (model as unknown as { baseUrl?: string }).baseUrl ||
+      catalogLab?.baseUrl ||
+      ''
+    ).replace(/\/+$/, '');
+
+    if (model.protocol !== 'local' && !baseUrl) {
+      throw new Error(`No API Base URL configured for "${labId}" in Yantra Kosh.`);
+    }
+
+    const modelId = (model as unknown as { modelId?: string }).modelId || model.id;
+    return { model, modelId, baseUrl, apiKey };
   }
 
-  /**
-   * Live lightweight check to verify an API key works for a given protocol & base URL.
-   */
   async validateProviderKey(
     protocol: ApiProtocol,
     baseUrl: string,
     apiKey: string
   ): Promise<KeyValidationResult> {
-    if (protocol === 'local') return { ok: true, message: 'Offline / Local model — no API key needed.' };
+    if (protocol === 'local') {
+      return { ok: true, message: 'Offline / Local model — no API key needed.' };
+    }
     if (!apiKey.trim()) return { ok: false, message: 'API key is empty.' };
     const base = baseUrl.replace(/\/+$/, '');
 
     try {
-      if (protocol === 'gemini') {
+      if (isGeminiProtocol(protocol)) {
         const res = await fetch(`${base}/models?key=${encodeURIComponent(apiKey.trim())}`);
         return res.ok
           ? { ok: true, message: 'Verified with Google Gemini.' }
@@ -90,7 +137,6 @@ export class YantraModelAPI {
           : { ok: false, message: `Anthropic rejected key (HTTP ${res.status}).` };
       }
 
-      // OpenAI-Compatible (SubQ, OpenAI, LFM, JEV, etc.)
       const res = await fetch(`${base}/models`, {
         headers: { Authorization: `Bearer ${apiKey.trim()}` },
       });
@@ -106,12 +152,14 @@ export class YantraModelAPI {
   }
 
   async generate(req: GenerateRequest): Promise<string> {
-    const { model, apiKey } = this.resolve(req.modelCatalogId);
-    const base = model.baseUrl.replace(/\/+$/, '');
+    const { model, modelId, baseUrl, apiKey } = this.resolve(req.modelCatalogId);
+    const guardrails = (model as unknown as {
+      guardrails?: { temperature?: number; maxTokens?: number; store?: boolean };
+    }).guardrails;
 
-    if (model.protocol === 'gemini') {
+    if (isGeminiProtocol(model.protocol)) {
       const res = await fetch(
-        `${base}/models/${model.modelId}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        `${baseUrl}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(apiKey)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -119,8 +167,8 @@ export class YantraModelAPI {
             systemInstruction: req.systemPrompt ? { parts: [{ text: req.systemPrompt }] } : undefined,
             contents: [{ role: 'user', parts: [{ text: req.userPrompt }] }],
             generationConfig: {
-              temperature: req.temperature ?? model.guardrails?.temperature ?? 0.4,
-              maxOutputTokens: req.maxTokens ?? model.guardrails?.maxTokens,
+              temperature: req.temperature ?? guardrails?.temperature ?? 0.4,
+              maxOutputTokens: req.maxTokens ?? guardrails?.maxTokens,
             },
           }),
         }
@@ -131,7 +179,7 @@ export class YantraModelAPI {
     }
 
     if (model.protocol === 'anthropic') {
-      const res = await fetch(`${base}/messages`, {
+      const res = await fetch(`${baseUrl}/messages`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -140,8 +188,8 @@ export class YantraModelAPI {
           'anthropic-dangerous-direct-browser-access': 'true',
         },
         body: JSON.stringify({
-          model: model.modelId,
-          max_tokens: req.maxTokens ?? model.guardrails?.maxTokens ?? 4096,
+          model: modelId,
+          max_tokens: req.maxTokens ?? guardrails?.maxTokens ?? 4096,
           system: req.systemPrompt,
           messages: [{ role: 'user', content: req.userPrompt }],
         }),
@@ -151,26 +199,30 @@ export class YantraModelAPI {
       return json.content?.[0]?.text ?? '';
     }
 
-    // OpenAI-Compatible & Sarvam Chat
+    // OpenAI-Compatible (SubQ, OpenAI, etc.) & Sarvam Chat
     const messages = [
       ...(req.systemPrompt ? [{ role: 'system', content: req.systemPrompt }] : []),
       { role: 'user', content: req.userPrompt },
     ];
     const body: Record<string, unknown> = {
-      model: model.modelId,
+      model: modelId,
       messages,
-      temperature: req.temperature ?? model.guardrails?.temperature ?? 0.4,
+      temperature: req.temperature ?? guardrails?.temperature ?? 0.4,
     };
-    if (req.maxTokens ?? model.guardrails?.maxTokens) {
-      body.max_tokens = req.maxTokens ?? model.guardrails?.maxTokens;
+    if (req.maxTokens ?? guardrails?.maxTokens) {
+      body.max_tokens = req.maxTokens ?? guardrails?.maxTokens;
     }
-    if (model.guardrails?.store === false) body.store = false;
+    if (guardrails?.store === false) body.store = false;
 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (model.protocol === 'sarvam') headers['api-subscription-key'] = apiKey;
     else headers['Authorization'] = `Bearer ${apiKey}`;
 
-    const res = await fetch(`${base}/chat/completions`, {
+    const endpoint = baseUrl.endsWith('/chat/completions')
+      ? baseUrl
+      : `${baseUrl}/chat/completions`;
+
+    const res = await fetch(endpoint, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
@@ -181,18 +233,17 @@ export class YantraModelAPI {
   }
 
   async translate(req: TranslateRequest): Promise<string> {
-    const { model, apiKey } = this.resolve(req.modelCatalogId);
-    const base = model.baseUrl.replace(/\/+$/, '');
+    const { model, modelId, baseUrl, apiKey } = this.resolve(req.modelCatalogId);
 
-    if (model.protocol === 'sarvam' && (model.modelId.includes('translate') || model.modelId.includes('mayura'))) {
-      const res = await fetch(`${base}/translate`, {
+    if (model.protocol === 'sarvam' && (modelId.includes('translate') || modelId.includes('mayura'))) {
+      const res = await fetch(`${baseUrl}/translate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'api-subscription-key': apiKey },
         body: JSON.stringify({
           input: req.text,
           source_language_code: req.sourceLanguage || 'auto',
           target_language_code: req.targetLanguage,
-          model: model.modelId,
+          model: modelId,
         }),
       });
       const json = await res.json();
@@ -209,15 +260,17 @@ export class YantraModelAPI {
   }
 
   async transcribe(req: TranscribeRequest): Promise<string> {
-    const { model, apiKey } = this.resolve(req.modelCatalogId);
-    const base = model.baseUrl.replace(/\/+$/, '');
+    const { model, modelId, baseUrl, apiKey } = this.resolve(req.modelCatalogId);
 
     if (model.protocol === 'sarvam') {
+      const sttBase = baseUrl.replace(/\/v1$/, '');
       const form = new FormData();
       form.append('file', req.audioBlob, req.fileName || 'audio.wav');
-      form.append('model', model.modelId);
-      if (req.languageCode && req.languageCode !== 'auto') form.append('language_code', req.languageCode);
-      const res = await fetch(`${base}/speech-to-text`, {
+      form.append('model', modelId);
+      if (req.languageCode && req.languageCode !== 'auto') {
+        form.append('language_code', req.languageCode);
+      }
+      const res = await fetch(`${sttBase}/speech-to-text`, {
         method: 'POST',
         headers: { 'api-subscription-key': apiKey },
         body: form,
@@ -227,11 +280,11 @@ export class YantraModelAPI {
       return json.transcript ?? '';
     }
 
-    if (model.protocol === 'gemini') {
+    if (isGeminiProtocol(model.protocol)) {
       const audioB64 = await blobToBase64(req.audioBlob);
       const mimeType = req.audioBlob.type || 'audio/wav';
       const res = await fetch(
-        `${base}/models/${model.modelId}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        `${baseUrl}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(apiKey)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -253,6 +306,23 @@ export class YantraModelAPI {
       return json.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
     }
 
-    throw new Error(`Audio transcription is not wired for protocol "${model.protocol}".`);
+    // OpenAI-compatible audio transcription (e.g., SubQ, Whisper endpoints)
+    const form = new FormData();
+    form.append('file', req.audioBlob, req.fileName || 'audio.wav');
+    form.append('model', modelId);
+    if (req.languageCode && req.languageCode !== 'auto') {
+      form.append('language', req.languageCode.split('-')[0]);
+    }
+    const endpoint = baseUrl.endsWith('/audio/transcriptions')
+      ? baseUrl
+      : `${baseUrl}/audio/transcriptions`;
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      body: form,
+    });
+    const json = await res.json();
+    if (!res.ok) throw new Error(json.error?.message || `${model.provider} STT HTTP ${res.status}`);
+    return json.text ?? json.transcript ?? '';
   }
 }
