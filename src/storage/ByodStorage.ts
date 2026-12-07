@@ -27,10 +27,14 @@ export interface PickedFileResult {
   contentBytes?: ArrayBuffer;
 }
 
+type ExtendedOpenSaveOptions = OpenSaveOptions & {
+  folderName?: string;
+};
+
 export class ByodStorage {
   constructor(private auth: YantraAuth) {}
 
-  public async openVaultOrFile(options: OpenSaveOptions): Promise<PickedFileResult> {
+  public async openVaultOrFile(options: ExtendedOpenSaveOptions): Promise<PickedFileResult> {
     const provider = options.preferredProvider || this.auth.getDefaultStorageProvider();
 
     if (provider === 'local') {
@@ -51,7 +55,7 @@ export class ByodStorage {
   public async saveVaultOrFile(
     data: string | Blob | ArrayBuffer,
     format: ExportFormat,
-    options: OpenSaveOptions
+    options: ExtendedOpenSaveOptions
   ): Promise<{ fileName: string; fileId?: string; shareUrl?: string; provider: StorageProvider }> {
     const provider = options.preferredProvider || this.auth.getDefaultStorageProvider();
     const baseName = options.suggestedFileName || `export-${Date.now()}`;
@@ -59,11 +63,11 @@ export class ByodStorage {
     const mimeType = MIME_MAP[format] || 'application/octet-stream';
 
     if (provider === 'google-drive') {
-      return this.saveToGoogleDrive(data, fileName, mimeType, options.folderId);
+      return this.saveToGoogleDrive(data, fileName, mimeType, options.folderId, options.folderName);
     }
 
     if (provider === 'onedrive') {
-      return this.saveToOneDrive(data, fileName, mimeType, options.folderId);
+      return this.saveToOneDrive(data, fileName, mimeType, options.folderId, options.folderName);
     }
 
     return this.saveToLocalDevice(data, fileName, mimeType);
@@ -107,11 +111,53 @@ export class ByodStorage {
     return { fileName, provider: 'local' };
   }
 
-  private async openFromGoogleDrive(options: OpenSaveOptions): Promise<PickedFileResult> {
+  private async ensureGoogleDriveFolder(token: string, folderName: string): Promise<string | undefined> {
+    const cleanName = folderName.trim();
+    if (!cleanName) return undefined;
+
+    const q = encodeURIComponent(
+      `trashed = false and mimeType = 'application/vnd.google-apps.folder' and name = '${cleanName.replace(/'/g, "\\'")}'`
+    );
+    const searchRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=1`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (searchRes.ok) {
+      const data = await searchRes.json();
+      if (data.files?.[0]?.id) return data.files[0].id as string;
+    }
+
+    const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,name', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: cleanName,
+        mimeType: 'application/vnd.google-apps.folder',
+      }),
+    });
+    if (createRes.ok) {
+      const created = await createRes.json();
+      return created.id as string;
+    }
+    return undefined;
+  }
+
+  private async openFromGoogleDrive(options: ExtendedOpenSaveOptions): Promise<PickedFileResult> {
     const token = this.auth.getSession()?.accessToken;
     if (!token) throw new Error('Sign in with Google first to open from Google Drive.');
 
+    let targetFolderId = options.folderId;
+    if (!targetFolderId && options.folderName) {
+      targetFolderId = await this.ensureGoogleDriveFolder(token, options.folderName);
+    }
+
     const queryParts = ['trashed = false'];
+    if (targetFolderId) {
+      queryParts.push(`'${targetFolderId}' in parents`);
+    }
     if (options.suggestedFileName) {
       queryParts.push(`name contains '${options.suggestedFileName.replace(/'/g, "\\'")}'`);
     }
@@ -125,7 +171,7 @@ export class ByodStorage {
       throw new Error(listData.error?.message || `Google Drive lookup failed (HTTP ${listRes.status}).`);
     }
     const file = listData.files?.[0];
-    if (!file) throw new Error('Matching file not found in Google Drive.');
+    if (!file) throw new Error('Matching vault file not found in Google Drive.');
 
     const fileRes = await fetch(
       `https://www.googleapis.com/drive/v3/files/${file.id}?alt=media`,
@@ -149,15 +195,21 @@ export class ByodStorage {
     data: string | Blob | ArrayBuffer,
     fileName: string,
     mimeType: string,
-    folderId?: string
+    folderId?: string,
+    folderName?: string
   ): Promise<{ fileName: string; fileId: string; shareUrl: string; provider: StorageProvider }> {
     const token = this.auth.getSession()?.accessToken;
     if (!token) throw new Error('Sign in with Google first to save to Google Drive.');
 
-    // Check if a file with this exact name already exists so we UPDATE it instead of creating duplicates
-    const q = encodeURIComponent(
-      `trashed = false and name = '${fileName.replace(/'/g, "\\'")}'`
-    );
+    const resolvedFolderId =
+      folderId || (folderName ? await this.ensureGoogleDriveFolder(token, folderName) : undefined);
+
+    const queryParts = [`trashed = false`, `name = '${fileName.replace(/'/g, "\\'")}'`];
+    if (resolvedFolderId) {
+      queryParts.push(`'${resolvedFolderId}' in parents`);
+    }
+    const q = encodeURIComponent(queryParts.join(' and '));
+
     let existingFileId: string | undefined;
     try {
       const searchRes = await fetch(
@@ -173,7 +225,7 @@ export class ByodStorage {
     }
 
     const metadata: Record<string, unknown> = { name: fileName, mimeType };
-    if (!existingFileId && folderId) metadata.parents = [folderId];
+    if (!existingFileId && resolvedFolderId) metadata.parents = [resolvedFolderId];
 
     const boundary = 'yantra_multipart_boundary';
     const bodyText =
@@ -218,7 +270,7 @@ export class ByodStorage {
     };
   }
 
-  private async openFromOneDrive(options: OpenSaveOptions): Promise<PickedFileResult> {
+  private async openFromOneDrive(options: ExtendedOpenSaveOptions): Promise<PickedFileResult> {
     const token = this.auth.getSession()?.accessToken;
     if (!token) throw new Error('Sign in with Microsoft first to open from OneDrive.');
 
@@ -249,14 +301,16 @@ export class ByodStorage {
     data: string | Blob | ArrayBuffer,
     fileName: string,
     mimeType: string,
-    folderId?: string
+    folderId?: string,
+    folderName?: string
   ): Promise<{ fileName: string; fileId: string; shareUrl: string; provider: StorageProvider }> {
     const token = this.auth.getSession()?.accessToken;
     if (!token) throw new Error('Sign in with Microsoft first to save to OneDrive.');
 
+    const safeFolder = (folderName || 'YantraVault').replace(/^\/+|\/+$/g, '');
     const uploadPath = folderId
       ? `https://graph.microsoft.com/v1.0/me/drive/items/${folderId}:/${encodeURIComponent(fileName)}:/content`
-      : `https://graph.microsoft.com/v1.0/me/drive/root:/YantraVault/${encodeURIComponent(fileName)}:/content`;
+      : `https://graph.microsoft.com/v1.0/me/drive/root:/${encodeURIComponent(safeFolder)}/${encodeURIComponent(fileName)}:/content`;
 
     const res = await fetch(uploadPath, {
       method: 'PUT',
