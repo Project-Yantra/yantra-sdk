@@ -1,13 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import { YantraAuth } from '../auth/yantraAuth.js';
 import { VaultManager } from '../vault/VaultManager.js';
-import { GlobalModelCatalog } from '../types.js';
+import { GlobalModelCatalog, StorageProvider } from '../types.js';
 
 export interface VaultPanelProps {
   auth: YantraAuth;
   vaultManager: VaultManager;
   onVaultStateChange?: () => void;
 }
+
+const STORAGE_TARGETS: Array<{ value: StorageProvider; label: string }> = [
+  { value: 'google-drive', label: 'Google Drive' },
+  { value: 'onedrive', label: 'Microsoft OneDrive' },
+  { value: 'local', label: 'Local Device File' },
+];
 
 export const VaultPanel: React.FC<VaultPanelProps> = ({
   auth,
@@ -18,6 +24,20 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
     vaultManager.getCachedCatalog()
   );
   const [draftKeys, setDraftKeys] = useState<Record<string, string>>({});
+  const [storageTarget, setStorageTarget] = useState<StorageProvider>(() => {
+    const activeWs = vaultManager.getActiveWorkspace();
+    const loc = activeWs
+      ? vaultManager.listStorageLocations().find((s) => s.id === activeWs.storageId)
+      : undefined;
+    return loc?.provider || auth.getDefaultStorageProvider() || 'local';
+  });
+  const [folderName, setFolderName] = useState<string>(() => {
+    const activeWs = vaultManager.getActiveWorkspace();
+    const loc = activeWs
+      ? vaultManager.listStorageLocations().find((s) => s.id === activeWs.storageId)
+      : undefined;
+    return loc?.folderName || 'YantraVault';
+  });
   const [inviteLabel, setInviteLabel] = useState('');
   const [invitePasscode, setInvitePasscode] = useState('');
   const [vaultShareUrl, setVaultShareUrl] = useState('');
@@ -33,52 +53,78 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       .catch(() => {});
   }, [vaultManager]);
 
-  const isOwner = vaultManager.getRole() === 'owner';
+  const role = vaultManager.getRole();
+  const isOwner = role === 'owner';
   const isUnlocked = vaultManager.isVaultUnlocked();
   const maskedKeys = vaultManager.getMaskedLabKeys();
   const issuedInvites = vaultManager.listIssuedInvites();
-  const activeStorage = auth.getDefaultStorageProvider();
+
+  const applyLocationSelection = () => {
+    auth.setDefaultStorageProvider(storageTarget);
+    const loc = vaultManager.saveStorageLocationConfig({
+      label: `${storageTarget} / ${folderName.trim() || 'YantraVault'}`,
+      provider: storageTarget,
+      folderName: folderName.trim() || 'YantraVault',
+    });
+    const activeWs = vaultManager.getActiveWorkspace();
+    if (activeWs) {
+      vaultManager.saveWorkspace({
+        id: activeWs.id,
+        name: activeWs.name,
+        storageId: loc.id,
+        vaultId: activeWs.vaultId,
+      });
+    }
+  };
 
   const handleSaveKey = async (labId: string) => {
+    if (!isOwner) {
+      setFeedback('Read-only Shared Access mode: keys cannot be modified or saved in shared mode.');
+      return;
+    }
     const val = (draftKeys[labId] || '').trim();
     if (!val) return;
     setIsSaving(true);
     setFeedback('');
     try {
+      applyLocationSelection();
       vaultManager.setLabApiKey({ labId, apiKey: val });
       setDraftKeys((prev) => ({ ...prev, [labId]: '' }));
+      const shareUrl = await vaultManager.saveOwnerVault(storageTarget);
+      if (shareUrl) setVaultShareUrl(shareUrl);
       setTick((t) => t + 1);
       onVaultStateChange?.();
-
-      // Immediately persist the encrypted vault so keys are never lost on refresh
-      const shareUrl = await vaultManager.saveOwnerVault(activeStorage);
-      if (shareUrl) setVaultShareUrl(shareUrl);
-      setFeedback(`Saved API key for ${labId} and updated encrypted vault (${activeStorage}).`);
+      setFeedback(`Saved key for ${labId} to ${storageTarget} (${folderName.trim() || 'YantraVault'}).`);
     } catch (err) {
-      setFeedback(
-        `Key applied in memory for ${labId}, but vault save failed: ${(err as Error).message}`
-      );
+      setFeedback(`Error saving ${labId} key: ${(err as Error).message}`);
     } finally {
       setIsSaving(false);
     }
   };
 
   const handlePersistVault = async () => {
+    if (!isOwner) {
+      setFeedback('Read-only Shared Access mode: saving is disabled when using a shared vault.');
+      return;
+    }
     setIsSaving(true);
     setFeedback('');
     try {
-      const shareUrl = await vaultManager.saveOwnerVault(activeStorage);
+      applyLocationSelection();
+      const shareUrl = await vaultManager.saveOwnerVault(storageTarget);
       if (shareUrl) setVaultShareUrl(shareUrl);
-      setFeedback(`Encrypted vault saved to ${activeStorage}.`);
+      setTick((t) => t + 1);
       onVaultStateChange?.();
+      setFeedback(`Encrypted vault saved to ${storageTarget} (${folderName.trim() || 'YantraVault'}).`);
     } catch (err) {
-      setFeedback((err as Error).message);
+      setFeedback(`Error saving vault: ${(err as Error).message}`);
     } finally {
       setIsSaving(false);
     }
   };
 
   const handleSendInvite = async () => {
+    if (!isOwner) return;
     setFeedback('');
     try {
       if (!invitePasscode.trim()) throw new Error('Enter a one-time invite passcode.');
@@ -98,9 +144,10 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   };
 
   const handleRevokeRotate = async () => {
+    if (!isOwner) return;
     setFeedback('');
     try {
-      await vaultManager.revokeAndRotatePassphrase(rotatePassphrase.trim(), activeStorage);
+      await vaultManager.revokeAndRotatePassphrase(rotatePassphrase.trim(), storageTarget);
       setRotatePassphrase('');
       setTick((t) => t + 1);
       setFeedback('Vault passphrase rotated and re-encrypted. All previous invites are now revoked.');
@@ -156,7 +203,6 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
 
   return (
     <div key={tick} style={{ display: 'grid', gap: '16px' }}>
-      {/* API Keys Card */}
       <section
         style={{
           padding: '16px',
@@ -167,31 +213,77 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
           gap: '12px',
         }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
-          <h3
-            style={{
-              margin: 0,
-              fontFamily: 'Garamond, "EB Garamond", Georgia, serif',
-              fontSize: '20px',
-            }}
-          >
-            AI Provider Keys
-          </h3>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <div>
+            <h3
+              style={{
+                margin: 0,
+                fontFamily: 'Garamond, "EB Garamond", Georgia, serif',
+                fontSize: '20px',
+              }}
+            >
+              AI Provider Keys
+            </h3>
+            <div style={{ fontSize: '11.5px', color: '#635B52', marginTop: 2 }}>
+              Mode: <strong>{isOwner ? 'Owner (Own Vault — Save Enabled)' : 'Shared Vault (Read-Only — Save Disabled)'}</strong>
+            </div>
+          </div>
+
           {isOwner && (
             <button
               type="button"
               style={primaryBtnStyle}
               disabled={isSaving}
-              onClick={handlePersistVault}
+              onClick={() => void handlePersistVault()}
             >
               {isSaving ? 'Saving...' : 'Save Encrypted Vault'}
             </button>
           )}
         </div>
 
+        {/* Workspace / Vault Save Location Controls */}
+        {isOwner && (
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+              gap: '8px',
+              padding: '10px 12px',
+              borderRadius: '8px',
+              border: '1px solid #E5DED2',
+              background: '#F4EFE4',
+            }}
+          >
+            <label style={{ display: 'grid', gap: 4, fontSize: '11.5px', fontWeight: 600 }}>
+              Save Location
+              <select
+                value={storageTarget}
+                onChange={(e) => setStorageTarget(e.target.value as StorageProvider)}
+                style={inputStyle}
+              >
+                {STORAGE_TARGETS.map((t) => (
+                  <option key={t.value} value={t.value}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label style={{ display: 'grid', gap: 4, fontSize: '11.5px', fontWeight: 600 }}>
+              Workspace Folder
+              <input
+                type="text"
+                value={folderName}
+                onChange={(e) => setFolderName(e.target.value)}
+                placeholder="YantraVault"
+                style={inputStyle}
+              />
+            </label>
+          </div>
+        )}
+
         {!isOwner ? (
           <p style={{ margin: 0, fontSize: '13px', color: '#635B52' }}>
-            Connected via Shared Access. Keys are active in memory and never exposed to the UI.
+            Connected via Shared Access. Keys are active in memory only; saving and editing are disabled in shared mode.
           </p>
         ) : (
           <div style={{ display: 'grid', gap: '10px' }}>
@@ -249,7 +341,6 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
         )}
       </section>
 
-      {/* Invites & Revocation Card (Owner Only) */}
       {isOwner && (
         <section
           style={{
@@ -294,7 +385,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                 placeholder="One-time invite passcode"
                 style={{ ...inputStyle, flex: 1 }}
               />
-              <button type="button" style={btnStyle} onClick={handleSendInvite}>
+              <button type="button" style={btnStyle} onClick={() => void handleSendInvite()}>
                 Generate Invite
               </button>
             </div>
@@ -329,7 +420,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
             />
             <button
               type="button"
-              onClick={handleRevokeRotate}
+              onClick={() => void handleRevokeRotate()}
               style={{
                 ...btnStyle,
                 borderColor: '#A33E2B',
