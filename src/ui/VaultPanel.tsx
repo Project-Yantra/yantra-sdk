@@ -23,6 +23,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   const [vaultShareUrl, setVaultShareUrl] = useState('');
   const [rotatePassphrase, setRotatePassphrase] = useState('');
   const [feedback, setFeedback] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
   const [tick, setTick] = useState(0);
 
   useEffect(() => {
@@ -38,21 +39,32 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   const issuedInvites = vaultManager.listIssuedInvites();
   const activeStorage = auth.getDefaultStorageProvider();
 
-  const handleSaveKey = (labId: string) => {
+  const handleSaveKey = async (labId: string) => {
     const val = (draftKeys[labId] || '').trim();
     if (!val) return;
+    setIsSaving(true);
+    setFeedback('');
     try {
       vaultManager.setLabApiKey({ labId, apiKey: val });
       setDraftKeys((prev) => ({ ...prev, [labId]: '' }));
-      setFeedback(`Updated API key for ${labId}. Click "Save Encrypted Vault" to persist.`);
       setTick((t) => t + 1);
       onVaultStateChange?.();
+
+      // Immediately persist the encrypted vault so keys are never lost on refresh
+      const shareUrl = await vaultManager.saveOwnerVault(activeStorage);
+      if (shareUrl) setVaultShareUrl(shareUrl);
+      setFeedback(`Saved API key for ${labId} and updated encrypted vault (${activeStorage}).`);
     } catch (err) {
-      setFeedback((err as Error).message);
+      setFeedback(
+        `Key applied in memory for ${labId}, but vault save failed: ${(err as Error).message}`
+      );
+    } finally {
+      setIsSaving(false);
     }
   };
 
   const handlePersistVault = async () => {
+    setIsSaving(true);
     setFeedback('');
     try {
       const shareUrl = await vaultManager.saveOwnerVault(activeStorage);
@@ -61,6 +73,8 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       onVaultStateChange?.();
     } catch (err) {
       setFeedback((err as Error).message);
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -164,8 +178,13 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
             AI Provider Keys
           </h3>
           {isOwner && (
-            <button type="button" style={primaryBtnStyle} onClick={handlePersistVault}>
-              Save Encrypted Vault
+            <button
+              type="button"
+              style={primaryBtnStyle}
+              disabled={isSaving}
+              onClick={handlePersistVault}
+            >
+              {isSaving ? 'Saving...' : 'Save Encrypted Vault'}
             </button>
           )}
         </div>
@@ -214,8 +233,13 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                         placeholder={existing?.masked ? 'Enter new key to replace' : `Enter ${lab.name} API key`}
                         style={{ ...inputStyle, flex: 1 }}
                       />
-                      <button type="button" style={btnStyle} onClick={() => handleSaveKey(lab.id)}>
-                        Apply
+                      <button
+                        type="button"
+                        style={btnStyle}
+                        disabled={isSaving || !(draftKeys[lab.id] || '').trim()}
+                        onClick={() => void handleSaveKey(lab.id)}
+                      >
+                        Save Key
                       </button>
                     </div>
                   </div>
