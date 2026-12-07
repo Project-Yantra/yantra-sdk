@@ -245,6 +245,21 @@ export class VaultManager {
     return 'openai-compatible' as ApiProtocol;
   }
 
+  public getProviderAuthConfig(
+    providerId: string
+  ): { authHeader: string; authPrefix: string } | undefined {
+    if (!providerId) return undefined;
+    const direct = this.providerAuthMap.get(providerId);
+    if (direct) return direct;
+    const normalized = providerId.toLowerCase();
+    for (const [id, spec] of this.providerAuthMap.entries()) {
+      if (id.toLowerCase() === normalized || id.toLowerCase().includes(normalized)) {
+        return spec;
+      }
+    }
+    return undefined;
+  }
+
   public async fetchGlobalCatalog(forceRefresh = false): Promise<GlobalModelCatalog> {
     if (this.catalog && !forceRefresh) return this.catalog;
     const res = await fetch(`${this.registryUrl}?t=${Date.now()}`, { cache: 'no-store' });
@@ -450,6 +465,7 @@ export class VaultManager {
     }
     this.activeVault.labKeys[entry.labId] = {
       ...entry,
+      apiKey: (entry.apiKey || '').trim(),
       updatedAt: new Date().toISOString(),
     };
     this.activeVault.updatedAt = new Date().toISOString();
@@ -470,13 +486,20 @@ export class VaultManager {
       throw new Error('Unlock your vault before saving.');
     }
     const storage = this.requireStorage();
+    const activeWs = this.getActiveWorkspace();
+    const loc = activeWs
+      ? this.listStorageLocations().find((s) => s.id === activeWs.storageId)
+      : undefined;
+    const resolvedProvider = provider || loc?.provider || this.auth?.getDefaultStorageProvider();
+
     const envelope = await encryptEnvelope(this.activeVault, this.activePassphrase, 'yantra-vault');
     const saved = await storage.saveVaultOrFile(
       JSON.stringify(envelope, null, 2),
       'yantra-vault',
       {
         purpose: 'key-vault',
-        preferredProvider: provider,
+        preferredProvider: resolvedProvider,
+        folderId: loc?.folderId,
         suggestedFileName,
       }
     );
@@ -491,9 +514,16 @@ export class VaultManager {
     suggestedFileName = 'my-key-vault'
   ): Promise<void> {
     const storage = this.requireStorage();
+    const activeWs = this.getActiveWorkspace();
+    const loc = activeWs
+      ? this.listStorageLocations().find((s) => s.id === activeWs.storageId)
+      : undefined;
+    const resolvedProvider = provider || loc?.provider || this.auth?.getDefaultStorageProvider();
+
     const picked = await storage.openVaultOrFile({
       purpose: 'key-vault',
-      preferredProvider: provider,
+      preferredProvider: resolvedProvider,
+      folderId: loc?.folderId,
       acceptFormats: ['yantra-vault'],
       suggestedFileName,
     });
@@ -662,21 +692,22 @@ export class VaultManager {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     const koshAuth = this.providerAuthMap.get(params.labId);
     if (koshAuth) {
-      headers[koshAuth.authHeader] = koshAuth.authPrefix
-        ? `${koshAuth.authPrefix} ${keyEntry.apiKey}`
-        : keyEntry.apiKey;
+      const prefix = (koshAuth.authPrefix ?? '').trim();
+      headers[koshAuth.authHeader] = prefix
+        ? `${prefix} ${keyEntry.apiKey.trim()}`
+        : keyEntry.apiKey.trim();
       if (protocol === 'anthropic') {
         headers['anthropic-version'] = '2023-06-01';
       }
     } else if (protocol === 'anthropic') {
-      headers['x-api-key'] = keyEntry.apiKey;
+      headers['x-api-key'] = keyEntry.apiKey.trim();
       headers['anthropic-version'] = '2023-06-01';
     } else if (protocol === 'sarvam') {
-      headers['api-subscription-key'] = keyEntry.apiKey;
+      headers['api-subscription-key'] = keyEntry.apiKey.trim();
     } else if (protocol === 'google-gemini') {
-      headers['x-goog-api-key'] = keyEntry.apiKey;
+      headers['x-goog-api-key'] = keyEntry.apiKey.trim();
     } else {
-      headers['Authorization'] = `Bearer ${keyEntry.apiKey}`;
+      headers['Authorization'] = `Bearer ${keyEntry.apiKey.trim()}`;
     }
 
     return fetch(url, {
