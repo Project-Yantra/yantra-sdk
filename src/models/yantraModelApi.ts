@@ -57,6 +57,14 @@ function isGeminiProtocol(protocol: string): boolean {
   return protocol === 'gemini' || protocol === 'google-gemini';
 }
 
+function getSarvamOrigin(baseUrl: string): string {
+  try {
+    return new URL(baseUrl).origin;
+  } catch {
+    return 'https://api.sarvam.ai';
+  }
+}
+
 export class YantraModelAPI {
   private registry: RegistryLike;
 
@@ -160,7 +168,7 @@ export class YantraModelAPI {
       }
 
       if (protocol === 'sarvam') {
-        const res = await fetch(`${base.replace(/\/v1$/, '')}/v2/models`, {
+        const res = await fetch(`${getSarvamOrigin(base)}/v2/models`, {
           headers: { 'api-subscription-key': cleanKey },
         });
         return res.ok
@@ -275,8 +283,7 @@ export class YantraModelAPI {
     const { model, modelId, baseUrl, apiKey, authSpec } = this.resolve(req.modelCatalogId);
 
     if (model.protocol === 'sarvam' && (modelId.includes('translate') || modelId.includes('mayura'))) {
-      const sttBase = baseUrl.replace(/\/v1$/, '');
-      const res = await fetch(`${sttBase}/translate`, {
+      const res = await fetch(`${getSarvamOrigin(baseUrl)}/translate`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -306,14 +313,14 @@ export class YantraModelAPI {
     const { model, labId, modelId, baseUrl, apiKey, authSpec } = this.resolve(req.modelCatalogId);
 
     if (model.protocol === 'sarvam') {
-      const sttBase = baseUrl.replace(/\/v1$/, '');
       const form = new FormData();
       form.append('file', req.audioBlob, req.fileName || 'audio.wav');
       form.append('model', modelId);
       if (req.languageCode && req.languageCode !== 'auto') {
         form.append('language_code', req.languageCode);
       }
-      const res = await fetch(`${sttBase}/speech-to-text`, {
+      // Sarvam REST STT is always at origin + /speech-to-text (no /v1 or /v2 prefix)
+      const res = await fetch(`${getSarvamOrigin(baseUrl)}/speech-to-text`, {
         method: 'POST',
         headers: this.buildAuthHeaders(model.protocol, apiKey, authSpec),
         body: form,
