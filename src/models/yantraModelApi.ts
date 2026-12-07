@@ -100,6 +100,24 @@ function isGeminiProtocol(protocol: string): boolean {
   return protocol === 'gemini' || protocol === 'google-gemini';
 }
 
+function extractApiError(json: unknown, fallback: string): string {
+  if (json && typeof json === 'object') {
+    const obj = json as Record<string, unknown>;
+    const err = obj.error as Record<string, unknown> | string | undefined;
+    if (typeof err === 'string' && err.trim()) return err.trim();
+    if (err && typeof err === 'object') {
+      if (typeof err.message === 'string' && err.message.trim()) return err.message.trim();
+      if (typeof err.status === 'string' && err.status.trim()) return `${err.status}: ${JSON.stringify(err).slice(0, 180)}`;
+    }
+    if (typeof obj.detail === 'string' && obj.detail.trim()) return obj.detail.trim();
+    if (Array.isArray(obj.detail)) return JSON.stringify(obj.detail).slice(0, 200);
+    if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim();
+    const raw = JSON.stringify(obj);
+    if (raw && raw !== '{}') return `${fallback} — ${raw.slice(0, 200)}`;
+  }
+  return fallback;
+}
+
 function getOrigin(baseUrl: string, fallback: string): string {
   try {
     return new URL(baseUrl).origin;
@@ -258,6 +276,9 @@ export class YantraModelAPI {
   }
 
   async generate(req: GenerateRequest): Promise<string> {
+    if (!req.userPrompt || !req.userPrompt.trim()) {
+      throw new Error('Cannot run model: input text is empty.');
+    }
     const { model, labId, modelId, protocol, baseUrl, apiKey, authSpec } = this.resolve(req.modelCatalogId);
     const guardrails = (model as unknown as {
       guardrails?: { temperature?: number; maxTokens?: number; store?: boolean };
@@ -283,7 +304,7 @@ export class YantraModelAPI {
         }
       );
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error?.message || `Gemini HTTP ${res.status}`);
+      if (!res.ok) throw new Error(extractApiError(json, `Gemini HTTP ${res.status}`));
       return json.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
     }
 
@@ -303,7 +324,7 @@ export class YantraModelAPI {
         }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error?.message || `Anthropic HTTP ${res.status}`);
+      if (!res.ok) throw new Error(extractApiError(json, `Anthropic HTTP ${res.status}`));
       return json.content?.[0]?.text ?? '';
     }
 
@@ -338,7 +359,7 @@ export class YantraModelAPI {
     });
     const json = await res.json();
     if (!res.ok) {
-      throw new Error(json.error?.message || json.message || `${labId} HTTP ${res.status}`);
+      throw new Error(extractApiError(json, `${labId} HTTP ${res.status}`));
     }
     return json.choices?.[0]?.message?.content ?? '';
   }
@@ -361,7 +382,7 @@ export class YantraModelAPI {
         }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error?.message || `Sarvam Translate HTTP ${res.status}`);
+      if (!res.ok) throw new Error(extractApiError(json, `Sarvam Translate HTTP ${res.status}`));
       return json.translated_text ?? '';
     }
 
@@ -398,7 +419,7 @@ export class YantraModelAPI {
       });
       const json = await res.json();
       if (!res.ok) {
-        throw new Error(json.error?.message || json.message || `Sarvam STT HTTP ${res.status}`);
+        throw new Error(extractApiError(json, `Sarvam STT HTTP ${res.status}`));
       }
       return json.transcript ?? '';
     }
@@ -429,7 +450,7 @@ export class YantraModelAPI {
       );
       const json = await res.json();
       if (!res.ok) {
-        throw new Error(json.error?.message || `Gemini Audio HTTP ${res.status}`);
+        throw new Error(extractApiError(json, `Gemini Audio HTTP ${res.status}`));
       }
       return json.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
     }
@@ -450,7 +471,7 @@ export class YantraModelAPI {
     });
     const json = await res.json();
     if (!res.ok) {
-      throw new Error(json.error?.message || json.message || `${labId} STT HTTP ${res.status}`);
+      throw new Error(extractApiError(json, `${labId} STT HTTP ${res.status}`));
     }
     return json.text ?? json.transcript ?? '';
   }
