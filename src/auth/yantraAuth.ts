@@ -265,6 +265,7 @@ export class YantraAuth {
         `&response_type=token` +
         `&scope=${encodeURIComponent(scopes)}` +
         `&include_granted_scopes=true` +
+        `&prompt=select_account` +
         `&state=sutra_oauth_google`;
       window.location.assign(authUrl);
       return new Promise(() => {});
@@ -283,6 +284,7 @@ export class YantraAuth {
         `&redirect_uri=${encodeURIComponent(redirectUri)}` +
         `&response_type=token` +
         `&scope=${encodeURIComponent(scopes)}` +
+        `&prompt=select_account` +
         `&state=sutra_oauth_microsoft`;
       window.location.assign(authUrl);
       return new Promise(() => {});
