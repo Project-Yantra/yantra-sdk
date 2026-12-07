@@ -35,11 +35,12 @@ export class VaultManager {
   private activePassphrase: string | null = null;
   private activeVaultUrl: string | null = null;
   private activeVaultId: string | null = null;
+  private providerAuthMap = new Map<string, { authHeader: string; authPrefix: string }>();
 
   constructor(
     private auth?: YantraAuth,
     private storage?: ByodStorage,
-    private registryUrl = 'https://project-yantra.github.io/yantra-sdk/global-models.json'
+    private registryUrl = 'https://project-yantra.github.io/yantra-kosh/catalog.json'
   ) {}
 
   private requireStorage(): ByodStorage {
@@ -212,11 +213,55 @@ export class VaultManager {
     });
   }
 
+  private inferProtocol(baseUrl: string, authHeader?: string): ApiProtocol {
+    const url = (baseUrl || '').toLowerCase();
+    const header = (authHeader || '').toLowerCase();
+    if (url.includes('generativelanguage.googleapis.com')) return 'google-gemini' as ApiProtocol;
+    if (url.includes('sarvam.ai') || header === 'api-subscription-key') return 'sarvam' as ApiProtocol;
+    if (url.includes('anthropic.com') || header === 'x-api-key') return 'anthropic' as ApiProtocol;
+    return 'openai-compatible' as ApiProtocol;
+  }
+
   public async fetchGlobalCatalog(forceRefresh = false): Promise<GlobalModelCatalog> {
     if (this.catalog && !forceRefresh) return this.catalog;
     const res = await fetch(`${this.registryUrl}?t=${Date.now()}`, { cache: 'no-store' });
     if (!res.ok) throw new Error('Unable to load Global Model Catalog.');
-    this.catalog = (await res.json()) as GlobalModelCatalog;
+    const raw = await res.json();
+
+    // Native Yantra Kosh format ({ providers: [...] })
+    if (Array.isArray(raw?.providers)) {
+      this.providerAuthMap.clear();
+      const labs = raw.providers.map((p: any) => {
+        const authHeader = p.authHeader || 'Authorization';
+        const authPrefix = p.authPrefix ?? 'Bearer';
+        this.providerAuthMap.set(p.id, { authHeader, authPrefix });
+
+        return {
+          id: p.id,
+          name: p.name,
+          baseUrl: p.baseUrl || '',
+          protocol: this.inferProtocol(p.baseUrl, authHeader),
+          models: (Array.isArray(p.models) ? p.models : []).map((m: any) => ({
+            id: m.id,
+            label: m.name || m.id,
+            tier: Array.isArray(m.tiers) && m.tiers.length > 0 ? m.tiers.join('/') : 'standard',
+            enabled: m.active !== false,
+            capabilities:
+              Array.isArray(m.capabilities) && m.capabilities.length > 0 ? m.capabilities : ['chat'],
+          })),
+        };
+      });
+
+      this.catalog = {
+        version: raw.schemaVersion || '1.0.0',
+        updatedAt: raw.updatedAt || new Date().toISOString(),
+        labs,
+      } as GlobalModelCatalog;
+      return this.catalog;
+    }
+
+    // Fallback for legacy { labs: [...] } format
+    this.catalog = raw as GlobalModelCatalog;
     return this.catalog;
   }
 
@@ -587,7 +632,15 @@ export class VaultManager {
     const url = `${baseUrl}${params.endpointPath.startsWith('/') ? '' : '/'}${params.endpointPath}`;
 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (protocol === 'anthropic') {
+    const koshAuth = this.providerAuthMap.get(params.labId);
+    if (koshAuth) {
+      headers[koshAuth.authHeader] = koshAuth.authPrefix
+        ? `${koshAuth.authPrefix} ${keyEntry.apiKey}`
+        : keyEntry.apiKey;
+      if (protocol === 'anthropic') {
+        headers['anthropic-version'] = '2023-06-01';
+      }
+    } else if (protocol === 'anthropic') {
       headers['x-api-key'] = keyEntry.apiKey;
       headers['anthropic-version'] = '2023-06-01';
     } else if (protocol === 'sarvam') {
@@ -652,3 +705,77 @@ export class VaultManager {
     };
   }
 }
+```[cite: 16]
+
+---
+
+### 2. `Project-Sutra/Ekam` → `saar/src/services/saarSdkClient.ts`
+
+Replace the entire file:
+
+```ts
+import {
+  YantraAuth,
+  ByodStorage,
+  VaultManager,
+  ContentManifestItem,
+  ExportFormat,
+  ModelSpec,
+  StorageProvider,
+  WorkspaceConfig,
+} from '@project-yantra/yantra-sdk';
+
+export type SaarStage = 'shruti' | 'smaran' | 'mannan' | 'manthan';
+
+export interface StageModelAssignment {
+  shruti?: { labId: string; modelId: string };
+  smaran?: { labId: string; modelId: string };
+  mannan?: { labId: string; modelId: string };
+  manthan?: { labId: string; modelId: string };
+}
+
+const STAGE_ASSIGNMENT_KEY = 'saar_stage_model_assignments_v2';
+
+export const saarAuth = new YantraAuth({
+  googleClientId: import.meta.env.VITE_GOOGLE_CLIENT_ID || '',
+  microsoftClientId: import.meta.env.VITE_MICROSOFT_CLIENT_ID || '',
+  redirectUri: window.location.origin + window.location.pathname,
+  adminEmails: (import.meta.env.VITE_ADMIN_EMAILS || '')
+    .split(',')
+    .map((e: string) => e.trim())
+    .filter(Boolean),
+});
+
+export const saarStorage = new ByodStorage(saarAuth);
+
+export const saarVault = new VaultManager(
+  saarAuth,
+  saarStorage,
+  'https://project-yantra.github.io/yantra-kosh/catalog.json'
+);
+
+export function getActiveWorkspace(): WorkspaceConfig | null {
+  return saarVault.getActiveWorkspace();
+}
+
+export function switchWorkspace(workspaceId: string): WorkspaceConfig | null {
+  return saarVault.setActiveWorkspace(workspaceId);
+}
+
+export function loadStageAssignments(): StageModelAssignment {
+  try {
+    const raw = localStorage.getItem(STAGE_ASSIGNMENT_KEY);
+    return raw ? (JSON.parse(raw) as StageModelAssignment) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveStageAssignments(assignments: StageModelAssignment): void {
+  localStorage.setItem(STAGE_ASSIGNMENT_KEY, JSON.stringify(assignments));
+}
+
+export function getModelsForSaarStage(
+  stage: SaarStage
+): Array<{ labId: string; labName: string; model: ModelSpec }> {
+  const capability = stage === 'shruti' ? 'transcription' : 'chat';
