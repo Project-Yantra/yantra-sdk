@@ -111,16 +111,19 @@ export class ByodStorage {
     const token = this.auth.getSession()?.accessToken;
     if (!token) throw new Error('Sign in with Google first to open from Google Drive.');
 
-    const queryParts = ["trashed = false"];
+    const queryParts = ['trashed = false'];
     if (options.suggestedFileName) {
       queryParts.push(`name contains '${options.suggestedFileName.replace(/'/g, "\\'")}'`);
     }
     const q = encodeURIComponent(queryParts.join(' and '));
     const listRes = await fetch(
-      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,webViewLink)&pageSize=10`,
+      `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime%20desc&fields=files(id,name,webViewLink,modifiedTime)&pageSize=10`,
       { headers: { Authorization: `Bearer ${token}` } }
     );
     const listData = await listRes.json();
+    if (!listRes.ok) {
+      throw new Error(listData.error?.message || `Google Drive lookup failed (HTTP ${listRes.status}).`);
+    }
     const file = listData.files?.[0];
     if (!file) throw new Error('Matching file not found in Google Drive.');
 
@@ -128,6 +131,9 @@ export class ByodStorage {
       `https://www.googleapis.com/drive/v3/files/${file.id}?alt=media`,
       { headers: { Authorization: `Bearer ${token}` } }
     );
+    if (!fileRes.ok) {
+      throw new Error(`Failed to download vault from Google Drive (HTTP ${fileRes.status}).`);
+    }
     const contentBytes = await fileRes.arrayBuffer();
     return {
       name: file.name,
@@ -148,13 +154,32 @@ export class ByodStorage {
     const token = this.auth.getSession()?.accessToken;
     if (!token) throw new Error('Sign in with Google first to save to Google Drive.');
 
+    // Check if a file with this exact name already exists so we UPDATE it instead of creating duplicates
+    const q = encodeURIComponent(
+      `trashed = false and name = '${fileName.replace(/'/g, "\\'")}'`
+    );
+    let existingFileId: string | undefined;
+    try {
+      const searchRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime%20desc&fields=files(id,name)&pageSize=1`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (searchRes.ok) {
+        const searchData = await searchRes.json();
+        existingFileId = searchData.files?.[0]?.id;
+      }
+    } catch {
+      // fall back to creating a new file
+    }
+
     const metadata: Record<string, unknown> = { name: fileName, mimeType };
-    if (folderId) metadata.parents = [folderId];
+    if (!existingFileId && folderId) metadata.parents = [folderId];
 
     const boundary = 'yantra_multipart_boundary';
-    const bodyText = typeof data === 'string' ? data : new TextDecoder().decode(
-      data instanceof Blob ? await data.arrayBuffer() : data
-    );
+    const bodyText =
+      typeof data === 'string'
+        ? data
+        : new TextDecoder().decode(data instanceof Blob ? await data.arrayBuffer() : data);
 
     const multipartBody = [
       `--${boundary}`,
@@ -168,24 +193,27 @@ export class ByodStorage {
       `--${boundary}--`,
     ].join('\r\n');
 
-    const res = await fetch(
-      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name',
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': `multipart/related; boundary=${boundary}`,
-        },
-        body: multipartBody,
-      }
-    );
-    const created = await res.json();
-    if (!created.id) throw new Error('Failed to save file to Google Drive.');
+    const uploadUrl = existingFileId
+      ? `https://www.googleapis.com/upload/drive/v3/files/${existingFileId}?uploadType=multipart&fields=id,name`
+      : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name';
+
+    const res = await fetch(uploadUrl, {
+      method: existingFileId ? 'PATCH' : 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body: multipartBody,
+    });
+    const saved = await res.json();
+    if (!res.ok || !saved.id) {
+      throw new Error(saved.error?.message || `Failed to save file to Google Drive (HTTP ${res.status}).`);
+    }
 
     return {
-      fileName: created.name,
-      fileId: created.id,
-      shareUrl: `https://drive.google.com/uc?export=download&id=${created.id}`,
+      fileName: saved.name,
+      fileId: saved.id,
+      shareUrl: `https://drive.google.com/uc?export=download&id=${saved.id}`,
       provider: 'google-drive',
     };
   }
