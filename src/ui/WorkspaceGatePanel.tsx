@@ -35,7 +35,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   const [workspaces, setWorkspaces] = useState<WorkspaceConfig[]>(() => vaultManager.listWorkspaces());
   const [selectedWsId, setSelectedWsId] = useState<string>(() => {
     const list = vaultManager.listWorkspaces();
-    return list.length === 1 ? list[0].id : '';
+    return list.length === 1 ? list[0].id : vaultManager.getActiveWorkspace()?.id || list[0]?.id || '';
   });
   const [wsName, setWsName] = useState('Personal Workspace');
   const [storageProvider, setStorageProvider] = useState<StorageProvider>(defaultProvider);
@@ -47,10 +47,9 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    void vaultManager.fetchGlobalCatalog().catch(() => {});
+    void vaultManager.fetchGlobalCatalog(true).catch(() => {});
   }, [vaultManager]);
 
-  const needsWorkspaceSelection = workspaces.length > 1 && !selectedWsId && mode === 'unlock';
   const activeWs =
     workspaces.find((w) => w.id === selectedWsId) ||
     (workspaces.length === 1 ? workspaces[0] : null);
@@ -81,6 +80,10 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
 
   const handleUnlockExisting = async () => {
     setStatus('');
+    if (workspaces.length > 1 && !selectedWsId) {
+      setStatus('Select a Workspace from the dropdown first.');
+      return;
+    }
     if (!passphrase.trim()) {
       setStatus('Enter your Key Vault passphrase.');
       return;
@@ -90,7 +93,14 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
       const ws = ensureWorkspace();
       const loc = vaultManager.listStorageLocations().find((s) => s.id === ws.storageId);
       const targetProvider = loc?.provider || storageProvider;
-      await vaultManager.unlockOwnerVault(passphrase.trim(), targetProvider, ws.vaultId);
+      const targetFolder = loc?.folderName || undefined;
+      await vaultManager.unlockOwnerVault(
+        passphrase.trim(),
+        targetProvider,
+        ws.vaultId,
+        'my-key-vault',
+        targetFolder
+      );
       setWorkspaces(vaultManager.listWorkspaces());
       onWorkspaceReady(ws);
     } catch (err) {
@@ -114,10 +124,11 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
     setBusy(true);
     try {
       auth.setDefaultStorageProvider(storageProvider);
+      const cleanFolder = folderName.trim() || 'YantraVault';
       const loc = vaultManager.saveStorageLocationConfig({
-        label: `${storageProvider} / ${folderName.trim() || 'YantraVault'}`,
+        label: `${storageProvider} / ${cleanFolder}`,
         provider: storageProvider,
-        folderName: folderName.trim() || 'YantraVault',
+        folderName: cleanFolder,
       });
       const ws = vaultManager.saveWorkspace({
         name: wsName.trim() || 'Personal Workspace',
@@ -125,7 +136,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
         vaultId: `vlt_${Date.now()}`,
       });
       vaultManager.createNewOwnerVault(passphrase.trim(), ws.vaultId);
-      await vaultManager.saveOwnerVault(storageProvider);
+      await vaultManager.saveOwnerVault(storageProvider, 'my-key-vault', cleanFolder);
       setWorkspaces(vaultManager.listWorkspaces());
       setSelectedWsId(ws.id);
       onWorkspaceReady(ws);
@@ -250,145 +261,120 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
         </button>
       </div>
 
-      {needsWorkspaceSelection ? (
-        <div
-          style={{
-            padding: 14,
-            borderRadius: 8,
-            border: '1px solid #C8BFB2',
-            background: '#FBF8F1',
-            display: 'grid',
-            gap: 8,
-          }}
-        >
-          <strong style={{ fontSize: 13.5 }}>Select a Workspace ({workspaces.length} found)</strong>
-          {workspaces.map((ws) => {
-            const loc = vaultManager.listStorageLocations().find((s) => s.id === ws.storageId);
-            return (
-              <button
-                key={ws.id}
-                type="button"
-                style={{ ...btnStyle, textAlign: 'left', display: 'grid', gap: 2 }}
-                onClick={() => setSelectedWsId(ws.id)}
-              >
-                <span>{ws.name}</span>
-                {loc && (
-                  <small style={{ fontWeight: 400, color: '#756C62' }}>
-                    {loc.provider} · {loc.folderName}
-                  </small>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      ) : (
-        <>
-          {mode === 'unlock' && (
-            <div style={{ display: 'grid', gap: 8 }}>
-              {activeWs && (
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5, color: '#5C544C' }}>
-                  <span>
-                    Workspace: <strong>{activeWs.name}</strong>
-                  </span>
-                  {workspaces.length > 1 && (
-                    <button
-                      type="button"
-                      style={{ ...btnStyle, padding: '4px 8px', fontSize: 11.5 }}
-                      onClick={() => setSelectedWsId('')}
-                    >
-                      Change WS
-                    </button>
-                  )}
-                </div>
-              )}
-              <input
-                type="password"
-                value={passphrase}
-                onChange={(e) => setPassphrase(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void handleUnlockExisting();
-                }}
-                placeholder="Enter Key Vault passphrase"
+      {mode === 'unlock' && (
+        <div style={{ display: 'grid', gap: 10 }}>
+          {workspaces.length > 1 && (
+            <label style={{ display: 'grid', gap: 4, fontSize: 12.5, fontWeight: 600 }}>
+              Select Workspace ({workspaces.length} available)
+              <select
+                value={selectedWsId}
+                onChange={(e) => setSelectedWsId(e.target.value)}
                 style={inputStyle}
-              />
-              <button
-                type="button"
-                style={primaryBtnStyle}
-                disabled={busy}
-                onClick={() => void handleUnlockExisting()}
               >
-                {busy ? 'Unlocking...' : 'Unlock Key Vault'}
-              </button>
-            </div>
-          )}
-
-          {mode === 'create' && (
-            <div style={{ display: 'grid', gap: 8 }}>
-              <input
-                type="text"
-                value={wsName}
-                onChange={(e) => setWsName(e.target.value)}
-                placeholder="Workspace name"
-                style={inputStyle}
-              />
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                <select
-                  value={storageProvider}
-                  onChange={(e) => setStorageProvider(e.target.value as StorageProvider)}
-                  style={inputStyle}
-                >
-                  {STORAGE_OPTIONS.map((opt) => (
-                    <option key={opt.provider} value={opt.provider}>
-                      {opt.label}
+                {workspaces.map((ws) => {
+                  const loc = vaultManager.listStorageLocations().find((s) => s.id === ws.storageId);
+                  return (
+                    <option key={ws.id} value={ws.id}>
+                      {ws.name} {loc ? `(${loc.provider} / ${loc.folderName})` : ''}
                     </option>
-                  ))}
-                </select>
-                <input
-                  type="text"
-                  value={folderName}
-                  onChange={(e) => setFolderName(e.target.value)}
-                  placeholder="Drive / Folder name"
-                  style={inputStyle}
-                />
-              </div>
-              <input
-                type="password"
-                value={passphrase}
-                onChange={(e) => setPassphrase(e.target.value)}
-                placeholder="Create Key Vault passphrase (min 4 chars)"
-                style={inputStyle}
-              />
-              <button
-                type="button"
-                style={primaryBtnStyle}
-                disabled={busy}
-                onClick={() => void handleCreateVault()}
-              >
-                {busy ? 'Creating...' : 'Create Workspace & Key Vault'}
-              </button>
+                  );
+                })}
+              </select>
+            </label>
+          )}
+
+          {workspaces.length === 1 && activeWs && (
+            <div style={{ fontSize: 12.5, color: '#5C544C' }}>
+              Workspace: <strong>{activeWs.name}</strong>
             </div>
           )}
 
-          {mode === 'invite' && (
-            <div style={{ display: 'grid', gap: 8 }}>
-              <input
-                type="password"
-                value={invitePasscode}
-                onChange={(e) => setInvitePasscode(e.target.value)}
-                placeholder="Enter shared invite passcode"
-                style={inputStyle}
-              />
-              <button
-                type="button"
-                style={primaryBtnStyle}
-                disabled={busy}
-                onClick={() => void handleAcceptInvite()}
-              >
-                {busy ? 'Connecting...' : 'Open Shared Key Vault (Read-Only)'}
-              </button>
-            </div>
-          )}
-        </>
+          <input
+            type="password"
+            value={passphrase}
+            onChange={(e) => setPassphrase(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void handleUnlockExisting();
+            }}
+            placeholder="Enter Key Vault passphrase"
+            style={inputStyle}
+          />
+          <button
+            type="button"
+            style={primaryBtnStyle}
+            disabled={busy}
+            onClick={() => void handleUnlockExisting()}
+          >
+            {busy ? 'Unlocking...' : 'Unlock Key Vault'}
+          </button>
+        </div>
+      )}
+
+      {mode === 'create' && (
+        <div style={{ display: 'grid', gap: 8 }}>
+          <input
+            type="text"
+            value={wsName}
+            onChange={(e) => setWsName(e.target.value)}
+            placeholder="Workspace name"
+            style={inputStyle}
+          />
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <select
+              value={storageProvider}
+              onChange={(e) => setStorageProvider(e.target.value as StorageProvider)}
+              style={inputStyle}
+            >
+              {STORAGE_OPTIONS.map((opt) => (
+                <option key={opt.provider} value={opt.provider}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <input
+              type="text"
+              value={folderName}
+              onChange={(e) => setFolderName(e.target.value)}
+              placeholder="Folder name (e.g. YantraVault)"
+              style={inputStyle}
+            />
+          </div>
+          <input
+            type="password"
+            value={passphrase}
+            onChange={(e) => setPassphrase(e.target.value)}
+            placeholder="Create Key Vault passphrase (min 4 chars)"
+            style={inputStyle}
+          />
+          <button
+            type="button"
+            style={primaryBtnStyle}
+            disabled={busy}
+            onClick={() => void handleCreateVault()}
+          >
+            {busy ? 'Creating...' : 'Create Workspace & Key Vault'}
+          </button>
+        </div>
+      )}
+
+      {mode === 'invite' && (
+        <div style={{ display: 'grid', gap: 8 }}>
+          <input
+            type="password"
+            value={invitePasscode}
+            onChange={(e) => setInvitePasscode(e.target.value)}
+            placeholder="Enter shared invite passcode"
+            style={inputStyle}
+          />
+          <button
+            type="button"
+            style={primaryBtnStyle}
+            disabled={busy}
+            onClick={() => void handleAcceptInvite()}
+          >
+            {busy ? 'Connecting...' : 'Open Shared Key Vault (Read-Only)'}
+          </button>
+        </div>
       )}
 
       {status && (

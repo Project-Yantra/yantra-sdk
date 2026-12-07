@@ -20,25 +20,16 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   vaultManager,
   onVaultStateChange,
 }) => {
+  const initialCfg = vaultManager.getKeyVaultStorageConfig();
   const [catalog, setCatalog] = useState<GlobalModelCatalog | null>(() =>
     vaultManager.getCachedCatalog()
   );
   const [draftKeys, setDraftKeys] = useState<Record<string, string>>({});
   const [editingLabs, setEditingLabs] = useState<Record<string, boolean>>({});
-  const [storageTarget, setStorageTarget] = useState<StorageProvider>(() => {
-    const activeWs = vaultManager.getActiveWorkspace();
-    const loc = activeWs
-      ? vaultManager.listStorageLocations().find((s) => s.id === activeWs.storageId)
-      : undefined;
-    return loc?.provider || auth.getDefaultStorageProvider() || 'local';
-  });
-  const [folderName, setFolderName] = useState<string>(() => {
-    const activeWs = vaultManager.getActiveWorkspace();
-    const loc = activeWs
-      ? vaultManager.listStorageLocations().find((s) => s.id === activeWs.storageId)
-      : undefined;
-    return loc?.folderName || 'YantraVault';
-  });
+  const [storageTarget, setStorageTarget] = useState<StorageProvider>(initialCfg.provider);
+  const [folderName, setFolderName] = useState<string>(initialCfg.folderName || 'YantraVault');
+  const [vaultFileName, setVaultFileName] = useState<string>(initialCfg.fileName || 'my-key-vault');
+  const [showSaveDialog, setShowSaveDialog] = useState<boolean>(false);
   const [inviteLabel, setInviteLabel] = useState('');
   const [invitePasscode, setInvitePasscode] = useState('');
   const [vaultShareUrl, setVaultShareUrl] = useState('');
@@ -49,7 +40,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
 
   useEffect(() => {
     vaultManager
-      .fetchGlobalCatalog()
+      .fetchGlobalCatalog(true)
       .then((c) => setCatalog(c))
       .catch(() => {});
   }, [vaultManager]);
@@ -60,22 +51,15 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   const maskedKeys = vaultManager.getMaskedLabKeys();
   const issuedInvites = vaultManager.listIssuedInvites();
 
-  const applyLocationSelection = () => {
+  const persistToChosenLocation = async (successPrefix: string) => {
+    const cleanFolder = folderName.trim() || 'YantraVault';
+    const cleanFile = vaultFileName.trim() || 'my-key-vault';
     auth.setDefaultStorageProvider(storageTarget);
-    const loc = vaultManager.saveStorageLocationConfig({
-      label: `${storageTarget} / ${folderName.trim() || 'YantraVault'}`,
-      provider: storageTarget,
-      folderName: folderName.trim() || 'YantraVault',
-    });
-    const activeWs = vaultManager.getActiveWorkspace();
-    if (activeWs) {
-      vaultManager.saveWorkspace({
-        id: activeWs.id,
-        name: activeWs.name,
-        storageId: loc.id,
-        vaultId: activeWs.vaultId,
-      });
-    }
+    const shareUrl = await vaultManager.saveOwnerVault(storageTarget, cleanFile, cleanFolder);
+    if (shareUrl) setVaultShareUrl(shareUrl);
+    setTick((t) => t + 1);
+    onVaultStateChange?.();
+    setFeedback(`${successPrefix} → ${storageTarget} / ${cleanFolder} / ${cleanFile}.yantra-vault`);
   };
 
   const handleSaveKey = async (labId: string) => {
@@ -88,15 +72,10 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
     setIsSaving(true);
     setFeedback('');
     try {
-      applyLocationSelection();
       vaultManager.setLabApiKey({ labId, apiKey: val });
       setDraftKeys((prev) => ({ ...prev, [labId]: '' }));
       setEditingLabs((prev) => ({ ...prev, [labId]: false }));
-      const shareUrl = await vaultManager.saveOwnerVault(storageTarget);
-      if (shareUrl) setVaultShareUrl(shareUrl);
-      setTick((t) => t + 1);
-      onVaultStateChange?.();
-      setFeedback(`Saved key for ${labId} to ${storageTarget} / ${folderName.trim() || 'YantraVault'}.`);
+      await persistToChosenLocation(`Saved key for ${labId}`);
     } catch (err) {
       setFeedback(`Error saving ${labId} key: ${(err as Error).message || 'Save failed.'}`);
     } finally {
@@ -112,12 +91,8 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
     setIsSaving(true);
     setFeedback('');
     try {
-      applyLocationSelection();
-      const shareUrl = await vaultManager.saveOwnerVault(storageTarget);
-      if (shareUrl) setVaultShareUrl(shareUrl);
-      setTick((t) => t + 1);
-      onVaultStateChange?.();
-      setFeedback(`Encrypted Key Vault saved to ${storageTarget} / ${folderName.trim() || 'YantraVault'}.`);
+      await persistToChosenLocation('Encrypted Key Vault saved');
+      setShowSaveDialog(false);
     } catch (err) {
       setFeedback(`Error saving vault: ${(err as Error).message || 'Save failed.'}`);
     } finally {
@@ -227,7 +202,10 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
               AI Provider Keys
             </h3>
             <div style={{ fontSize: '11.5px', color: '#635B52', marginTop: 2 }}>
-              Mode: <strong>{isOwner ? 'Owner (Own Vault — Save Enabled)' : 'Shared Vault (Read-Only — Save Disabled)'}</strong>
+              Mode:{' '}
+              <strong>
+                {isOwner ? 'Key Vault Owner (Save Enabled)' : 'Shared Vault (Read-Only)'}
+              </strong>
             </div>
           </div>
 
@@ -236,56 +214,94 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
               type="button"
               style={primaryBtnStyle}
               disabled={isSaving}
-              onClick={() => void handlePersistVault()}
+              onClick={() => setShowSaveDialog((v) => !v)}
             >
-              {isSaving ? 'Saving...' : 'Save Key Vault'}
+              {isSaving ? 'Saving...' : 'Save Key Vault As…'}
             </button>
           )}
         </div>
 
-        {/* Key Vault Save Location Controls (Owner Only) */}
-        {isOwner && (
+        {/* Dedicated Key Vault Save-Location Dialog (Owner Only) */}
+        {isOwner && showSaveDialog && (
           <div
             style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-              gap: '8px',
-              padding: '10px 12px',
+              padding: '12px',
               borderRadius: '8px',
-              border: '1px solid #E5DED2',
+              border: '1px solid #B85D3B',
               background: '#F4EFE4',
+              display: 'grid',
+              gap: '10px',
             }}
           >
-            <label style={{ display: 'grid', gap: 4, fontSize: '11.5px', fontWeight: 600 }}>
-              Key Vault Location
-              <select
-                value={storageTarget}
-                onChange={(e) => setStorageTarget(e.target.value as StorageProvider)}
-                style={inputStyle}
+            <strong style={{ fontSize: '13px', color: '#2B2622' }}>
+              Choose Key Vault Save Location (separate from Workspace)
+            </strong>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+                gap: '8px',
+              }}
+            >
+              <label style={{ display: 'grid', gap: 4, fontSize: '11.5px', fontWeight: 600 }}>
+                Drive / Storage
+                <select
+                  value={storageTarget}
+                  onChange={(e) => setStorageTarget(e.target.value as StorageProvider)}
+                  style={inputStyle}
+                >
+                  {STORAGE_TARGETS.map((t) => (
+                    <option key={t.value} value={t.value}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label style={{ display: 'grid', gap: 4, fontSize: '11.5px', fontWeight: 600 }}>
+                Folder Name
+                <input
+                  type="text"
+                  value={folderName}
+                  onChange={(e) => setFolderName(e.target.value)}
+                  placeholder="YantraVault"
+                  style={inputStyle}
+                />
+              </label>
+              <label style={{ display: 'grid', gap: 4, fontSize: '11.5px', fontWeight: 600 }}>
+                Vault File Name
+                <input
+                  type="text"
+                  value={vaultFileName}
+                  onChange={(e) => setVaultFileName(e.target.value)}
+                  placeholder="my-key-vault"
+                  style={inputStyle}
+                />
+              </label>
+            </div>
+            <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                style={btnStyle}
+                onClick={() => setShowSaveDialog(false)}
+                disabled={isSaving}
               >
-                {STORAGE_TARGETS.map((t) => (
-                  <option key={t.value} value={t.value}>
-                    {t.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label style={{ display: 'grid', gap: 4, fontSize: '11.5px', fontWeight: 600 }}>
-              Key Vault Folder
-              <input
-                type="text"
-                value={folderName}
-                onChange={(e) => setFolderName(e.target.value)}
-                placeholder="YantraVault"
-                style={inputStyle}
-              />
-            </label>
+                Cancel
+              </button>
+              <button
+                type="button"
+                style={primaryBtnStyle}
+                disabled={isSaving}
+                onClick={() => void handlePersistVault()}
+              >
+                {isSaving ? 'Saving...' : 'Confirm & Save Vault'}
+              </button>
+            </div>
           </div>
         )}
 
         {!isOwner ? (
           <p style={{ margin: 0, fontSize: '13px', color: '#635B52' }}>
-            Connected via Shared Access. Keys are active in memory only; saving and editing are disabled in shared mode.
+            Connected via Shared Access. Keys, model registry, and stage mappings are read-only and controlled by the Key Vault owner.
           </p>
         ) : (
           <div style={{ display: 'grid', gap: '10px' }}>
@@ -322,7 +338,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                     {!isEditing && existing?.masked ? (
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                         <span style={{ fontSize: '12px', color: '#4B6352' }}>
-                          Key is stored in your encrypted Key Vault.
+                          Stored in {storageTarget} / {folderName.trim() || 'YantraVault'}
                         </span>
                         <button
                           type="button"
