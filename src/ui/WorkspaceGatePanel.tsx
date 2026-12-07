@@ -11,6 +11,12 @@ export interface WorkspaceGatePanelProps {
   onSwitchAccount?: () => void;
 }
 
+const STORAGE_OPTIONS: Array<{ provider: StorageProvider; label: string }> = [
+  { provider: 'google-drive', label: 'Google Drive' },
+  { provider: 'onedrive', label: 'Microsoft OneDrive' },
+  { provider: 'local', label: 'Local Device File' },
+];
+
 export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   auth,
   vaultManager,
@@ -19,7 +25,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   onSwitchAccount,
 }) => {
   const session = auth.getSession();
-  const byodProvider: StorageProvider =
+  const defaultProvider: StorageProvider =
     session?.provider === 'google'
       ? 'google-drive'
       : session?.provider === 'microsoft'
@@ -27,12 +33,13 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
       : auth.getDefaultStorageProvider() || 'local';
 
   const [workspaces, setWorkspaces] = useState<WorkspaceConfig[]>(() => vaultManager.listWorkspaces());
-  // Auto-select if exactly 1 workspace exists; require selection dialog only if > 1 workspace exists
   const [selectedWsId, setSelectedWsId] = useState<string>(() => {
     const list = vaultManager.listWorkspaces();
     return list.length === 1 ? list[0].id : '';
   });
   const [wsName, setWsName] = useState('Personal Workspace');
+  const [storageProvider, setStorageProvider] = useState<StorageProvider>(defaultProvider);
+  const [folderName, setFolderName] = useState('YantraVault');
   const [passphrase, setPassphrase] = useState('');
   const [invitePasscode, setInvitePasscode] = useState('');
   const [mode, setMode] = useState<'unlock' | 'create' | 'invite'>('unlock');
@@ -44,7 +51,16 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   }, [vaultManager]);
 
   const needsWorkspaceSelection = workspaces.length > 1 && !selectedWsId && mode === 'unlock';
-  const activeWs = workspaces.find((w) => w.id === selectedWsId) || (workspaces.length === 1 ? workspaces[0] : null);
+  const activeWs =
+    workspaces.find((w) => w.id === selectedWsId) ||
+    (workspaces.length === 1 ? workspaces[0] : null);
+
+  const resolveErrorMessage = (err: unknown, fallback: string): string => {
+    if (err instanceof Error && err.message && err.message.trim()) {
+      return err.message;
+    }
+    return fallback;
+  };
 
   const ensureWorkspace = (): WorkspaceConfig => {
     if (activeWs) {
@@ -52,9 +68,9 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
       return activeWs;
     }
     const loc = vaultManager.saveStorageLocationConfig({
-      label: `${byodProvider} / Workspace`,
-      provider: byodProvider,
-      folderName: 'YantraWorkspace',
+      label: `${storageProvider} / ${folderName.trim() || 'YantraVault'}`,
+      provider: storageProvider,
+      folderName: folderName.trim() || 'YantraVault',
     });
     return vaultManager.saveWorkspace({
       name: wsName.trim() || 'Personal Workspace',
@@ -72,11 +88,18 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
     setBusy(true);
     try {
       const ws = ensureWorkspace();
-      await vaultManager.unlockOwnerVault(passphrase.trim(), byodProvider, ws.vaultId);
+      const loc = vaultManager.listStorageLocations().find((s) => s.id === ws.storageId);
+      const targetProvider = loc?.provider || storageProvider;
+      await vaultManager.unlockOwnerVault(passphrase.trim(), targetProvider, ws.vaultId);
       setWorkspaces(vaultManager.listWorkspaces());
       onWorkspaceReady(ws);
     } catch (err) {
-      setStatus((err as Error).message);
+      setStatus(
+        resolveErrorMessage(
+          err,
+          'Incorrect passphrase or unable to decrypt Key Vault. Please check your passphrase and try again.'
+        )
+      );
     } finally {
       setBusy(false);
     }
@@ -90,10 +113,11 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
     }
     setBusy(true);
     try {
+      auth.setDefaultStorageProvider(storageProvider);
       const loc = vaultManager.saveStorageLocationConfig({
-        label: `${byodProvider} / ${wsName.trim() || 'Personal Workspace'}`,
-        provider: byodProvider,
-        folderName: 'YantraWorkspace',
+        label: `${storageProvider} / ${folderName.trim() || 'YantraVault'}`,
+        provider: storageProvider,
+        folderName: folderName.trim() || 'YantraVault',
       });
       const ws = vaultManager.saveWorkspace({
         name: wsName.trim() || 'Personal Workspace',
@@ -101,11 +125,12 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
         vaultId: `vlt_${Date.now()}`,
       });
       vaultManager.createNewOwnerVault(passphrase.trim(), ws.vaultId);
-      await vaultManager.saveOwnerVault(byodProvider);
+      await vaultManager.saveOwnerVault(storageProvider);
       setWorkspaces(vaultManager.listWorkspaces());
+      setSelectedWsId(ws.id);
       onWorkspaceReady(ws);
     } catch (err) {
-      setStatus((err as Error).message);
+      setStatus(resolveErrorMessage(err, 'Failed to create workspace and save Key Vault.'));
     } finally {
       setBusy(false);
     }
@@ -120,11 +145,13 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
     setBusy(true);
     try {
       const ws = ensureWorkspace();
-      await vaultManager.acceptSharedAccessInvite(invitePasscode.trim(), byodProvider, ws.vaultId);
+      await vaultManager.acceptSharedAccessInvite(invitePasscode.trim(), storageProvider, ws.vaultId);
       setWorkspaces(vaultManager.listWorkspaces());
       onWorkspaceReady(ws);
     } catch (err) {
-      setStatus((err as Error).message);
+      setStatus(
+        resolveErrorMessage(err, 'Invalid invite passcode or unable to open shared Key Vault.')
+      );
     } finally {
       setBusy(false);
     }
@@ -176,7 +203,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
         <div>
           <div style={{ fontSize: 11, letterSpacing: '0.08em', color: '#756C62' }}>
-            {appTitle.toUpperCase()} · {byodProvider.toUpperCase()} BYOD
+            {appTitle.toUpperCase()} · {defaultProvider.toUpperCase()} BYOD
           </div>
           <h2 style={{ margin: '2px 0 0', fontFamily: 'Garamond, "EB Garamond", Georgia, serif' }}>
             {session ? session.email : 'Local Device Session'}
@@ -184,7 +211,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
         </div>
         {onSwitchAccount && (
           <button type="button" style={btnStyle} onClick={onSwitchAccount} disabled={busy}>
-            Switch Account
+            Sign Out
           </button>
         )}
       </div>
@@ -194,27 +221,35 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
         <button
           type="button"
           style={mode === 'unlock' ? primaryBtnStyle : btnStyle}
-          onClick={() => setMode('unlock')}
+          onClick={() => {
+            setStatus('');
+            setMode('unlock');
+          }}
         >
           Unlock Key Vault
         </button>
         <button
           type="button"
           style={mode === 'create' ? primaryBtnStyle : btnStyle}
-          onClick={() => setMode('create')}
+          onClick={() => {
+            setStatus('');
+            setMode('create');
+          }}
         >
           New Workspace
         </button>
         <button
           type="button"
           style={mode === 'invite' ? primaryBtnStyle : btnStyle}
-          onClick={() => setMode('invite')}
+          onClick={() => {
+            setStatus('');
+            setMode('invite');
+          }}
         >
           Shared Invite
         </button>
       </div>
 
-      {/* Multi-Workspace Selector Dialog (ONLY shown when > 1 workspace exists) */}
       {needsWorkspaceSelection ? (
         <div
           style={{
@@ -227,16 +262,24 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
           }}
         >
           <strong style={{ fontSize: 13.5 }}>Select a Workspace ({workspaces.length} found)</strong>
-          {workspaces.map((ws) => (
-            <button
-              key={ws.id}
-              type="button"
-              style={{ ...btnStyle, textAlign: 'left' }}
-              onClick={() => setSelectedWsId(ws.id)}
-            >
-              {ws.name}
-            </button>
-          ))}
+          {workspaces.map((ws) => {
+            const loc = vaultManager.listStorageLocations().find((s) => s.id === ws.storageId);
+            return (
+              <button
+                key={ws.id}
+                type="button"
+                style={{ ...btnStyle, textAlign: 'left', display: 'grid', gap: 2 }}
+                onClick={() => setSelectedWsId(ws.id)}
+              >
+                <span>{ws.name}</span>
+                {loc && (
+                  <small style={{ fontWeight: 400, color: '#756C62' }}>
+                    {loc.provider} · {loc.folderName}
+                  </small>
+                )}
+              </button>
+            );
+          })}
         </div>
       ) : (
         <>
@@ -262,6 +305,9 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
                 type="password"
                 value={passphrase}
                 onChange={(e) => setPassphrase(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleUnlockExisting();
+                }}
                 placeholder="Enter Key Vault passphrase"
                 style={inputStyle}
               />
@@ -285,6 +331,26 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
                 placeholder="Workspace name"
                 style={inputStyle}
               />
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <select
+                  value={storageProvider}
+                  onChange={(e) => setStorageProvider(e.target.value as StorageProvider)}
+                  style={inputStyle}
+                >
+                  {STORAGE_OPTIONS.map((opt) => (
+                    <option key={opt.provider} value={opt.provider}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={folderName}
+                  onChange={(e) => setFolderName(e.target.value)}
+                  placeholder="Drive / Folder name"
+                  style={inputStyle}
+                />
+              </div>
               <input
                 type="password"
                 value={passphrase}
@@ -327,13 +393,15 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
 
       {status && (
         <div
+          role="alert"
           style={{
             padding: '10px 12px',
             borderRadius: 7,
-            background: '#F3EFE6',
-            border: '1px solid #C8BFB2',
+            background: '#FCECE8',
+            border: '1px solid #C85A3F',
             fontSize: 12.5,
             color: '#8E2D1E',
+            fontWeight: 500,
           }}
         >
           {status}

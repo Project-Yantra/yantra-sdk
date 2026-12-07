@@ -24,6 +24,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
     vaultManager.getCachedCatalog()
   );
   const [draftKeys, setDraftKeys] = useState<Record<string, string>>({});
+  const [editingLabs, setEditingLabs] = useState<Record<string, boolean>>({});
   const [storageTarget, setStorageTarget] = useState<StorageProvider>(() => {
     const activeWs = vaultManager.getActiveWorkspace();
     const loc = activeWs
@@ -90,13 +91,14 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       applyLocationSelection();
       vaultManager.setLabApiKey({ labId, apiKey: val });
       setDraftKeys((prev) => ({ ...prev, [labId]: '' }));
+      setEditingLabs((prev) => ({ ...prev, [labId]: false }));
       const shareUrl = await vaultManager.saveOwnerVault(storageTarget);
       if (shareUrl) setVaultShareUrl(shareUrl);
       setTick((t) => t + 1);
       onVaultStateChange?.();
-      setFeedback(`Saved key for ${labId} to ${storageTarget} (${folderName.trim() || 'YantraVault'}).`);
+      setFeedback(`Saved key for ${labId} to ${storageTarget} / ${folderName.trim() || 'YantraVault'}.`);
     } catch (err) {
-      setFeedback(`Error saving ${labId} key: ${(err as Error).message}`);
+      setFeedback(`Error saving ${labId} key: ${(err as Error).message || 'Save failed.'}`);
     } finally {
       setIsSaving(false);
     }
@@ -115,9 +117,9 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       if (shareUrl) setVaultShareUrl(shareUrl);
       setTick((t) => t + 1);
       onVaultStateChange?.();
-      setFeedback(`Encrypted vault saved to ${storageTarget} (${folderName.trim() || 'YantraVault'}).`);
+      setFeedback(`Encrypted Key Vault saved to ${storageTarget} / ${folderName.trim() || 'YantraVault'}.`);
     } catch (err) {
-      setFeedback(`Error saving vault: ${(err as Error).message}`);
+      setFeedback(`Error saving vault: ${(err as Error).message || 'Save failed.'}`);
     } finally {
       setIsSaving(false);
     }
@@ -139,7 +141,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       setTick((t) => t + 1);
       setFeedback('Encrypted invite bundle downloaded. Share the file and passcode separately.');
     } catch (err) {
-      setFeedback((err as Error).message);
+      setFeedback((err as Error).message || 'Invite generation failed.');
     }
   };
 
@@ -153,7 +155,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       setFeedback('Vault passphrase rotated and re-encrypted. All previous invites are now revoked.');
       onVaultStateChange?.();
     } catch (err) {
-      setFeedback((err as Error).message);
+      setFeedback((err as Error).message || 'Rotation failed.');
     }
   };
 
@@ -236,12 +238,12 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
               disabled={isSaving}
               onClick={() => void handlePersistVault()}
             >
-              {isSaving ? 'Saving...' : 'Save Encrypted Vault'}
+              {isSaving ? 'Saving...' : 'Save Key Vault'}
             </button>
           )}
         </div>
 
-        {/* Workspace / Vault Save Location Controls */}
+        {/* Key Vault Save Location Controls (Owner Only) */}
         {isOwner && (
           <div
             style={{
@@ -255,7 +257,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
             }}
           >
             <label style={{ display: 'grid', gap: 4, fontSize: '11.5px', fontWeight: 600 }}>
-              Save Location
+              Key Vault Location
               <select
                 value={storageTarget}
                 onChange={(e) => setStorageTarget(e.target.value as StorageProvider)}
@@ -269,7 +271,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
               </select>
             </label>
             <label style={{ display: 'grid', gap: 4, fontSize: '11.5px', fontWeight: 600 }}>
-              Workspace Folder
+              Key Vault Folder
               <input
                 type="text"
                 value={folderName}
@@ -291,6 +293,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
               .filter((lab) => lab.protocol !== 'local')
               .map((lab) => {
                 const existing = maskedKeys[lab.id];
+                const isEditing = editingLabs[lab.id] || !existing?.masked;
                 return (
                   <div
                     key={lab.id}
@@ -303,7 +306,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                       background: '#FBF8F1',
                     }}
                   >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                       <strong style={{ fontSize: '13.5px' }}>{lab.name}</strong>
                       <span
                         style={{
@@ -312,28 +315,56 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                           color: existing?.masked ? '#2E6B3E' : '#8A7F73',
                         }}
                       >
-                        {existing?.masked ? `● ACTIVE (${existing.masked})` : '○ NO KEY'}
+                        {existing?.masked ? `● SAVED (${existing.masked})` : '○ NO KEY'}
                       </span>
                     </div>
-                    <div style={{ display: 'flex', gap: '8px' }}>
-                      <input
-                        type="password"
-                        value={draftKeys[lab.id] || ''}
-                        onChange={(e) =>
-                          setDraftKeys((prev) => ({ ...prev, [lab.id]: e.target.value }))
-                        }
-                        placeholder={existing?.masked ? 'Enter new key to replace' : `Enter ${lab.name} API key`}
-                        style={{ ...inputStyle, flex: 1 }}
-                      />
-                      <button
-                        type="button"
-                        style={btnStyle}
-                        disabled={isSaving || !(draftKeys[lab.id] || '').trim()}
-                        onClick={() => void handleSaveKey(lab.id)}
-                      >
-                        Save Key
-                      </button>
-                    </div>
+
+                    {!isEditing && existing?.masked ? (
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <span style={{ fontSize: '12px', color: '#4B6352' }}>
+                          Key is stored in your encrypted Key Vault.
+                        </span>
+                        <button
+                          type="button"
+                          style={btnStyle}
+                          onClick={() => setEditingLabs((prev) => ({ ...prev, [lab.id]: true }))}
+                        >
+                          Replace Key
+                        </button>
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', gap: '8px' }}>
+                        <input
+                          type="password"
+                          value={draftKeys[lab.id] || ''}
+                          onChange={(e) =>
+                            setDraftKeys((prev) => ({ ...prev, [lab.id]: e.target.value }))
+                          }
+                          placeholder={existing?.masked ? 'Paste new API key to replace' : `Enter ${lab.name} API key`}
+                          style={{ ...inputStyle, flex: 1 }}
+                        />
+                        <button
+                          type="button"
+                          style={btnStyle}
+                          disabled={isSaving || !(draftKeys[lab.id] || '').trim()}
+                          onClick={() => void handleSaveKey(lab.id)}
+                        >
+                          Save Key
+                        </button>
+                        {existing?.masked && (
+                          <button
+                            type="button"
+                            style={btnStyle}
+                            onClick={() => {
+                              setDraftKeys((prev) => ({ ...prev, [lab.id]: '' }));
+                              setEditingLabs((prev) => ({ ...prev, [lab.id]: false }));
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}
