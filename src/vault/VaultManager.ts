@@ -22,6 +22,25 @@ import { decryptEnvelope, encryptEnvelope } from './CryptoEngine.js';
 
 export type CatalogModelSummary = RegistryModel;
 
+export interface ProviderEndpointSpec {
+  baseUrl: string;
+  protocol: ApiProtocol;
+  authHeader: string;
+  authPrefix: string;
+}
+
+export type VaultStageAssignments = Record<string, { labId: string; modelId: string }>;
+
+type ExtendedKeyVaultPayload = KeyVaultPayload & {
+  modelOverrides?: ModelRegistryOverrides;
+  stageAssignments?: VaultStageAssignments;
+  keyVaultStorage?: {
+    provider: StorageProvider;
+    folderName: string;
+    fileName: string;
+  };
+};
+
 interface KoshModelRaw {
   id: string;
   name?: string;
@@ -34,6 +53,7 @@ interface KoshProviderRaw {
   id: string;
   name: string;
   baseUrl?: string;
+  protocol?: ApiProtocol;
   authHeader?: string;
   authPrefix?: string;
   models?: KoshModelRaw[];
@@ -45,20 +65,65 @@ interface KoshCatalogRaw {
   providers?: KoshProviderRaw[];
 }
 
+// Built-in provider endpoint & auth map so catalog.json never needs hardcoded URLs
+const PROVIDER_MAP: Record<string, ProviderEndpointSpec> = {
+  sarvam: {
+    baseUrl: 'https://api.sarvam.ai',
+    protocol: 'sarvam' as ApiProtocol,
+    authHeader: 'api-subscription-key',
+    authPrefix: '',
+  },
+  google: {
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    protocol: 'google-gemini' as ApiProtocol,
+    authHeader: 'x-goog-api-key',
+    authPrefix: '',
+  },
+  gemini: {
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    protocol: 'google-gemini' as ApiProtocol,
+    authHeader: 'x-goog-api-key',
+    authPrefix: '',
+  },
+  subq: {
+    baseUrl: 'https://api.subq.ai/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  openai: {
+    baseUrl: 'https://api.openai.com/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  anthropic: {
+    baseUrl: 'https://api.anthropic.com/v1',
+    protocol: 'anthropic' as ApiProtocol,
+    authHeader: 'x-api-key',
+    authPrefix: '',
+  },
+  groq: {
+    baseUrl: 'https://api.groq.com/openai/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+};
+
 const STORAGE_LOCS_CACHE_KEY = 'sutra_storage_locations_v2';
 const VAULT_DESCS_CACHE_KEY = 'sutra_vault_descriptors_v2';
 const WORKSPACES_CACHE_KEY = 'sutra_workspaces_v2';
 const ACTIVE_WORKSPACE_KEY = 'sutra_active_workspace_id_v2';
-const MODEL_OVERRIDES_KEY = 'sutra_model_overrides_v2';
 
 export class VaultManager {
   private catalog: GlobalModelCatalog | null = null;
-  private activeVault: KeyVaultPayload | null = null;
+  private activeVault: ExtendedKeyVaultPayload | null = null;
   private activeRole: VaultRole = 'owner';
   private activePassphrase: string | null = null;
   private activeVaultUrl: string | null = null;
   private activeVaultId: string | null = null;
-  private providerAuthMap = new Map<string, { authHeader: string; authPrefix: string }>();
+  private providerAuthMap = new Map<string, ProviderEndpointSpec>();
 
   constructor(
     private auth?: YantraAuth,
@@ -71,6 +136,14 @@ export class VaultManager {
       throw new Error('Storage adapter is not initialized.');
     }
     return this.storage;
+  }
+
+  public lockVault(): void {
+    this.activeVault = null;
+    this.activePassphrase = null;
+    this.activeVaultUrl = null;
+    this.activeVaultId = null;
+    this.activeRole = 'owner';
   }
 
   // --- 0. LOCAL METADATA CACHE (WORKSPACES, STORAGES, VAULT DESCRIPTORS) ---
@@ -92,7 +165,7 @@ export class VaultManager {
       id: loc.id || `stor_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       label: loc.label.trim() || `${loc.provider} / ${loc.folderName}`,
       provider: loc.provider,
-      folderName: loc.folderName.trim() || 'SaarWorkspace',
+      folderName: loc.folderName.trim() || 'YantraVault',
       folderId: loc.folderId,
       createdAt: new Date().toISOString(),
     };
@@ -188,26 +261,46 @@ export class VaultManager {
     return this.activeVaultId;
   }
 
-  // --- 1. GLOBAL MODEL REGISTRY & OVERRIDES ---
+  public getKeyVaultStorageConfig(): {
+    provider: StorageProvider;
+    folderName: string;
+    fileName: string;
+  } {
+    if (this.activeVault?.keyVaultStorage) {
+      return this.activeVault.keyVaultStorage;
+    }
+    const activeWs = this.getActiveWorkspace();
+    const loc = activeWs
+      ? this.listStorageLocations().find((s) => s.id === activeWs.storageId)
+      : undefined;
+    return {
+      provider: loc?.provider || this.auth?.getDefaultStorageProvider() || 'local',
+      folderName: loc?.folderName || 'YantraVault',
+      fileName: 'my-key-vault',
+    };
+  }
+
+  // --- 1. GLOBAL MODEL REGISTRY, PROVIDER MAP & VAULT-SCOPED OVERRIDES ---
 
   public getModelOverrides(): ModelRegistryOverrides {
-    try {
-      const raw = localStorage.getItem(MODEL_OVERRIDES_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as ModelRegistryOverrides;
-        return {
-          disabledModelIds: Array.isArray(parsed.disabledModelIds) ? parsed.disabledModelIds : [],
-          customModels: Array.isArray(parsed.customModels) ? parsed.customModels : [],
-        };
-      }
-    } catch {
-      // ignore
+    const fromVault = this.activeVault?.modelOverrides;
+    if (fromVault) {
+      return {
+        disabledModelIds: Array.isArray(fromVault.disabledModelIds)
+          ? fromVault.disabledModelIds
+          : [],
+        customModels: Array.isArray(fromVault.customModels) ? fromVault.customModels : [],
+      };
     }
     return { disabledModelIds: [], customModels: [] };
   }
 
   private saveModelOverrides(overrides: ModelRegistryOverrides): void {
-    localStorage.setItem(MODEL_OVERRIDES_KEY, JSON.stringify(overrides));
+    if (this.activeRole !== 'owner' || !this.activeVault) {
+      throw new Error('Only the Key Vault owner can modify Model Registry settings.');
+    }
+    this.activeVault.modelOverrides = overrides;
+    this.activeVault.updatedAt = new Date().toISOString();
   }
 
   public toggleModelEnabled(modelId: string, enabled: boolean): void {
@@ -236,18 +329,56 @@ export class VaultManager {
     });
   }
 
-  private inferProtocol(baseUrl: string, authHeader?: string): ApiProtocol {
-    const url = (baseUrl || '').toLowerCase();
-    const header = (authHeader || '').toLowerCase();
-    if (url.includes('generativelanguage.googleapis.com')) return 'google-gemini' as ApiProtocol;
-    if (url.includes('sarvam.ai') || header === 'api-subscription-key') return 'sarvam' as ApiProtocol;
-    if (url.includes('anthropic.com') || header === 'x-api-key') return 'anthropic' as ApiProtocol;
-    return 'openai-compatible' as ApiProtocol;
+  public getStageAssignments(): VaultStageAssignments {
+    return { ...(this.activeVault?.stageAssignments || {}) };
   }
 
-  public getProviderAuthConfig(
-    providerId: string
-  ): { authHeader: string; authPrefix: string } | undefined {
+  public setStageAssignments(assignments: VaultStageAssignments): void {
+    if (this.activeRole !== 'owner' || !this.activeVault) {
+      throw new Error('Only the Key Vault owner can modify process-to-model mappings.');
+    }
+    this.activeVault.stageAssignments = { ...assignments };
+    this.activeVault.updatedAt = new Date().toISOString();
+  }
+
+  private resolveProviderDefaults(
+    providerId: string,
+    rawBaseUrl?: string,
+    rawProtocol?: ApiProtocol,
+    rawAuthHeader?: string,
+    rawAuthPrefix?: string
+  ): ProviderEndpointSpec {
+    const key = (providerId || '').toLowerCase().trim();
+    const builtIn =
+      PROVIDER_MAP[key] ||
+      Object.entries(PROVIDER_MAP).find(([k]) => key.includes(k))?.[1];
+
+    const baseUrl = (rawBaseUrl || builtIn?.baseUrl || '').replace(/\/+$/, '');
+    const protocol =
+      rawProtocol ||
+      builtIn?.protocol ||
+      (baseUrl.toLowerCase().includes('generativelanguage.googleapis.com')
+        ? ('google-gemini' as ApiProtocol)
+        : baseUrl.toLowerCase().includes('sarvam.ai')
+        ? ('sarvam' as ApiProtocol)
+        : baseUrl.toLowerCase().includes('anthropic.com')
+        ? ('anthropic' as ApiProtocol)
+        : ('openai-compatible' as ApiProtocol));
+
+    const authHeader = rawAuthHeader || builtIn?.authHeader || 'Authorization';
+    const authPrefix =
+      rawAuthPrefix !== undefined
+        ? rawAuthPrefix
+        : builtIn
+        ? builtIn.authPrefix
+        : authHeader.toLowerCase() === 'authorization'
+        ? 'Bearer'
+        : '';
+
+    return { baseUrl, protocol, authHeader, authPrefix };
+  }
+
+  public getProviderEndpointConfig(providerId: string): ProviderEndpointSpec | undefined {
     if (!providerId) return undefined;
     const direct = this.providerAuthMap.get(providerId);
     if (direct) return direct;
@@ -257,7 +388,15 @@ export class VaultManager {
         return spec;
       }
     }
-    return undefined;
+    return this.resolveProviderDefaults(providerId);
+  }
+
+  public getProviderAuthConfig(
+    providerId: string
+  ): { authHeader: string; authPrefix: string } | undefined {
+    const spec = this.getProviderEndpointConfig(providerId);
+    if (!spec) return undefined;
+    return { authHeader: spec.authHeader, authPrefix: spec.authPrefix };
   }
 
   public async fetchGlobalCatalog(forceRefresh = false): Promise<GlobalModelCatalog> {
@@ -266,19 +405,23 @@ export class VaultManager {
     if (!res.ok) throw new Error('Unable to load Global Model Catalog.');
     const raw = (await res.json()) as KoshCatalogRaw & Partial<GlobalModelCatalog>;
 
-    // Native Yantra Kosh format ({ providers: [...] })
     if (Array.isArray(raw?.providers)) {
       this.providerAuthMap.clear();
       const labs = raw.providers.map((p) => {
-        const authHeader = p.authHeader || 'Authorization';
-        const authPrefix = p.authPrefix ?? 'Bearer';
-        this.providerAuthMap.set(p.id, { authHeader, authPrefix });
+        const spec = this.resolveProviderDefaults(
+          p.id,
+          p.baseUrl,
+          p.protocol,
+          p.authHeader,
+          p.authPrefix
+        );
+        this.providerAuthMap.set(p.id, spec);
 
         return {
           id: p.id,
           name: p.name,
-          baseUrl: p.baseUrl || '',
-          protocol: this.inferProtocol(p.baseUrl || '', authHeader),
+          baseUrl: spec.baseUrl,
+          protocol: spec.protocol,
           models: (Array.isArray(p.models) ? p.models : []).map((m) => ({
             id: m.id,
             label: m.name || m.id,
@@ -296,14 +439,13 @@ export class VaultManager {
       });
 
       this.catalog = {
-        version: raw.schemaVersion || '1.0.0',
+        version: raw.schemaVersion || '1.1.0',
         updatedAt: raw.updatedAt || new Date().toISOString(),
         labs,
       } as GlobalModelCatalog;
       return this.catalog;
     }
 
-    // Fallback for legacy { labs: [...] } format
     this.catalog = raw as GlobalModelCatalog;
     return this.catalog;
   }
@@ -397,13 +539,33 @@ export class VaultManager {
     if (!stageId) return all;
 
     const normalized = stageId.toLowerCase();
-    const isAudio = normalized.includes('shruti') || normalized.includes('01');
+    const stageKey = normalized.includes('shruti') || normalized.includes('01')
+      ? 'shruti'
+      : normalized.includes('smaran') || normalized.includes('02')
+      ? 'smaran'
+      : normalized.includes('mannan') || normalized.includes('03')
+      ? 'mannan'
+      : normalized.includes('manthan')
+      ? 'manthan'
+      : '';
+
+    const assignedModelId = stageKey ? this.activeVault?.stageAssignments?.[stageKey]?.modelId : '';
+    const isAudio = stageKey === 'shruti';
     const filtered = all.filter((m) =>
       isAudio
         ? m.capabilities.includes('transcription') || m.capabilities.includes('audio')
         : m.capabilities.includes('chat') || m.capabilities.includes('reasoning')
     );
-    return filtered.length > 0 ? filtered : all;
+
+    const list = filtered.length > 0 ? filtered : all;
+    if (assignedModelId) {
+      const idx = list.findIndex((m) => m.id === assignedModelId);
+      if (idx > 0) {
+        const [preferred] = list.splice(idx, 1);
+        list.unshift(preferred);
+      }
+    }
+    return list;
   }
 
   public getProviderKey(providerId: string): string {
@@ -455,6 +617,8 @@ export class VaultManager {
       updatedAt: new Date().toISOString(),
       labKeys: {},
       issuedInvites: [],
+      modelOverrides: { disabledModelIds: [], customModels: [] },
+      stageAssignments: {},
     };
     return this.activeVault;
   }
@@ -480,7 +644,8 @@ export class VaultManager {
 
   public async saveOwnerVault(
     provider?: StorageProvider,
-    suggestedFileName = 'my-key-vault'
+    suggestedFileName?: string,
+    folderName?: string
   ): Promise<string | undefined> {
     if (this.activeRole !== 'owner' || !this.activeVault || !this.activePassphrase) {
       throw new Error('Unlock your vault before saving.');
@@ -490,7 +655,17 @@ export class VaultManager {
     const loc = activeWs
       ? this.listStorageLocations().find((s) => s.id === activeWs.storageId)
       : undefined;
-    const resolvedProvider = provider || loc?.provider || this.auth?.getDefaultStorageProvider();
+
+    const currentCfg = this.getKeyVaultStorageConfig();
+    const resolvedProvider = provider || currentCfg.provider || loc?.provider || this.auth?.getDefaultStorageProvider() || 'local';
+    const resolvedFolder = (folderName ?? currentCfg.folderName ?? loc?.folderName ?? 'YantraVault').trim() || 'YantraVault';
+    const resolvedFileName = (suggestedFileName || currentCfg.fileName || 'my-key-vault').trim();
+
+    this.activeVault.keyVaultStorage = {
+      provider: resolvedProvider,
+      folderName: resolvedFolder,
+      fileName: resolvedFileName,
+    };
 
     const envelope = await encryptEnvelope(this.activeVault, this.activePassphrase, 'yantra-vault');
     const saved = await storage.saveVaultOrFile(
@@ -499,8 +674,9 @@ export class VaultManager {
       {
         purpose: 'key-vault',
         preferredProvider: resolvedProvider,
-        folderId: loc?.folderId,
-        suggestedFileName,
+        folderId: resolvedFolder === loc?.folderName ? loc?.folderId : undefined,
+        folderName: resolvedFolder,
+        suggestedFileName: resolvedFileName,
       }
     );
     if (saved.shareUrl) this.activeVaultUrl = saved.shareUrl;
@@ -511,7 +687,8 @@ export class VaultManager {
     passphrase: string,
     provider?: StorageProvider,
     vaultId?: string,
-    suggestedFileName = 'my-key-vault'
+    suggestedFileName = 'my-key-vault',
+    folderName?: string
   ): Promise<void> {
     const storage = this.requireStorage();
     const activeWs = this.getActiveWorkspace();
@@ -519,17 +696,19 @@ export class VaultManager {
       ? this.listStorageLocations().find((s) => s.id === activeWs.storageId)
       : undefined;
     const resolvedProvider = provider || loc?.provider || this.auth?.getDefaultStorageProvider();
+    const resolvedFolder = (folderName || loc?.folderName || '').trim() || undefined;
 
     const picked = await storage.openVaultOrFile({
       purpose: 'key-vault',
       preferredProvider: resolvedProvider,
       folderId: loc?.folderId,
+      folderName: resolvedFolder,
       acceptFormats: ['yantra-vault'],
       suggestedFileName,
     });
     if (!picked.contentText) throw new Error('Selected vault file is empty.');
     const envelope = JSON.parse(picked.contentText) as EncryptedEnvelope;
-    this.activeVault = await decryptEnvelope<KeyVaultPayload>(envelope, passphrase);
+    this.activeVault = await decryptEnvelope<ExtendedKeyVaultPayload>(envelope, passphrase);
     this.activePassphrase = passphrase;
     this.activeRole = 'owner';
     this.activeVaultId = vaultId || this.activeVaultId || `vlt_${Date.now()}`;
@@ -629,7 +808,10 @@ export class VaultManager {
 
     const remoteRes = await this.fetchCrossCloudVault(invite.vaultUrl);
     const vaultEnvelope = (await remoteRes.json()) as EncryptedEnvelope;
-    const decryptedVault = await decryptEnvelope<KeyVaultPayload>(vaultEnvelope, invite.vaultPassphrase);
+    const decryptedVault = await decryptEnvelope<ExtendedKeyVaultPayload>(
+      vaultEnvelope,
+      invite.vaultPassphrase
+    );
 
     if (invite.allowedLabs?.length) {
       const filtered: Record<string, LabKeyEntry> = {};
@@ -685,15 +867,15 @@ export class VaultManager {
       throw new Error(`No active API key configured for ${lab?.name || params.labId}.`);
     }
 
-    const baseUrl = (keyEntry.customBaseUrl || lab.baseUrl).replace(/\/$/, '');
-    const protocol = keyEntry.customProtocol || lab.protocol;
+    const spec = this.getProviderEndpointConfig(params.labId);
+    const baseUrl = (keyEntry.customBaseUrl || lab.baseUrl || spec?.baseUrl || '').replace(/\/$/, '');
+    const protocol = keyEntry.customProtocol || lab.protocol || spec?.protocol;
     const url = `${baseUrl}${params.endpointPath.startsWith('/') ? '' : '/'}${params.endpointPath}`;
 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    const koshAuth = this.providerAuthMap.get(params.labId);
-    if (koshAuth) {
-      const prefix = (koshAuth.authPrefix ?? '').trim();
-      headers[koshAuth.authHeader] = prefix
+    if (spec?.authHeader) {
+      const prefix = (spec.authPrefix ?? '').trim();
+      headers[spec.authHeader] = prefix
         ? `${prefix} ${keyEntry.apiKey.trim()}`
         : keyEntry.apiKey.trim();
       if (protocol === 'anthropic') {
