@@ -11,6 +11,11 @@ export interface WorkspaceGatePanelProps {
   onSwitchAccount?: () => void;
 }
 
+interface DriveFolderItem {
+  id: string;
+  name: string;
+}
+
 const STORAGE_OPTIONS: Array<{ provider: StorageProvider; label: string }> = [
   { provider: 'google-drive', label: 'Google Drive' },
   { provider: 'onedrive', label: 'Microsoft OneDrive' },
@@ -40,15 +45,168 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   const [wsName, setWsName] = useState('Personal Workspace');
   const [storageProvider, setStorageProvider] = useState<StorageProvider>(defaultProvider);
   const [folderName, setFolderName] = useState('YantraVault');
+  const [selectedFolderId, setSelectedFolderId] = useState<string | undefined>(undefined);
   const [passphrase, setPassphrase] = useState('');
+  const [confirmPassphrase, setConfirmPassphrase] = useState('');
   const [invitePasscode, setInvitePasscode] = useState('');
   const [mode, setMode] = useState<'unlock' | 'create' | 'invite'>('unlock');
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
 
+  // Nested Google Drive Folder Picker state
+  const [showFolderPicker, setShowFolderPicker] = useState(false);
+  const [folderTrail, setFolderTrail] = useState<DriveFolderItem[]>([{ id: 'root', name: 'My Drive' }]);
+  const [driveFolders, setDriveFolders] = useState<DriveFolderItem[]>([]);
+  const [loadingFolders, setLoadingFolders] = useState(false);
+  const [newSubfolderName, setNewSubfolderName] = useState('');
+
   useEffect(() => {
     void vaultManager.fetchGlobalCatalog(true).catch(() => {});
   }, [vaultManager]);
+
+  // Reconcile cached Google Drive workspaces against live Drive folders/files on load
+  useEffect(() => {
+    const token = auth.getSession()?.accessToken;
+    if (!token || auth.getSession()?.provider !== 'google') return;
+
+    const reconcile = async () => {
+      const currentList = vaultManager.listWorkspaces();
+      if (currentList.length === 0) return;
+
+      const locs = vaultManager.listStorageLocations();
+      let changed = false;
+
+      for (const ws of currentList) {
+        const loc = locs.find((s) => s.id === ws.storageId);
+        if (!loc || loc.provider !== 'google-drive') continue;
+
+        try {
+          if (loc.folderId) {
+            const res = await fetch(
+              `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(loc.folderId)}?fields=id,trashed`,
+              { headers: { Authorization: `Bearer ${token}` } }
+            );
+            if (res.status === 404) {
+              vaultManager.deleteWorkspace(ws.id);
+              changed = true;
+            } else if (res.ok) {
+              const data = (await res.json()) as { trashed?: boolean };
+              if (data.trashed) {
+                vaultManager.deleteWorkspace(ws.id);
+                changed = true;
+              }
+            }
+          } else if (loc.folderName) {
+            const q = encodeURIComponent(
+              `trashed = false and mimeType = 'application/vnd.google-apps.folder' and name = '${loc.folderName.replace(/'/g, "\\'")}'`
+            );
+            const res = await fetch(
+              `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)&pageSize=1`,
+              { headers: { Authorization: `Bearer ${token}` } }
+            );
+            if (res.ok) {
+              const data = (await res.json()) as { files?: Array<{ id: string }> };
+              if (!data.files || data.files.length === 0) {
+                vaultManager.deleteWorkspace(ws.id);
+                changed = true;
+              }
+            }
+          }
+        } catch {
+          // ignore transient network errors during reconciliation
+        }
+      }
+
+      if (changed) {
+        const refreshed = vaultManager.listWorkspaces();
+        setWorkspaces(refreshed);
+        setSelectedWsId(refreshed[0]?.id || '');
+      }
+    };
+
+    void reconcile();
+  }, [auth, vaultManager]);
+
+  const loadDriveFolders = async (parentId: string) => {
+    const token = auth.getSession()?.accessToken;
+    if (!token) {
+      setStatus('Sign in with Google to browse Google Drive folders.');
+      return;
+    }
+    setLoadingFolders(true);
+    try {
+      const q = encodeURIComponent(
+        `trashed = false and mimeType = 'application/vnd.google-apps.folder' and '${parentId}' in parents`
+      );
+      const res = await fetch(
+        `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=name&fields=files(id,name)&pageSize=50`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!res.ok) throw new Error(`Drive folder list failed (HTTP ${res.status}).`);
+      const data = (await res.json()) as { files?: DriveFolderItem[] };
+      setDriveFolders(data.files || []);
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : 'Unable to load Drive folders.');
+    } finally {
+      setLoadingFolders(false);
+    }
+  };
+
+  const handleOpenFolderPicker = () => {
+    setShowFolderPicker(true);
+    setFolderTrail([{ id: 'root', name: 'My Drive' }]);
+    void loadDriveFolders('root');
+  };
+
+  const handleEnterFolder = (folder: DriveFolderItem) => {
+    setFolderTrail((prev) => [...prev, folder]);
+    void loadDriveFolders(folder.id);
+  };
+
+  const handleJumpTrail = (index: number) => {
+    const nextTrail = folderTrail.slice(0, index + 1);
+    setFolderTrail(nextTrail);
+    void loadDriveFolders(nextTrail[nextTrail.length - 1].id);
+  };
+
+  const handleCreateSubfolder = async () => {
+    const clean = newSubfolderName.trim();
+    const token = auth.getSession()?.accessToken;
+    if (!clean || !token) return;
+    const parent = folderTrail[folderTrail.length - 1];
+    setLoadingFolders(true);
+    try {
+      const res = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,name', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          name: clean,
+          mimeType: 'application/vnd.google-apps.folder',
+          parents: [parent.id],
+        }),
+      });
+      if (!res.ok) throw new Error(`Could not create folder (HTTP ${res.status}).`);
+      const created = (await res.json()) as DriveFolderItem;
+      setNewSubfolderName('');
+      setFolderTrail((prev) => [...prev, created]);
+      await loadDriveFolders(created.id);
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : 'Failed to create subfolder.');
+    } finally {
+      setLoadingFolders(false);
+    }
+  };
+
+  const handleSelectCurrentFolder = () => {
+    const current = folderTrail[folderTrail.length - 1];
+    const pathLabel = folderTrail.map((f) => f.name).join(' / ');
+    setFolderName(current.id === 'root' ? 'My Drive' : pathLabel);
+    setSelectedFolderId(current.id === 'root' ? undefined : current.id);
+    setShowFolderPicker(false);
+  };
 
   const activeWs =
     workspaces.find((w) => w.id === selectedWsId) ||
@@ -70,6 +228,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
       label: `${storageProvider} / ${folderName.trim() || 'YantraVault'}`,
       provider: storageProvider,
       folderName: folderName.trim() || 'YantraVault',
+      folderId: selectedFolderId,
     });
     return vaultManager.saveWorkspace({
       name: wsName.trim() || 'Personal Workspace',
@@ -121,6 +280,10 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
       setStatus('Enter a Key Vault passphrase of at least 4 characters.');
       return;
     }
+    if (passphrase.trim() !== confirmPassphrase.trim()) {
+      setStatus('Passphrases do not match. Re-enter both fields identically.');
+      return;
+    }
     setBusy(true);
     try {
       auth.setDefaultStorageProvider(storageProvider);
@@ -129,6 +292,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
         label: `${storageProvider} / ${cleanFolder}`,
         provider: storageProvider,
         folderName: cleanFolder,
+        folderId: selectedFolderId,
       });
       const ws = vaultManager.saveWorkspace({
         name: wsName.trim() || 'Personal Workspace',
@@ -169,7 +333,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   };
 
   const boxStyle: React.CSSProperties = {
-    maxWidth: 500,
+    maxWidth: 520,
     margin: '32px auto',
     padding: 20,
     borderRadius: 12,
@@ -319,10 +483,14 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
             placeholder="Workspace name"
             style={inputStyle}
           />
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 8, alignItems: 'center' }}>
             <select
               value={storageProvider}
-              onChange={(e) => setStorageProvider(e.target.value as StorageProvider)}
+              onChange={(e) => {
+                setStorageProvider(e.target.value as StorageProvider);
+                setSelectedFolderId(undefined);
+              }}
               style={inputStyle}
             >
               {STORAGE_OPTIONS.map((opt) => (
@@ -331,19 +499,148 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
                 </option>
               ))}
             </select>
-            <input
-              type="text"
-              value={folderName}
-              onChange={(e) => setFolderName(e.target.value)}
-              placeholder="Folder name (e.g. YantraVault)"
-              style={inputStyle}
-            />
+            {storageProvider === 'google-drive' && (
+              <button
+                type="button"
+                style={btnStyle}
+                onClick={handleOpenFolderPicker}
+                disabled={busy}
+              >
+                Browse Folders…
+              </button>
+            )}
           </div>
+
+          <input
+            type="text"
+            value={folderName}
+            onChange={(e) => {
+              setFolderName(e.target.value);
+              setSelectedFolderId(undefined);
+            }}
+            placeholder="Folder path / name (e.g. YantraVault)"
+            style={inputStyle}
+          />
+
+          {/* Nested Google Drive Folder Picker */}
+          {showFolderPicker && storageProvider === 'google-drive' && (
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 8,
+                border: '1px solid #B85D3B',
+                background: '#F4EFE4',
+                display: 'grid',
+                gap: 8,
+              }}
+            >
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, fontSize: 12 }}>
+                {folderTrail.map((item, idx) => (
+                  <React.Fragment key={item.id}>
+                    {idx > 0 && <span>/</span>}
+                    <button
+                      type="button"
+                      onClick={() => handleJumpTrail(idx)}
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        padding: 0,
+                        cursor: 'pointer',
+                        fontWeight: idx === folderTrail.length - 1 ? 700 : 500,
+                        color: '#2B2622',
+                        textDecoration: 'underline',
+                      }}
+                    >
+                      {item.name}
+                    </button>
+                  </React.Fragment>
+                ))}
+              </div>
+
+              <div
+                style={{
+                  maxHeight: 150,
+                  overflowY: 'auto',
+                  display: 'grid',
+                  gap: 4,
+                  background: '#FBF8F1',
+                  padding: 6,
+                  borderRadius: 6,
+                  border: '1px solid #D6CFC4',
+                }}
+              >
+                {loadingFolders ? (
+                  <span style={{ fontSize: 12, color: '#756C62' }}>Loading folders...</span>
+                ) : driveFolders.length === 0 ? (
+                  <span style={{ fontSize: 12, color: '#756C62' }}>No subfolders here.</span>
+                ) : (
+                  driveFolders.map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => handleEnterFolder(f)}
+                      style={{
+                        ...btnStyle,
+                        padding: '6px 8px',
+                        textAlign: 'left',
+                        fontWeight: 500,
+                      }}
+                    >
+                      📁 {f.name}
+                    </button>
+                  ))
+                )}
+              </div>
+
+              <div style={{ display: 'flex', gap: 6 }}>
+                <input
+                  type="text"
+                  value={newSubfolderName}
+                  onChange={(e) => setNewSubfolderName(e.target.value)}
+                  placeholder="New subfolder name"
+                  style={{ ...inputStyle, flex: 1 }}
+                />
+                <button
+                  type="button"
+                  style={btnStyle}
+                  onClick={() => void handleCreateSubfolder()}
+                  disabled={loadingFolders || !newSubfolderName.trim()}
+                >
+                  + Create
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button
+                  type="button"
+                  style={btnStyle}
+                  onClick={() => setShowFolderPicker(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  style={primaryBtnStyle}
+                  onClick={handleSelectCurrentFolder}
+                >
+                  Use This Folder
+                </button>
+              </div>
+            </div>
+          )}
+
           <input
             type="password"
             value={passphrase}
             onChange={(e) => setPassphrase(e.target.value)}
             placeholder="Create Key Vault passphrase (min 4 chars)"
+            style={inputStyle}
+          />
+          <input
+            type="password"
+            value={confirmPassphrase}
+            onChange={(e) => setConfirmPassphrase(e.target.value)}
+            placeholder="Confirm Key Vault passphrase"
             style={inputStyle}
           />
           <button
