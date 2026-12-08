@@ -34,6 +34,15 @@ const AppleLogo = () => (
   </svg>
 );
 
+function getEnvVar(key: string): string {
+  try {
+    const meta = import.meta as unknown as { env?: Record<string, string | undefined> };
+    return meta.env?.[key]?.trim() || '';
+  } catch {
+    return '';
+  }
+}
+
 export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
   auth,
   appTitle = 'Saar',
@@ -42,15 +51,22 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
   onContinueOffline,
 }) => {
   const oauthCfg = auth.getOAuthConfig();
-  const [googleClientId, setGoogleClientId] = useState(oauthCfg.googleClientId);
-  const [microsoftClientId, setMicrosoftClientId] = useState(oauthCfg.microsoftClientId);
+  const [googleClientId, setGoogleClientId] = useState(
+    oauthCfg.googleClientId || getEnvVar('VITE_GOOGLE_CLIENT_ID')
+  );
+  const [microsoftClientId, setMicrosoftClientId] = useState(
+    oauthCfg.microsoftClientId || getEnvVar('VITE_MICROSOFT_CLIENT_ID')
+  );
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [error, setError] = useState('');
 
   const handleSignIn = async (provider: AuthProvider) => {
     setError('');
     try {
-      auth.setOAuthConfig({ googleClientId, microsoftClientId });
+      auth.setOAuthConfig({
+        googleClientId: googleClientId.trim(),
+        microsoftClientId: microsoftClientId.trim(),
+      });
       await auth.signIn(provider);
       onAuthenticated();
     } catch (err) {
@@ -67,12 +83,13 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
     gap: '14px',
     width: '100%',
     padding: '13px 16px',
-    background: '#FAF7F0',
-    border: '1px solid #C8BFB2',
+    background: '#FAF8F3',
+    border: '1px solid rgba(92, 64, 51, 0.26)',
     borderRadius: '8px',
     cursor: 'pointer',
     textAlign: 'left',
-    color: '#2B2622',
+    color: '#1C1E21',
+    fontFamily: '"EB Garamond", Georgia, serif',
     transition: 'border-color 0.15s ease',
   };
 
@@ -80,24 +97,24 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
     <div
       style={{
         minHeight: '100vh',
-        background: '#F3EFE6',
-        color: '#2B2622',
+        background: '#EFECE4',
+        color: '#1C1E21',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
         padding: '20px',
-        fontFamily: 'system-ui, -apple-system, sans-serif',
+        fontFamily: '"EB Garamond", Georgia, serif',
       }}
     >
       <div
         style={{
           width: '100%',
           maxWidth: '460px',
-          background: '#FBF8F1',
-          border: '1px solid #D6CFC4',
+          background: '#FAF8F3',
+          border: '1px solid rgba(92, 64, 51, 0.24)',
           borderRadius: '12px',
           padding: '26px 24px',
-          boxShadow: '0 2px 12px rgba(43, 38, 34, 0.05)',
+          boxShadow: '0 2px 12px rgba(28, 30, 33, 0.05)',
         }}
       >
         <div
@@ -105,7 +122,7 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
-            borderBottom: '1px solid #E5DED2',
+            borderBottom: '1px solid rgba(92, 64, 51, 0.18)',
             paddingBottom: '14px',
             marginBottom: '20px',
           }}
@@ -114,20 +131,21 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
             <h1
               style={{
                 margin: 0,
-                fontFamily: 'Garamond, "EB Garamond", Georgia, serif',
-                fontSize: '28px',
-                fontWeight: 600,
+                fontFamily: '"EB Garamond", Georgia, serif',
+                fontSize: '30px',
+                fontWeight: 700,
                 letterSpacing: '0.01em',
+                color: '#1C1E21',
               }}
             >
               {appTitle}
             </h1>
             <div
               style={{
-                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                fontFamily: '"Space Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
                 fontSize: '10px',
                 letterSpacing: '0.12em',
-                color: '#7A7065',
+                color: '#5C4033',
                 marginTop: '2px',
               }}
             >
@@ -139,13 +157,13 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
               display: 'flex',
               alignItems: 'center',
               gap: '6px',
-              fontFamily: 'ui-monospace, monospace',
-              fontSize: '11px',
-              color: '#7A7065',
+              fontFamily: '"Space Mono", ui-monospace, monospace',
+              fontSize: '10.5px',
+              color: '#5C4033',
             }}
           >
-            <span style={{ width: 8, height: 8, borderRadius: '50%', background: '#B85D3B' }} />
-            <span style={{ width: 8, height: 8, borderRadius: '50%', border: '1px solid #B5ACA0' }} />
+            <span style={{ width: 8, height: 8, borderRadius: '50%', background: '#D8522B' }} />
+            <span style={{ width: 8, height: 8, borderRadius: '50%', border: '1px solid rgba(92, 64, 51, 0.4)' }} />
             <span>1 / 2</span>
           </div>
         </div>
@@ -153,14 +171,15 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
         <h2
           style={{
             margin: '0 0 6px',
-            fontFamily: 'Garamond, "EB Garamond", Georgia, serif',
-            fontSize: '22px',
+            fontFamily: '"EB Garamond", Georgia, serif',
+            fontSize: '24px',
             fontWeight: 600,
+            color: '#1C1E21',
           }}
         >
           Credentials &amp; Sign In
         </h2>
-        <p style={{ margin: '0 0 18px', fontSize: '13.5px', color: '#635B52', lineHeight: 1.45 }}>
+        <p style={{ margin: '0 0 18px', fontSize: '15px', color: '#5C4033', lineHeight: 1.5 }}>
           Authenticate once with your provider&apos;s 2FA to enable single sign-on across your
           storage drives and encrypted key vaults.
         </p>
@@ -169,8 +188,17 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
           <button type="button" style={cardBtnStyle} onClick={() => handleSignIn('google')}>
             <GoogleLogo />
             <div>
-              <div style={{ fontWeight: 600, fontSize: '14px' }}>Continue with Google</div>
-              <div style={{ fontSize: '12px', color: '#756C62' }}>
+              <div style={{ fontWeight: 600, fontSize: '16px', color: '#1C1E21' }}>
+                Continue with Google
+              </div>
+              <div
+                style={{
+                  fontFamily: '"Space Mono", monospace',
+                  fontSize: '10px',
+                  color: '#5C4033',
+                  marginTop: '2px',
+                }}
+              >
                 Personal or Workspace · SSO + Google Drive
               </div>
             </div>
@@ -179,8 +207,17 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
           <button type="button" style={cardBtnStyle} onClick={() => handleSignIn('microsoft')}>
             <MicrosoftLogo />
             <div>
-              <div style={{ fontWeight: 600, fontSize: '14px' }}>Continue with Microsoft</div>
-              <div style={{ fontSize: '12px', color: '#756C62' }}>
+              <div style={{ fontWeight: 600, fontSize: '16px', color: '#1C1E21' }}>
+                Continue with Microsoft
+              </div>
+              <div
+                style={{
+                  fontFamily: '"Space Mono", monospace',
+                  fontSize: '10px',
+                  color: '#5C4033',
+                  marginTop: '2px',
+                }}
+              >
                 Personal or Work · SSO + OneDrive
               </div>
             </div>
@@ -189,8 +226,17 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
           <button type="button" style={cardBtnStyle} onClick={() => handleSignIn('apple')}>
             <AppleLogo />
             <div>
-              <div style={{ fontWeight: 600, fontSize: '14px' }}>Continue with Apple</div>
-              <div style={{ fontSize: '12px', color: '#756C62' }}>
+              <div style={{ fontWeight: 600, fontSize: '16px', color: '#1C1E21' }}>
+                Continue with Apple
+              </div>
+              <div
+                style={{
+                  fontFamily: '"Space Mono", monospace',
+                  fontSize: '10px',
+                  color: '#5C4033',
+                  marginTop: '2px',
+                }}
+              >
                 On-Device &amp; Native iCloud File Picker
               </div>
             </div>
@@ -203,10 +249,10 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
               marginTop: '14px',
               padding: '10px 12px',
               borderRadius: '6px',
-              background: 'rgba(184, 93, 59, 0.1)',
-              border: '1px solid #B85D3B',
-              fontSize: '12.5px',
-              color: '#8E3E22',
+              background: 'rgba(216, 82, 43, 0.1)',
+              border: '1px solid #D8522B',
+              fontSize: '13.5px',
+              color: '#8E2D1E',
             }}
           >
             {error}
@@ -221,9 +267,9 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
               background: 'none',
               border: 'none',
               padding: 0,
-              fontFamily: 'ui-monospace, monospace',
-              fontSize: '11px',
-              color: '#756C62',
+              fontFamily: '"Space Mono", ui-monospace, monospace',
+              fontSize: '10.5px',
+              color: '#5C4033',
               cursor: 'pointer',
               letterSpacing: '0.04em',
             }}
@@ -236,14 +282,14 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
               style={{
                 marginTop: '10px',
                 padding: '12px',
-                background: '#F3EFE6',
-                border: '1px solid #D6CFC4',
+                background: '#EFECE4',
+                border: '1px solid rgba(92, 64, 51, 0.24)',
                 borderRadius: '8px',
                 display: 'grid',
                 gap: '10px',
               }}
             >
-              <label style={{ display: 'grid', gap: '4px', fontSize: '12px', fontWeight: 600 }}>
+              <label style={{ display: 'grid', gap: '4px', fontSize: '13.5px', fontWeight: 600 }}>
                 <span>Google OAuth Client ID</span>
                 <input
                   type="text"
@@ -253,14 +299,16 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
                   style={{
                     padding: '8px 10px',
                     borderRadius: '6px',
-                    border: '1px solid #C8BFB2',
-                    background: '#FBF8F1',
-                    fontSize: '12.5px',
+                    border: '1px solid rgba(92, 64, 51, 0.26)',
+                    background: '#FAF8F3',
+                    color: '#1C1E21',
+                    fontFamily: '"Space Mono", monospace',
+                    fontSize: '11.5px',
                   }}
                 />
               </label>
 
-              <label style={{ display: 'grid', gap: '4px', fontSize: '12px', fontWeight: 600 }}>
+              <label style={{ display: 'grid', gap: '4px', fontSize: '13.5px', fontWeight: 600 }}>
                 <span>Microsoft OAuth Client ID</span>
                 <input
                   type="text"
@@ -270,9 +318,11 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
                   style={{
                     padding: '8px 10px',
                     borderRadius: '6px',
-                    border: '1px solid #C8BFB2',
-                    background: '#FBF8F1',
-                    fontSize: '12.5px',
+                    border: '1px solid rgba(92, 64, 51, 0.26)',
+                    background: '#FAF8F3',
+                    color: '#1C1E21',
+                    fontFamily: '"Space Mono", monospace',
+                    fontSize: '11.5px',
                   }}
                 />
               </label>
@@ -284,7 +334,7 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
           style={{
             marginTop: '20px',
             paddingTop: '16px',
-            borderTop: '1px solid #E5DED2',
+            borderTop: '1px solid rgba(92, 64, 51, 0.18)',
             display: 'flex',
             justifyContent: 'center',
           }}
@@ -299,11 +349,12 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
               width: '100%',
               padding: '10px 14px',
               background: 'transparent',
-              border: '1px solid #C8BFB2',
+              border: '1px solid rgba(92, 64, 51, 0.26)',
               borderRadius: '8px',
-              color: '#5C544C',
-              fontSize: '13px',
-              fontWeight: 500,
+              color: '#5C4033',
+              fontFamily: '"EB Garamond", Georgia, serif',
+              fontSize: '15px',
+              fontWeight: 600,
               cursor: 'pointer',
             }}
           >
