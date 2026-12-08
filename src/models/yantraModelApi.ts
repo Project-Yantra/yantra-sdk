@@ -118,6 +118,36 @@ function extractApiError(json: unknown, fallback: string): string {
   return fallback;
 }
 
+function chunkTextForTranslate(text: string, maxChars: number): string[] {
+  const clean = text.trim();
+  if (clean.length <= maxChars) return [clean];
+  const chunks: string[] = [];
+  let remaining = clean;
+  while (remaining.length > maxChars) {
+    let splitIdx = -1;
+    const slice = remaining.slice(0, maxChars);
+    const lastPara = slice.lastIndexOf('\n\n');
+    const lastLine = slice.lastIndexOf('\n');
+    const lastSentence = Math.max(
+      slice.lastIndexOf('. '),
+      slice.lastIndexOf('? '),
+      slice.lastIndexOf('! '),
+      slice.lastIndexOf('। ')
+    );
+    if (lastPara > maxChars * 0.4) splitIdx = lastPara + 2;
+    else if (lastSentence > maxChars * 0.4) splitIdx = lastSentence + 2;
+    else if (lastLine > maxChars * 0.4) splitIdx = lastLine + 1;
+    else {
+      const lastSpace = slice.lastIndexOf(' ');
+      splitIdx = lastSpace > maxChars * 0.4 ? lastSpace + 1 : maxChars;
+    }
+    chunks.push(remaining.slice(0, splitIdx).trim());
+    remaining = remaining.slice(splitIdx).trim();
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks;
+}
+
 function getOrigin(baseUrl: string, fallback: string): string {
   try {
     return new URL(baseUrl).origin;
@@ -275,6 +305,122 @@ export class YantraModelAPI {
     }
   }
 
+  async verifyModelExists(params: {
+    labId: string;
+    modelId: string;
+    protocol: ApiProtocol;
+    baseUrl?: string;
+    capabilities?: string[];
+  }): Promise<KeyValidationResult> {
+    if (params.protocol === 'local') {
+      return { ok: true, message: 'Local model verified.' };
+    }
+    const labId = params.labId.trim();
+    const modelId = params.modelId.trim();
+    if (!labId || !modelId) {
+      return { ok: false, message: 'Provider ID and Model ID are required.' };
+    }
+
+    const apiKey = (this.registry.getProviderKey?.(labId) || '').trim();
+    if (!apiKey) {
+      return {
+        ok: false,
+        message: `No API key saved for "${labId}". Add your ${labId} API key in Tab 2 (API Keys) first.`,
+      };
+    }
+
+    const endpointSpec =
+      this.registry.getProviderEndpointConfig?.(labId) ||
+      FALLBACK_PROVIDER_ENDPOINTS[labId.toLowerCase()];
+    const baseUrl = (params.baseUrl || endpointSpec?.baseUrl || '').replace(/\/+$/, '');
+    if (!baseUrl) {
+      return { ok: false, message: `No API Base URL configured for "${labId}".` };
+    }
+    const authSpec =
+      this.registry.getProviderAuthConfig?.(labId) ||
+      (endpointSpec ? { authHeader: endpointSpec.authHeader, authPrefix: endpointSpec.authPrefix } : undefined);
+
+    try {
+      if (isGeminiProtocol(params.protocol)) {
+        const res = await fetch(`${baseUrl}/models/${encodeURIComponent(modelId)}`, {
+          headers: { 'x-goog-api-key': apiKey },
+        });
+        if (res.ok) return { ok: true, message: `Verified "${modelId}" on Google Gemini.` };
+        const json = await res.json().catch(() => ({}));
+        return { ok: false, message: extractApiError(json, `Gemini model "${modelId}" not found (HTTP ${res.status}).`) };
+      }
+
+      if (params.protocol === 'sarvam') {
+        const lower = modelId.toLowerCase();
+        const origin = getOrigin(baseUrl, 'https://api.sarvam.ai');
+        if (lower.includes('translate') || lower.includes('mayura')) {
+          const res = await fetch(`${origin}/translate`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...this.buildAuthHeaders(params.protocol, apiKey, authSpec),
+            },
+            body: JSON.stringify({
+              input: 'Hello',
+              source_language_code: 'en-IN',
+              target_language_code: 'hi-IN',
+              model: modelId,
+            }),
+          });
+          if (res.ok) return { ok: true, message: `Verified Sarvam translation model "${modelId}".` };
+          const json = await res.json().catch(() => ({}));
+          return { ok: false, message: extractApiError(json, `Sarvam rejected "${modelId}" (HTTP ${res.status}).`) };
+        }
+
+        const res = await fetch(`${origin}/v1/models`, {
+          headers: this.buildAuthHeaders(params.protocol, apiKey, authSpec),
+        });
+        if (res.ok) {
+          const json = (await res.json().catch(() => ({}))) as { data?: Array<{ id?: string }> };
+          if (Array.isArray(json.data) && json.data.length > 0) {
+            const found = json.data.some((m) => m.id === modelId);
+            if (!found) {
+              return { ok: false, message: `Model "${modelId}" was not found in Sarvam's live model list.` };
+            }
+          }
+          return { ok: true, message: `Verified "${modelId}" on Sarvam.` };
+        }
+        const json = await res.json().catch(() => ({}));
+        return { ok: false, message: extractApiError(json, `Sarvam verification failed (HTTP ${res.status}).`) };
+      }
+
+      if (params.protocol === 'anthropic') {
+        const res = await fetch(`${baseUrl}/models/${encodeURIComponent(modelId)}`, {
+          headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
+        });
+        if (res.ok) return { ok: true, message: `Verified "${modelId}" on Anthropic.` };
+        const json = await res.json().catch(() => ({}));
+        return { ok: false, message: extractApiError(json, `Anthropic model "${modelId}" not found (HTTP ${res.status}).`) };
+      }
+
+      const res = await fetch(`${baseUrl}/models`, {
+        headers: this.buildAuthHeaders(params.protocol, apiKey, authSpec),
+      });
+      if (!res.ok) {
+        const json = await res.json().catch(() => ({}));
+        return { ok: false, message: extractApiError(json, `Provider rejected request (HTTP ${res.status}).`) };
+      }
+      const json = (await res.json().catch(() => ({}))) as { data?: Array<{ id?: string }> };
+      if (Array.isArray(json.data) && json.data.length > 0) {
+        const found = json.data.some((m) => m.id === modelId);
+        if (!found) {
+          return { ok: false, message: `Model "${modelId}" was not found in ${labId}'s live model list.` };
+        }
+      }
+      return { ok: true, message: `Verified "${modelId}" on ${labId}.` };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? `Verification network error: ${err.message}` : 'Model verification failed.',
+      };
+    }
+  }
+
   async generate(req: GenerateRequest): Promise<string> {
     if (!req.userPrompt || !req.userPrompt.trim()) {
       throw new Error('Cannot run model: input text is empty.');
@@ -365,30 +511,47 @@ export class YantraModelAPI {
   }
 
   async translate(req: TranslateRequest): Promise<string> {
+    if (!req.text || !req.text.trim()) {
+      throw new Error('Cannot translate: input text is empty.');
+    }
     const { modelId, protocol, baseUrl, apiKey, authSpec } = this.resolve(req.modelCatalogId);
 
-    if (protocol === 'sarvam' && (modelId.includes('translate') || modelId.includes('mayura'))) {
-      const res = await fetch(`${getOrigin(baseUrl, 'https://api.sarvam.ai')}/translate`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...this.buildAuthHeaders(protocol, apiKey, authSpec),
-        },
-        body: JSON.stringify({
-          input: req.text,
-          source_language_code: req.sourceLanguage || 'auto',
-          target_language_code: req.targetLanguage,
-          model: modelId,
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(extractApiError(json, `Sarvam Translate HTTP ${res.status}`));
-      return json.translated_text ?? '';
+    if (protocol === 'sarvam' && (modelId.toLowerCase().includes('translate') || modelId.toLowerCase().includes('mayura'))) {
+      const isSarvamTranslate = modelId.toLowerCase().includes('sarvam-translate');
+      const maxChars = isSarvamTranslate ? 1900 : 950;
+      const chunks = chunkTextForTranslate(req.text, maxChars);
+      const sourceLang =
+        req.sourceLanguage && req.sourceLanguage !== 'auto'
+          ? req.sourceLanguage
+          : isSarvamTranslate
+          ? 'en-IN'
+          : 'auto';
+
+      const translatedParts: string[] = [];
+      for (const chunk of chunks) {
+        const res = await fetch(`${getOrigin(baseUrl, 'https://api.sarvam.ai')}/translate`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...this.buildAuthHeaders(protocol, apiKey, authSpec),
+          },
+          body: JSON.stringify({
+            input: chunk,
+            source_language_code: sourceLang,
+            target_language_code: req.targetLanguage,
+            model: modelId,
+          }),
+        });
+        const json = await res.json();
+        if (!res.ok) throw new Error(extractApiError(json, `Sarvam Translate HTTP ${res.status}`));
+        translatedParts.push((json.translated_text ?? '').trim());
+      }
+      return translatedParts.filter(Boolean).join('\n\n');
     }
 
     return this.generate({
       modelCatalogId: req.modelCatalogId,
-      systemPrompt: `Translate the following text into ${req.targetLanguage}. Preserve formatting and tone. Return only the translated text.`,
+      systemPrompt: `Translate the following text into language code ${req.targetLanguage}. Preserve Markdown headings, bullet lists, speaker labels, and tone. Return only the translated text.`,
       userPrompt: req.text,
       temperature: 0.2,
     });
