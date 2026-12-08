@@ -10,20 +10,41 @@ export interface YantraAuthConfig {
   adminEmails?: string[];
 }
 
+type SessionWithPicture = UserSession & { picture?: string };
+
 const SESSION_STORAGE_KEY = 'sutra_auth_session_v2';
 const OAUTH_CONFIG_KEY = 'sutra_oauth_client_config_v2';
 const DEFAULT_STORAGE_KEY = 'sutra_default_storage_v2';
 
+function readViteEnv(key: string): string {
+  try {
+    const meta = import.meta as unknown as { env?: Record<string, string | undefined> };
+    return meta.env?.[key]?.trim() || '';
+  } catch {
+    return '';
+  }
+}
+
+function isNativeCapacitor(): boolean {
+  if (typeof window === 'undefined') return false;
+  const cap = (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
+  return Boolean(cap?.isNativePlatform?.());
+}
+
 export class YantraAuth {
-  private session: UserSession | null = null;
+  private session: SessionWithPicture | null = null;
   private config: YantraAuthConfig;
   private defaultStorage: StorageProvider = 'local';
 
   constructor(config: YantraAuthConfig = {}) {
     const savedCfg = this.loadSavedOAuthConfig();
     this.config = {
-      googleClientId: config.googleClientId || savedCfg.googleClientId || '',
-      microsoftClientId: config.microsoftClientId || savedCfg.microsoftClientId || '',
+      googleClientId:
+        config.googleClientId || savedCfg.googleClientId || readViteEnv('VITE_GOOGLE_CLIENT_ID'),
+      microsoftClientId:
+        config.microsoftClientId ||
+        savedCfg.microsoftClientId ||
+        readViteEnv('VITE_MICROSOFT_CLIENT_ID'),
       redirectUri:
         config.redirectUri ||
         (typeof window !== 'undefined' ? window.location.origin + window.location.pathname : ''),
@@ -73,7 +94,7 @@ export class YantraAuth {
     try {
       const raw = localStorage.getItem(SESSION_STORAGE_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw) as UserSession;
+        const parsed = JSON.parse(raw) as SessionWithPicture;
         if (!parsed.expiresAt || parsed.expiresAt > Date.now()) {
           this.session = parsed;
         }
@@ -93,6 +114,9 @@ export class YantraAuth {
         localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(this.session));
       } else {
         localStorage.removeItem(SESSION_STORAGE_KEY);
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('yantra:auth-updated', { detail: this.session }));
       }
     } catch {
       // ignore
@@ -140,12 +164,18 @@ export class YantraAuth {
           headers: { Authorization: `Bearer ${accessToken}` },
         });
         if (res.ok && this.session) {
-          const info = (await res.json()) as { sub?: string; email?: string; name?: string };
+          const info = (await res.json()) as {
+            sub?: string;
+            email?: string;
+            name?: string;
+            picture?: string;
+          };
           this.session = {
             ...this.session,
             id: info.sub || this.session.id,
             email: info.email || this.session.email,
             name: info.name || info.email || this.session.name,
+            picture: info.picture || this.session.picture,
             isAdmin: Boolean(info.email && this.config.adminEmails?.includes(info.email)),
           };
           this.persistSession();
@@ -177,7 +207,7 @@ export class YantraAuth {
     }
   }
 
-  public getSession(): UserSession | null {
+  public getSession(): SessionWithPicture | null {
     if (this.session?.expiresAt && this.session.expiresAt <= Date.now()) {
       this.session = null;
       this.persistSession();
@@ -227,6 +257,15 @@ export class YantraAuth {
     return decryptEnvelope<T>(payload, passphrase);
   }
 
+  private launchOAuthUrl(authUrl: string): void {
+    if (isNativeCapacitor()) {
+      // Open in system browser / Custom Tab on Android/iOS APK to avoid WebView OAuth blocks
+      window.open(authUrl, '_system');
+      return;
+    }
+    window.location.assign(authUrl);
+  }
+
   public async signIn(provider: AuthProvider): Promise<UserSession> {
     if (provider === 'local' || provider === 'apple') {
       const label = provider === 'apple' ? 'Apple / On-Device' : 'Local Device';
@@ -267,7 +306,7 @@ export class YantraAuth {
         `&include_granted_scopes=true` +
         `&prompt=select_account` +
         `&state=sutra_oauth_google`;
-      window.location.assign(authUrl);
+      this.launchOAuthUrl(authUrl);
       return new Promise(() => {});
     }
 
@@ -286,7 +325,7 @@ export class YantraAuth {
         `&scope=${encodeURIComponent(scopes)}` +
         `&prompt=select_account` +
         `&state=sutra_oauth_microsoft`;
-      window.location.assign(authUrl);
+      this.launchOAuthUrl(authUrl);
       return new Promise(() => {});
     }
 
