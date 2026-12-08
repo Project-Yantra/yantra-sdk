@@ -22,6 +22,13 @@ const STORAGE_OPTIONS: Array<{ provider: StorageProvider; label: string }> = [
   { provider: 'local', label: 'Local Device File' },
 ];
 
+function getInitials(name?: string, email?: string): string {
+  const src = (name || email || 'S').trim();
+  const parts = src.split(/\s+/);
+  if (parts.length >= 2) return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  return src.slice(0, 2).toUpperCase();
+}
+
 export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   auth,
   vaultManager,
@@ -29,7 +36,16 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   onWorkspaceReady,
   onSwitchAccount,
 }) => {
-  const session = auth.getSession();
+  const session = auth.getSession() as
+    | {
+        provider?: string;
+        email?: string;
+        name?: string;
+        picture?: string;
+        accessToken?: string;
+      }
+    | null;
+
   const defaultProvider: StorageProvider =
     session?.provider === 'google'
       ? 'google-drive'
@@ -53,12 +69,50 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
 
+  // Corner DP state (Google picture or Microsoft Graph photo)
+  const [avatarUrl, setAvatarUrl] = useState<string | null>(session?.picture || null);
+
   // Nested Google Drive Folder Picker state
   const [showFolderPicker, setShowFolderPicker] = useState(false);
   const [folderTrail, setFolderTrail] = useState<DriveFolderItem[]>([{ id: 'root', name: 'My Drive' }]);
   const [driveFolders, setDriveFolders] = useState<DriveFolderItem[]>([]);
   const [loadingFolders, setLoadingFolders] = useState(false);
   const [newSubfolderName, setNewSubfolderName] = useState('');
+
+  useEffect(() => {
+    let revokedUrl: string | null = null;
+    let cancelled = false;
+
+    async function loadAvatar() {
+      if (session?.picture) {
+        setAvatarUrl(session.picture);
+        return;
+      }
+      if (session?.provider === 'microsoft' && session.accessToken) {
+        try {
+          const res = await fetch('https://graph.microsoft.com/v1.0/me/photo/$value', {
+            headers: { Authorization: `Bearer ${session.accessToken}` },
+          });
+          if (res.ok) {
+            const blob = await res.blob();
+            const objUrl = URL.createObjectURL(blob);
+            revokedUrl = objUrl;
+            if (!cancelled) setAvatarUrl(objUrl);
+            return;
+          }
+        } catch {
+          // fallback to initials
+        }
+      }
+      if (!cancelled) setAvatarUrl(null);
+    }
+
+    void loadAvatar();
+    return () => {
+      cancelled = true;
+      if (revokedUrl) URL.revokeObjectURL(revokedUrl);
+    };
+  }, [session?.picture, session?.provider, session?.accessToken]);
 
   useEffect(() => {
     void vaultManager.fetchGlobalCatalog(true).catch(() => {});
@@ -335,11 +389,12 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   const boxStyle: React.CSSProperties = {
     maxWidth: 520,
     margin: '32px auto',
-    padding: 20,
+    padding: 22,
     borderRadius: 12,
-    border: '1px solid #D6CFC4',
-    background: '#FAF7F0',
-    color: '#2B2622',
+    border: '1px solid rgba(92, 64, 51, 0.24)',
+    background: '#FAF8F3',
+    color: '#1C1E21',
+    fontFamily: '"EB Garamond", Georgia, serif',
     display: 'grid',
     gap: 14,
   };
@@ -347,10 +402,11 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   const inputStyle: React.CSSProperties = {
     padding: '9px 11px',
     borderRadius: 7,
-    border: '1px solid #C8BFB2',
-    background: '#FBF8F1',
-    color: '#2B2622',
-    fontSize: 13,
+    border: '1px solid rgba(92, 64, 51, 0.26)',
+    background: '#FAF8F3',
+    color: '#1C1E21',
+    fontFamily: '"EB Garamond", Georgia, serif',
+    fontSize: 15,
     width: '100%',
     boxSizing: 'border-box',
   };
@@ -358,41 +414,92 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   const btnStyle: React.CSSProperties = {
     padding: '9px 14px',
     borderRadius: 7,
-    border: '1px solid #C8BFB2',
-    background: '#FBF8F1',
-    color: '#2B2622',
-    fontSize: 13,
+    border: '1px solid rgba(92, 64, 51, 0.26)',
+    background: '#EFECE4',
+    color: '#1C1E21',
+    fontFamily: '"EB Garamond", Georgia, serif',
+    fontSize: 14,
     fontWeight: 600,
     cursor: 'pointer',
   };
 
   const primaryBtnStyle: React.CSSProperties = {
     ...btnStyle,
-    background: '#B85D3B',
-    borderColor: '#B85D3B',
-    color: '#FAF7F0',
+    background: 'linear-gradient(180deg, #E87A36 0%, #D8522B 100%)',
+    borderColor: '#B8411E',
+    color: '#FAF8F3',
   };
 
   return (
     <div style={boxStyle}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
         <div>
-          <div style={{ fontSize: 11, letterSpacing: '0.08em', color: '#756C62' }}>
-            {appTitle.toUpperCase()} · {defaultProvider.toUpperCase()} BYOD
+          <div
+            style={{
+              fontFamily: '"Space Mono", monospace',
+              fontSize: 10,
+              letterSpacing: '0.09em',
+              color: '#5C4033',
+              textTransform: 'uppercase',
+            }}
+          >
+            {appTitle} · {defaultProvider.replace('-', ' ')}
           </div>
-          <h2 style={{ margin: '2px 0 0', fontFamily: 'Garamond, "EB Garamond", Georgia, serif' }}>
-            {session ? session.email : 'Local Device Session'}
+          <h2
+            style={{
+              margin: '2px 0 0',
+              fontFamily: '"EB Garamond", Georgia, serif',
+              fontSize: 24,
+              color: '#1C1E21',
+            }}
+          >
+            Workspace &amp; Key Vault
           </h2>
         </div>
-        {onSwitchAccount && (
-          <button type="button" style={btnStyle} onClick={onSwitchAccount} disabled={busy}>
-            Sign Out
-          </button>
-        )}
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div
+            title={session?.name || 'Signed-in Profile'}
+            style={{
+              width: 32,
+              height: 32,
+              borderRadius: '50%',
+              border: '1.5px solid #5C4033',
+              background: avatarUrl ? '#FAF8F3' : '#E87A36',
+              color: '#FAF8F3',
+              fontFamily: '"Space Mono", monospace',
+              fontSize: 11,
+              fontWeight: 700,
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              overflow: 'hidden',
+              flexShrink: 0,
+            }}
+          >
+            {avatarUrl ? (
+              <img
+                src={avatarUrl}
+                alt="Profile"
+                referrerPolicy="no-referrer"
+                onError={() => setAvatarUrl(null)}
+                style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+              />
+            ) : (
+              <span>{getInitials(session?.name, session?.email)}</span>
+            )}
+          </div>
+
+          {onSwitchAccount && (
+            <button type="button" style={btnStyle} onClick={onSwitchAccount} disabled={busy}>
+              Sign Out
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Mode Switcher */}
-      <div style={{ display: 'flex', gap: 8 }}>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
         <button
           type="button"
           style={mode === 'unlock' ? primaryBtnStyle : btnStyle}
@@ -428,7 +535,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
       {mode === 'unlock' && (
         <div style={{ display: 'grid', gap: 10 }}>
           {workspaces.length > 1 && (
-            <label style={{ display: 'grid', gap: 4, fontSize: 12.5, fontWeight: 600 }}>
+            <label style={{ display: 'grid', gap: 4, fontSize: 13.5, fontWeight: 600 }}>
               Select Workspace ({workspaces.length} available)
               <select
                 value={selectedWsId}
@@ -448,7 +555,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
           )}
 
           {workspaces.length === 1 && activeWs && (
-            <div style={{ fontSize: 12.5, color: '#5C544C' }}>
+            <div style={{ fontSize: 14, color: '#5C4033' }}>
               Workspace: <strong>{activeWs.name}</strong>
             </div>
           )}
@@ -528,13 +635,13 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
               style={{
                 padding: 12,
                 borderRadius: 8,
-                border: '1px solid #B85D3B',
-                background: '#F4EFE4',
+                border: '1px solid #E87A36',
+                background: '#EFECE4',
                 display: 'grid',
                 gap: 8,
               }}
             >
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, fontSize: 12 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, fontSize: 12.5 }}>
                 {folderTrail.map((item, idx) => (
                   <React.Fragment key={item.id}>
                     {idx > 0 && <span>/</span>}
@@ -547,7 +654,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
                         padding: 0,
                         cursor: 'pointer',
                         fontWeight: idx === folderTrail.length - 1 ? 700 : 500,
-                        color: '#2B2622',
+                        color: '#1C1E21',
                         textDecoration: 'underline',
                       }}
                     >
@@ -563,16 +670,16 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
                   overflowY: 'auto',
                   display: 'grid',
                   gap: 4,
-                  background: '#FBF8F1',
+                  background: '#FAF8F3',
                   padding: 6,
                   borderRadius: 6,
-                  border: '1px solid #D6CFC4',
+                  border: '1px solid rgba(92, 64, 51, 0.2)',
                 }}
               >
                 {loadingFolders ? (
-                  <span style={{ fontSize: 12, color: '#756C62' }}>Loading folders...</span>
+                  <span style={{ fontSize: 12.5, color: '#5C4033' }}>Loading folders...</span>
                 ) : driveFolders.length === 0 ? (
-                  <span style={{ fontSize: 12, color: '#756C62' }}>No subfolders here.</span>
+                  <span style={{ fontSize: 12.5, color: '#5C4033' }}>No subfolders here.</span>
                 ) : (
                   driveFolders.map((f) => (
                     <button
@@ -681,8 +788,8 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
             padding: '10px 12px',
             borderRadius: 7,
             background: '#FCECE8',
-            border: '1px solid #C85A3F',
-            fontSize: 12.5,
+            border: '1px solid #D8522B',
+            fontSize: 13.5,
             color: '#8E2D1E',
             fontWeight: 500,
           }}
