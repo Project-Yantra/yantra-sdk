@@ -6,6 +6,7 @@ export interface GenerateRequest {
   userPrompt: string;
   temperature?: number;
   maxTokens?: number;
+  signal?: AbortSignal;
 }
 
 export interface TranslateRequest {
@@ -13,6 +14,7 @@ export interface TranslateRequest {
   text: string;
   targetLanguage: string;
   sourceLanguage?: string;
+  signal?: AbortSignal;
 }
 
 export interface TranscribeRequest {
@@ -20,6 +22,7 @@ export interface TranscribeRequest {
   audioBlob: Blob;
   fileName?: string;
   languageCode?: string;
+  signal?: AbortSignal;
 }
 
 export interface KeyValidationResult {
@@ -252,6 +255,12 @@ function getOrigin(baseUrl: string, fallback: string): string {
     return new URL(baseUrl).origin;
   } catch {
     return fallback;
+  }
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new DOMException('Operation aborted by user.', 'AbortError');
   }
 }
 
@@ -524,6 +533,7 @@ export class YantraModelAPI {
   }
 
   async generate(req: GenerateRequest): Promise<string> {
+    throwIfAborted(req.signal);
     if (!req.userPrompt || !req.userPrompt.trim()) {
       throw new Error('Cannot run model: input text is empty.');
     }
@@ -537,6 +547,7 @@ export class YantraModelAPI {
         `${baseUrl}/models/${encodeURIComponent(modelId)}:generateContent`,
         {
           method: 'POST',
+          signal: req.signal,
           headers: {
             'Content-Type': 'application/json',
             'x-goog-api-key': apiKey,
@@ -564,6 +575,7 @@ export class YantraModelAPI {
     if (protocol === 'anthropic') {
       const res = await fetch(`${baseUrl}/messages`, {
         method: 'POST',
+        signal: req.signal,
         headers: {
           'Content-Type': 'application/json',
           'anthropic-dangerous-direct-browser-access': 'true',
@@ -606,6 +618,7 @@ export class YantraModelAPI {
 
     const res = await fetch(endpoint, {
       method: 'POST',
+      signal: req.signal,
       headers: {
         'Content-Type': 'application/json',
         ...this.buildAuthHeaders(protocol, apiKey, authSpec),
@@ -620,6 +633,7 @@ export class YantraModelAPI {
   }
 
   async translate(req: TranslateRequest): Promise<string> {
+    throwIfAborted(req.signal);
     if (!req.text || !req.text.trim()) {
       throw new Error('Cannot translate: input text is empty.');
     }
@@ -652,8 +666,10 @@ export class YantraModelAPI {
 
       const translatedParts: string[] = [];
       for (const chunk of chunks) {
+        throwIfAborted(req.signal);
         const res = await fetch(`${getOrigin(baseUrl, 'https://api.sarvam.ai')}/translate`, {
           method: 'POST',
+          signal: req.signal,
           headers: {
             'Content-Type': 'application/json',
             ...this.buildAuthHeaders(protocol, apiKey, authSpec),
@@ -677,10 +693,12 @@ export class YantraModelAPI {
       systemPrompt: `Translate the following text into language code ${req.targetLanguage}. Preserve Markdown headings, bullet lists, speaker labels, and tone. Return only the translated text.`,
       userPrompt: req.text,
       temperature: 0.2,
+      signal: req.signal,
     });
   }
 
   async transcribe(req: TranscribeRequest): Promise<string> {
+    throwIfAborted(req.signal);
     const { labId, modelId, protocol, baseUrl, apiKey, authSpec } = this.resolve(req.modelCatalogId);
 
     if (protocol === 'sarvam') {
@@ -700,6 +718,7 @@ export class YantraModelAPI {
 
       const res = await fetch(`${getOrigin(baseUrl, 'https://api.sarvam.ai')}/speech-to-text`, {
         method: 'POST',
+        signal: req.signal,
         headers: this.buildAuthHeaders(protocol, apiKey, authSpec),
         body: form,
       });
@@ -717,6 +736,7 @@ export class YantraModelAPI {
         `${baseUrl}/models/${encodeURIComponent(modelId)}:generateContent`,
         {
           method: 'POST',
+          signal: req.signal,
           headers: {
             'Content-Type': 'application/json',
             'x-goog-api-key': apiKey,
@@ -752,6 +772,7 @@ export class YantraModelAPI {
       : `${baseUrl}/audio/transcriptions`;
     const res = await fetch(endpoint, {
       method: 'POST',
+      signal: req.signal,
       headers: this.buildAuthHeaders(protocol, apiKey, authSpec),
       body: form,
     });
