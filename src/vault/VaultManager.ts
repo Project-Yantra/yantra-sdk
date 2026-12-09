@@ -41,12 +41,28 @@ type ExtendedKeyVaultPayload = KeyVaultPayload & {
   };
 };
 
+export interface CatalogCategory {
+  id: string;
+  label: string;
+  description?: string;
+}
+
 interface KoshModelRaw {
   id: string;
   name?: string;
+  tier?: string;
   tiers?: string[];
   active?: boolean;
   capabilities?: string[];
+  limits?: Record<string, number>;
+}
+
+interface KoshFamilyRaw {
+  id: string;
+  name?: string;
+  categoryId?: string;
+  capabilities?: string[];
+  models?: KoshModelRaw[];
 }
 
 interface KoshProviderRaw {
@@ -56,12 +72,14 @@ interface KoshProviderRaw {
   protocol?: ApiProtocol;
   authHeader?: string;
   authPrefix?: string;
+  families?: KoshFamilyRaw[];
   models?: KoshModelRaw[];
 }
 
 interface KoshCatalogRaw {
   schemaVersion?: string;
   updatedAt?: string;
+  categories?: CatalogCategory[];
   providers?: KoshProviderRaw[];
 }
 
@@ -109,6 +127,60 @@ const PROVIDER_MAP: Record<string, ProviderEndpointSpec> = {
     authHeader: 'Authorization',
     authPrefix: 'Bearer',
   },
+  zai: {
+    baseUrl: 'https://api.z.ai/api/paas/v4',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  deepseek: {
+    baseUrl: 'https://api.deepseek.com/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  alibaba: {
+    baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  mistral: {
+    baseUrl: 'https://api.mistral.ai/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  moonshot: {
+    baseUrl: 'https://api.moonshot.ai/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  minimax: {
+    baseUrl: 'https://api.minimax.io/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  xai: {
+    baseUrl: 'https://api.x.ai/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  liquid: {
+    baseUrl: 'https://api.liquid.ai/openai/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  voyage: {
+    baseUrl: 'https://api.voyageai.com/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
 };
 
 const STORAGE_LOCS_CACHE_KEY = 'sutra_storage_locations_v2';
@@ -129,6 +201,7 @@ export interface CloudWorkspaceCachePayload {
 
 export class VaultManager {
   private catalog: GlobalModelCatalog | null = null;
+  private catalogCategories: CatalogCategory[] = [];
   private activeVault: ExtendedKeyVaultPayload | null = null;
   private activeRole: VaultRole = 'owner';
   private activePassphrase: string | null = null;
@@ -450,15 +523,32 @@ export class VaultManager {
       workspaces: mergedWs,
     };
 
-    try {
-      await this.storage.writeJsonToRootFolder(
-        this.cacheFolderName,
-        CLOUD_CACHE_FILENAME,
-        payload,
-        cloudProvider
-      );
-    } catch {
-      // keep merged state even if cloud write fails transiently
+    const remoteSignature = remote
+      ? JSON.stringify({
+          activeWorkspaceId: remote.activeWorkspaceId || null,
+          storageLocations: remote.storageLocations || [],
+          vaultDescriptors: remote.vaultDescriptors || [],
+          workspaces: remote.workspaces || [],
+        })
+      : '';
+    const mergedSignature = JSON.stringify({
+      activeWorkspaceId: mergedActiveId,
+      storageLocations: mergedLocs,
+      vaultDescriptors: mergedDescs,
+      workspaces: mergedWs,
+    });
+
+    if (!remote || remoteSignature !== mergedSignature) {
+      try {
+        await this.storage.writeJsonToRootFolder(
+          this.cacheFolderName,
+          CLOUD_CACHE_FILENAME,
+          payload,
+          cloudProvider
+        );
+      } catch {
+        // keep merged state even if cloud write fails transiently
+      }
     }
 
     return { workspaces: mergedWs, synced: true, provider: cloudProvider };
@@ -639,6 +729,10 @@ export class VaultManager {
     if (!res.ok) throw new Error('Unable to load Global Model Catalog.');
     const raw = (await res.json()) as KoshCatalogRaw & Partial<GlobalModelCatalog>;
 
+    if (Array.isArray(raw?.categories)) {
+      this.catalogCategories = raw.categories;
+    }
+
     if (Array.isArray(raw?.providers)) {
       this.providerAuthMap.clear();
       const labs = raw.providers.map((p) => {
@@ -651,29 +745,60 @@ export class VaultManager {
         );
         this.providerAuthMap.set(p.id, spec);
 
+        const flattenedModels: ModelSpec[] = [];
+        if (Array.isArray(p.families) && p.families.length > 0) {
+          for (const fam of p.families) {
+            const famCaps =
+              Array.isArray(fam.capabilities) && fam.capabilities.length > 0
+                ? fam.capabilities
+                : ['chat'];
+            for (const m of Array.isArray(fam.models) ? fam.models : []) {
+              const caps =
+                Array.isArray(m.capabilities) && m.capabilities.length > 0
+                  ? m.capabilities
+                  : famCaps;
+              flattenedModels.push({
+                id: m.id,
+                label: m.name || m.id,
+                tier: (
+                  m.tier ||
+                  (Array.isArray(m.tiers) && m.tiers.length > 0 ? m.tiers.join('/') : 'standard')
+                ) as ModelSpec['tier'],
+                enabled: m.active !== false,
+                capabilities: caps as ModelSpec['capabilities'],
+              });
+            }
+          }
+        } else if (Array.isArray(p.models)) {
+          for (const m of p.models) {
+            flattenedModels.push({
+              id: m.id,
+              label: m.name || m.id,
+              tier: (
+                m.tier ||
+                (Array.isArray(m.tiers) && m.tiers.length > 0 ? m.tiers.join('/') : 'standard')
+              ) as ModelSpec['tier'],
+              enabled: m.active !== false,
+              capabilities: (
+                Array.isArray(m.capabilities) && m.capabilities.length > 0
+                  ? m.capabilities
+                  : ['chat']
+              ) as ModelSpec['capabilities'],
+            });
+          }
+        }
+
         return {
           id: p.id,
           name: p.name,
           baseUrl: spec.baseUrl,
           protocol: spec.protocol,
-          models: (Array.isArray(p.models) ? p.models : []).map((m) => ({
-            id: m.id,
-            label: m.name || m.id,
-            tier: (
-              Array.isArray(m.tiers) && m.tiers.length > 0 ? m.tiers.join('/') : 'standard'
-            ) as ModelSpec['tier'],
-            enabled: m.active !== false,
-            capabilities: (
-              Array.isArray(m.capabilities) && m.capabilities.length > 0
-                ? m.capabilities
-                : ['chat']
-            ) as ModelSpec['capabilities'],
-          })),
+          models: flattenedModels,
         };
       });
 
       this.catalog = {
-        version: raw.schemaVersion || '1.1.0',
+        version: raw.schemaVersion || '2.0.0',
         updatedAt: raw.updatedAt || new Date().toISOString(),
         labs,
       } as GlobalModelCatalog;
@@ -686,6 +811,10 @@ export class VaultManager {
 
   public getCachedCatalog(): GlobalModelCatalog | null {
     return this.catalog;
+  }
+
+  public getCatalogCategories(): CatalogCategory[] {
+    return this.catalogCategories;
   }
 
   public getEnabledModelsForStage(
@@ -786,14 +915,31 @@ export class VaultManager {
       : '';
 
     const assignedModelId = stageKey ? this.activeVault?.stageAssignments?.[stageKey]?.modelId : '';
-    const isAudio = stageKey === 'shruti';
-    const filtered = all.filter((m) =>
-      isAudio
-        ? m.capabilities.includes('transcription') || m.capabilities.includes('audio')
-        : m.capabilities.includes('chat') || m.capabilities.includes('reasoning')
-    );
+    const keyFiltered = this.activeVault
+      ? all.filter((m) => m.protocol === 'local' || Boolean(this.getProviderKey(m.labId || m.provider)))
+      : all;
+    const pool = keyFiltered.length > 0 ? keyFiltered : all;
 
-    const list = filtered.length > 0 ? filtered : all;
+    let filtered: RegistryModel[];
+    if (stageKey === 'shruti') {
+      filtered = pool.filter(
+        (m) => m.capabilities.includes('transcription') || m.capabilities.includes('audio')
+      );
+    } else if (stageKey === 'translation') {
+      const dedicated = pool.filter((m) => (m.capabilities as string[]).includes('translation'));
+      const chatFallback = pool.filter(
+        (m) =>
+          !(m.capabilities as string[]).includes('translation') &&
+          (m.capabilities.includes('chat') || m.capabilities.includes('reasoning'))
+      );
+      filtered = [...dedicated, ...chatFallback];
+    } else {
+      filtered = pool.filter(
+        (m) => m.capabilities.includes('chat') || m.capabilities.includes('reasoning')
+      );
+    }
+
+    const list = filtered.length > 0 ? filtered : pool;
     if (assignedModelId) {
       const idx = list.findIndex((m) => m.id === assignedModelId);
       if (idx > 0) {
