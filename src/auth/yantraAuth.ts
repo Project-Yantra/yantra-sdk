@@ -147,15 +147,27 @@ export class YantraAuth {
                   event: string,
                   cb: (data: { url?: string }) => void
                 ) => void;
+                getLaunchUrl?: () => Promise<{ url?: string } | null>;
               };
             };
           };
         }
       ).Capacitor;
 
-      cap?.Plugins?.App?.addListener?.('appUrlOpen', (data) => {
-        if (data?.url && this.handleOAuthCallbackUrl(data.url)) {
-          window.location.reload();
+      const appPlugin = cap?.Plugins?.App;
+      if (!appPlugin) return;
+
+      // 1. Warm resume from Chrome OAuth redirect
+      appPlugin.addListener?.('appUrlOpen', (data) => {
+        if (data?.url) {
+          this.handleOAuthCallbackUrl(data.url);
+        }
+      });
+
+      // 2. Cold start / Activity recreation after returning from Chrome
+      void appPlugin.getLaunchUrl?.().then((launch) => {
+        if (launch?.url) {
+          this.handleOAuthCallbackUrl(launch.url);
         }
       });
     } catch {
@@ -168,7 +180,7 @@ export class YantraAuth {
     const hashIdx = rawUrl.indexOf('#');
     if (hashIdx === -1) return false;
     const hash = rawUrl.slice(hashIdx + 1);
-    return this.processOAuthHash(hash, true);
+    return this.processOAuthHash(hash);
   }
 
   private handleOAuthHashCallback(): void {
@@ -185,7 +197,7 @@ export class YantraAuth {
       return;
     }
 
-    if (this.processOAuthHash(hash, false)) {
+    if (this.processOAuthHash(hash)) {
       try {
         window.history.replaceState(null, '', window.location.pathname + window.location.search);
       } catch {
@@ -194,7 +206,7 @@ export class YantraAuth {
     }
   }
 
-  private processOAuthHash(hash: string, fromDeepLink: boolean): boolean {
+  private processOAuthHash(hash: string): boolean {
     const params = new URLSearchParams(hash);
     const accessToken = params.get('access_token');
     const state = params.get('state') || '';
@@ -218,9 +230,6 @@ export class YantraAuth {
     this.persistSession();
 
     void this.hydrateProfile(provider, accessToken);
-    if (fromDeepLink) {
-      return true;
-    }
     return true;
   }
 
