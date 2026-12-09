@@ -29,6 +29,8 @@ function getInitials(name?: string, email?: string): string {
   return src.slice(0, 2).toUpperCase();
 }
 
+const syncedCloudSessions = new Set<string>();
+
 export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   auth,
   vaultManager,
@@ -129,87 +131,97 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
     void vaultManager.fetchGlobalCatalog(true).catch(() => {});
   }, [vaultManager]);
 
-  // 1) Sync workspaces with cloud root cache (saar_cache/workspaces.json)
-  // 2) Reconcile Google Drive workspaces against live Drive folders and push back if pruned
-  const syncAndReconcile = useCallback(async () => {
-    const currentSession = auth.getSession();
-    const token = currentSession?.accessToken;
-    const isCloud =
-      currentSession?.provider === 'google' || currentSession?.provider === 'microsoft';
-    if (!token || !isCloud) return;
+  // 1) Sync workspaces with cloud root cache (saar_cache/workspaces.json) once per sign-in session
+  // 2) Reconcile Google Drive workspaces in parallel and push back only if pruned
+  const syncAndReconcile = useCallback(
+    async (force = false) => {
+      const currentSession = auth.getSession();
+      const token = currentSession?.accessToken;
+      const isCloud =
+        currentSession?.provider === 'google' || currentSession?.provider === 'microsoft';
+      if (!token || !isCloud) return;
 
-    setSyncingCache(true);
-    try {
-      await vaultManager.syncWorkspacesWithCloud();
-      const syncedList = vaultManager.listWorkspaces();
-      setWorkspaces(syncedList);
-      setSelectedWsId((prev) =>
-        prev && syncedList.some((w) => w.id === prev)
-          ? prev
-          : vaultManager.getActiveWorkspace()?.id || syncedList[0]?.id || ''
-      );
+      const sessionKey = `${currentSession.provider}:${currentSession.email || 'user'}`;
+      if (!force && syncedCloudSessions.has(sessionKey)) return;
 
-      if (currentSession.provider !== 'google' || syncedList.length === 0) return;
+      setSyncingCache(true);
+      try {
+        await vaultManager.syncWorkspacesWithCloud();
+        const syncedList = vaultManager.listWorkspaces();
+        setWorkspaces(syncedList);
+        setSelectedWsId((prev) =>
+          prev && syncedList.some((w) => w.id === prev)
+            ? prev
+            : vaultManager.getActiveWorkspace()?.id || syncedList[0]?.id || ''
+        );
 
-      const locs = vaultManager.listStorageLocations();
-      let changed = false;
+        if (currentSession.provider === 'google' && syncedList.length > 0) {
+          const locs = vaultManager.listStorageLocations();
+          const prunedFlags = await Promise.all(
+            syncedList.map(async (ws) => {
+              const loc = locs.find((s) => s.id === ws.storageId);
+              if (!loc || loc.provider !== 'google-drive') return false;
 
-      for (const ws of syncedList) {
-        const loc = locs.find((s) => s.id === ws.storageId);
-        if (!loc || loc.provider !== 'google-drive') continue;
-
-        try {
-          if (loc.folderId) {
-            const res = await fetch(
-              `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(loc.folderId)}?fields=id,trashed`,
-              { headers: { Authorization: `Bearer ${token}` } }
-            );
-            if (res.status === 404) {
-              vaultManager.deleteWorkspace(ws.id);
-              changed = true;
-            } else if (res.ok) {
-              const data = (await res.json()) as { trashed?: boolean };
-              if (data.trashed) {
-                vaultManager.deleteWorkspace(ws.id);
-                changed = true;
+              try {
+                if (loc.folderId) {
+                  const res = await fetch(
+                    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(loc.folderId)}?fields=id,trashed`,
+                    { headers: { Authorization: `Bearer ${token}` } }
+                  );
+                  if (res.status === 404) {
+                    vaultManager.deleteWorkspace(ws.id);
+                    return true;
+                  }
+                  if (res.ok) {
+                    const data = (await res.json()) as { trashed?: boolean };
+                    if (data.trashed) {
+                      vaultManager.deleteWorkspace(ws.id);
+                      return true;
+                    }
+                  }
+                } else if (loc.folderName) {
+                  const q = encodeURIComponent(
+                    `trashed = false and mimeType = 'application/vnd.google-apps.folder' and name = '${loc.folderName.replace(/'/g, "\\'")}'`
+                  );
+                  const res = await fetch(
+                    `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)&pageSize=1`,
+                    { headers: { Authorization: `Bearer ${token}` } }
+                  );
+                  if (res.ok) {
+                    const data = (await res.json()) as { files?: Array<{ id: string }> };
+                    if (!data.files || data.files.length === 0) {
+                      vaultManager.deleteWorkspace(ws.id);
+                      return true;
+                    }
+                  }
+                }
+              } catch {
+                // ignore transient network errors during reconciliation
               }
-            }
-          } else if (loc.folderName) {
-            const q = encodeURIComponent(
-              `trashed = false and mimeType = 'application/vnd.google-apps.folder' and name = '${loc.folderName.replace(/'/g, "\'")}'`
-            );
-            const res = await fetch(
-              `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)&pageSize=1`,
-              { headers: { Authorization: `Bearer ${token}` } }
-            );
-            if (res.ok) {
-              const data = (await res.json()) as { files?: Array<{ id: string }> };
-              if (!data.files || data.files.length === 0) {
-                vaultManager.deleteWorkspace(ws.id);
-                changed = true;
-              }
-            }
+              return false;
+            })
+          );
+
+          if (prunedFlags.some(Boolean)) {
+            await vaultManager.pushWorkspacesToCloud();
+            const refreshed = vaultManager.listWorkspaces();
+            setWorkspaces(refreshed);
+            setSelectedWsId(refreshed[0]?.id || '');
           }
-        } catch {
-          // ignore transient network errors during reconciliation
         }
-      }
 
-      if (changed) {
-        await vaultManager.pushWorkspacesToCloud();
-        const refreshed = vaultManager.listWorkspaces();
-        setWorkspaces(refreshed);
-        setSelectedWsId(refreshed[0]?.id || '');
+        syncedCloudSessions.add(sessionKey);
+      } catch {
+        // ignore transient network errors
+      } finally {
+        setSyncingCache(false);
       }
-    } catch {
-      // ignore transient network errors
-    } finally {
-      setSyncingCache(false);
-    }
-  }, [auth, vaultManager]);
+    },
+    [auth, vaultManager]
+  );
 
   useEffect(() => {
-    void syncAndReconcile();
+    void syncAndReconcile(false);
   }, [syncAndReconcile]);
 
   const loadDriveFolders = async (parentId: string) => {
@@ -609,7 +621,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
                 type="button"
                 style={{ ...btnStyle, padding: '4px 9px', fontSize: 12 }}
                 disabled={syncingCache || busy}
-                onClick={() => void syncAndReconcile()}
+                onClick={() => void syncAndReconcile(true)}
                 title={`Refresh workspaces from ${vaultManager.getCacheFolderName()}`}
               >
                 {syncingCache ? 'Syncing…' : '↻ Sync'}
