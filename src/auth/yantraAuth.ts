@@ -138,38 +138,49 @@ export class YantraAuth {
   private registerCapacitorDeepLinkListener(): void {
     if (!isNativeCapacitor() || typeof window === 'undefined') return;
     try {
-      const cap = (
-        window as unknown as {
-          Capacitor?: {
-            Plugins?: {
-              App?: {
-                addListener?: (
-                  event: string,
-                  cb: (data: { url?: string }) => void
-                ) => void;
-                getLaunchUrl?: () => Promise<{ url?: string } | null>;
-              };
-            };
-          };
-        }
-      ).Capacitor;
+      type CapAppPlugin = {
+        addListener?: (event: string, cb: (data: { url?: string }) => void) => void;
+        getLaunchUrl?: () => Promise<{ url?: string } | null>;
+      };
+      type CapGlobal = {
+        Plugins?: { App?: CapAppPlugin };
+        registerPlugin?: (name: string) => CapAppPlugin;
+        addListener?: (
+          pluginName: string,
+          eventName: string,
+          cb: (data: { url?: string }) => void
+        ) => void;
+        nativePromise?: (
+          pluginName: string,
+          methodName: string,
+          options?: Record<string, unknown>
+        ) => Promise<{ url?: string } | null>;
+      };
 
-      const appPlugin = cap?.Plugins?.App;
-      if (!appPlugin) return;
+      const cap = (window as unknown as { Capacitor?: CapGlobal }).Capacitor;
+      if (!cap) return;
 
-      // 1. Warm resume from Chrome OAuth redirect
-      appPlugin.addListener?.('appUrlOpen', (data) => {
-        if (data?.url) {
-          this.handleOAuthCallbackUrl(data.url);
+      const onIncomingUrl = (url?: string) => {
+        if (url && this.handleOAuthCallbackUrl(url)) {
+          // Ensure React state updates even if listener fired before mount
+          window.dispatchEvent(new CustomEvent('yantra:auth-updated', { detail: this.session }));
         }
-      });
+      };
 
-      // 2. Cold start / Activity recreation after returning from Chrome
-      void appPlugin.getLaunchUrl?.().then((launch) => {
-        if (launch?.url) {
-          this.handleOAuthCallbackUrl(launch.url);
-        }
-      });
+      const appPlugin: CapAppPlugin | undefined =
+        cap.Plugins?.App || (typeof cap.registerPlugin === 'function' ? cap.registerPlugin('App') : undefined);
+
+      if (appPlugin?.addListener) {
+        appPlugin.addListener('appUrlOpen', (data) => onIncomingUrl(data?.url));
+      } else if (typeof cap.addListener === 'function') {
+        cap.addListener('App', 'appUrlOpen', (data) => onIncomingUrl(data?.url));
+      }
+
+      if (appPlugin?.getLaunchUrl) {
+        void appPlugin.getLaunchUrl().then((launch) => onIncomingUrl(launch?.url)).catch(() => {});
+      } else if (typeof cap.nativePromise === 'function') {
+        void cap.nativePromise('App', 'getLaunchUrl', {}).then((launch) => onIncomingUrl(launch?.url)).catch(() => {});
+      }
     } catch {
       // ignore if App plugin is unavailable
     }
@@ -178,9 +189,14 @@ export class YantraAuth {
   /** Parse an OAuth callback URL (deep link or browser hash) and establish the session. */
   public handleOAuthCallbackUrl(rawUrl: string): boolean {
     const hashIdx = rawUrl.indexOf('#');
-    if (hashIdx === -1) return false;
-    const hash = rawUrl.slice(hashIdx + 1);
-    return this.processOAuthHash(hash);
+    if (hashIdx !== -1) {
+      if (this.processOAuthHash(rawUrl.slice(hashIdx + 1))) return true;
+    }
+    const queryIdx = rawUrl.indexOf('?');
+    if (queryIdx !== -1) {
+      if (this.processOAuthHash(rawUrl.slice(queryIdx + 1))) return true;
+    }
+    return false;
   }
 
   private handleOAuthHashCallback(): void {
