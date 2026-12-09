@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { YantraAuth } from '../auth/yantraAuth.js';
 import { AuthProvider } from '../types.js';
 
@@ -59,6 +59,21 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
   );
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [error, setError] = useState('');
+
+  // Automatically advance to Workspace screen when deep-link OAuth completes
+  useEffect(() => {
+    if (auth.isUnlocked()) {
+      onAuthenticated();
+      return;
+    }
+    const handleAuthUpdated = () => {
+      if (auth.isUnlocked()) {
+        onAuthenticated();
+      }
+    };
+    window.addEventListener('yantra:auth-updated', handleAuthUpdated);
+    return () => window.removeEventListener('yantra:auth-updated', handleAuthUpdated);
+  }, [auth, onAuthenticated]);
 
   const handleSignIn = async (provider: AuthProvider) => {
     setError('');
