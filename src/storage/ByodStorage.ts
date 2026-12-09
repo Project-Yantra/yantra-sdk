@@ -32,6 +32,8 @@ type ExtendedOpenSaveOptions = OpenSaveOptions & {
 };
 
 export class ByodStorage {
+  private rootFolderIdCache = new Map<string, string>();
+
   constructor(private auth: YantraAuth) {}
 
   public async openVaultOrFile(options: ExtendedOpenSaveOptions): Promise<PickedFileResult> {
@@ -88,19 +90,23 @@ export class ByodStorage {
     const cleanName = folderName.trim();
     if (!cleanName || resolvedProvider === 'local') return undefined;
 
+    const cacheKey = `${resolvedProvider}::${cleanName.toLowerCase()}`;
+    const cached = this.rootFolderIdCache.get(cacheKey);
+    if (cached) return cached;
+
+    let folderId: string | undefined;
     if (resolvedProvider === 'google-drive') {
       const token = this.auth.getCloudAccessToken('google-drive');
       if (!token) return undefined;
-      return this.ensureGoogleDriveFolder(token, cleanName, true);
-    }
-
-    if (resolvedProvider === 'onedrive') {
+      folderId = await this.ensureGoogleDriveFolder(token, cleanName, true);
+    } else if (resolvedProvider === 'onedrive') {
       const token = this.auth.getCloudAccessToken('onedrive');
       if (!token) return undefined;
-      return this.ensureOneDriveRootFolder(token, cleanName);
+      folderId = await this.ensureOneDriveRootFolder(token, cleanName);
     }
 
-    return undefined;
+    if (folderId) this.rootFolderIdCache.set(cacheKey, folderId);
+    return folderId;
   }
 
   /** Read a JSON file from a root cloud folder; returns null cleanly if not found. */
@@ -118,7 +124,7 @@ export class ByodStorage {
       const token = this.auth.getCloudAccessToken('google-drive');
       if (!token) return null;
 
-      const folderId = await this.ensureGoogleDriveFolder(token, cleanFolder, true);
+      const folderId = await this.ensureRootCloudFolder(cleanFolder, 'google-drive');
       if (!folderId) return null;
 
       const q = encodeURIComponent(
@@ -146,7 +152,7 @@ export class ByodStorage {
       const token = this.auth.getCloudAccessToken('onedrive');
       if (!token) return null;
 
-      await this.ensureOneDriveRootFolder(token, cleanFolder);
+      await this.ensureRootCloudFolder(cleanFolder, 'onedrive');
       const res = await fetch(
         `https://graph.microsoft.com/v1.0/me/drive/root:/${encodeURIComponent(cleanFolder)}/${encodeURIComponent(cleanFile)}:/content`,
         { headers: { Authorization: `Bearer ${token}` } }
@@ -179,7 +185,7 @@ export class ByodStorage {
     if (resolvedProvider === 'google-drive') {
       const token = this.auth.getCloudAccessToken('google-drive');
       if (!token) throw new Error('Sign in with Google first to sync to Google Drive.');
-      const folderId = await this.ensureGoogleDriveFolder(token, cleanFolder, true);
+      const folderId = await this.ensureRootCloudFolder(cleanFolder, 'google-drive');
       const saved = await this.saveToGoogleDrive(
         payload,
         cleanFile,
@@ -198,7 +204,7 @@ export class ByodStorage {
     if (resolvedProvider === 'onedrive') {
       const token = this.auth.getCloudAccessToken('onedrive');
       if (!token) throw new Error('Sign in with Microsoft first to sync to OneDrive.');
-      const folderId = await this.ensureOneDriveRootFolder(token, cleanFolder);
+      const folderId = await this.ensureRootCloudFolder(cleanFolder, 'onedrive');
       const saved = await this.saveToOneDrive(
         payload,
         cleanFile,
