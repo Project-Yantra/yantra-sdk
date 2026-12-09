@@ -802,10 +802,12 @@ export class VaultManager {
         updatedAt: raw.updatedAt || new Date().toISOString(),
         labs,
       } as GlobalModelCatalog;
+      this.pruneRedundantCustomModels();
       return this.catalog;
     }
 
     this.catalog = raw as GlobalModelCatalog;
+    this.pruneRedundantCustomModels();
     return this.catalog;
   }
 
@@ -815,6 +817,32 @@ export class VaultManager {
 
   public getCatalogCategories(): CatalogCategory[] {
     return this.catalogCategories;
+  }
+
+  private getCatalogModelIdSet(): Set<string> {
+    const ids = new Set<string>();
+    if (!this.catalog?.labs) return ids;
+    for (const lab of this.catalog.labs) {
+      for (const m of lab.models) {
+        ids.add(m.id);
+        ids.add(this.resolveModelIdAlias(m.id));
+      }
+    }
+    return ids;
+  }
+
+  private pruneRedundantCustomModels(): void {
+    if (!this.activeVault?.modelOverrides?.customModels?.length || !this.catalog?.labs) return;
+    const catalogIds = this.getCatalogModelIdSet();
+    const filtered = this.activeVault.modelOverrides.customModels.filter((c) => {
+      const id = c?.model?.id || '';
+      if (!id) return false;
+      const aliased = this.resolveModelIdAlias(id);
+      return !catalogIds.has(id) && !catalogIds.has(aliased);
+    });
+    if (filtered.length !== this.activeVault.modelOverrides.customModels.length) {
+      this.activeVault.modelOverrides.customModels = filtered;
+    }
   }
 
   public getEnabledModelsForStage(
@@ -849,8 +877,20 @@ export class VaultManager {
       }
     }
 
+    const catalogIds = this.getCatalogModelIdSet();
     for (const custom of overrides.customModels) {
-      if (!custom.model.enabled || disabled.has(custom.model.id) || seenIds.has(custom.model.id)) continue;
+      const aliasedId = this.resolveModelIdAlias(custom.model.id);
+      if (
+        !custom.model.enabled ||
+        disabled.has(custom.model.id) ||
+        disabled.has(aliasedId) ||
+        seenIds.has(custom.model.id) ||
+        seenIds.has(aliasedId) ||
+        catalogIds.has(custom.model.id) ||
+        catalogIds.has(aliasedId)
+      ) {
+        continue;
+      }
       if (!matchesCap(custom.model.capabilities as string[])) continue;
       seenIds.add(custom.model.id);
       results.push({ labId: custom.labId, labName: custom.labName, model: custom.model });
@@ -871,13 +911,16 @@ export class VaultManager {
     const overrides = this.getModelOverrides();
     const disabled = new Set(overrides.disabledModelIds);
     const results: RegistryModel[] = [];
+    const seenIds = new Set<string>();
+    const catalogIds = this.getCatalogModelIdSet();
 
     if (!this.catalog) {
       void this.fetchGlobalCatalog().catch(() => {});
     } else {
       for (const lab of this.catalog.labs) {
         for (const model of lab.models) {
-          if (!model.enabled || disabled.has(model.id)) continue;
+          if (!model.enabled || disabled.has(model.id) || seenIds.has(model.id)) continue;
+          seenIds.add(model.id);
           results.push({
             id: model.id,
             label: `${lab.name} — ${model.label}`,
@@ -894,7 +937,19 @@ export class VaultManager {
     }
 
     for (const custom of overrides.customModels) {
-      if (!custom.model.enabled || disabled.has(custom.model.id)) continue;
+      const aliasedId = this.resolveModelIdAlias(custom.model.id);
+      if (
+        !custom.model.enabled ||
+        disabled.has(custom.model.id) ||
+        disabled.has(aliasedId) ||
+        seenIds.has(custom.model.id) ||
+        seenIds.has(aliasedId) ||
+        catalogIds.has(custom.model.id) ||
+        catalogIds.has(aliasedId)
+      ) {
+        continue;
+      }
+      seenIds.add(custom.model.id);
       results.push({
         id: custom.model.id,
         label: `${custom.labName} — ${custom.model.label}`,
@@ -1162,6 +1217,7 @@ export class VaultManager {
     this.activeRole = 'owner';
     this.activeVaultId = vaultId || this.activeVaultId || `vlt_${Date.now()}`;
     if (picked.shareUrl) this.activeVaultUrl = picked.shareUrl;
+    this.pruneRedundantCustomModels();
   }
 
   // --- 3. SHARED ACCESS INVITES & REVOCATION ---
