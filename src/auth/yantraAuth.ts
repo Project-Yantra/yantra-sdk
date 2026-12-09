@@ -37,6 +37,49 @@ function isNativeCapacitor(): boolean {
   return Boolean(cap?.isNativePlatform?.());
 }
 
+function mountApkReturnOverlay(deepLink: string): void {
+  if (typeof document === 'undefined') return;
+  const render = () => {
+    if (document.getElementById('yantra-apk-return-overlay')) return;
+    const overlay = document.createElement('div');
+    overlay.id = 'yantra-apk-return-overlay';
+    overlay.setAttribute(
+      'style',
+      [
+        'position:fixed',
+        'inset:0',
+        'z-index:2147483647',
+        'background:#EFECE4',
+        'color:#1C1E21',
+        'display:flex',
+        'align-items:center',
+        'justify-content:center',
+        'padding:24px',
+        'font-family:"EB Garamond",Georgia,serif',
+      ].join(';')
+    );
+    overlay.innerHTML = `
+      <div style="max-width:420px;width:100%;background:#FAF8F3;border:1px solid rgba(92,64,51,0.24);border-radius:12px;padding:28px 24px;text-align:center;box-shadow:0 4px 18px rgba(28,30,33,0.08);">
+        <div style="font-family:'Space Mono',monospace;font-size:10px;letter-spacing:0.12em;color:#5C4033;margin-bottom:8px;">SIGN-IN COMPLETE</div>
+        <h2 style="margin:0 0 10px;font-size:26px;font-weight:700;color:#1C1E21;">Return to Saar</h2>
+        <p style="margin:0 0 22px;font-size:15px;color:#5C4033;line-height:1.5;">
+          Tap below to hand your authenticated session back to the Saar app.
+        </p>
+        <a href="${deepLink}" style="display:inline-block;width:100%;box-sizing:border-box;padding:13px 18px;border-radius:8px;background:linear-gradient(180deg,#E87A36 0%,#D8522B 100%);color:#FAF8F3;text-decoration:none;font-size:16px;font-weight:700;border:1px solid #B8411E;">
+          Open Saar App
+        </a>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+  };
+
+  if (document.body) {
+    render();
+  } else {
+    window.addEventListener('DOMContentLoaded', render, { once: true });
+  }
+}
+
 export class YantraAuth {
   private session: SessionWithPicture | null = null;
   private config: YantraAuthConfig;
@@ -162,7 +205,6 @@ export class YantraAuth {
 
       const onIncomingUrl = (url?: string) => {
         if (url && this.handleOAuthCallbackUrl(url)) {
-          // Ensure React state updates even if listener fired before mount
           window.dispatchEvent(new CustomEvent('yantra:auth-updated', { detail: this.session }));
         }
       };
@@ -204,12 +246,15 @@ export class YantraAuth {
     const hash = window.location.hash.replace(/^#/, '');
 
     // If the live HTTPS PWA received an OAuth callback initiated by the Android APK,
-    // bounce the token hash directly back into the APK via its custom URL scheme.
+    // bounce the token hash back into the APK AND render a one-tap fallback button
+    // in case Android Chrome blocks automatic custom-scheme redirects.
     const params = new URLSearchParams(hash);
     const state = params.get('state') || '';
     if (params.get('access_token') && state.endsWith('_apk') && !isNativeCapacitor()) {
       const scheme = this.config.apkCustomScheme || DEFAULT_APK_SCHEME;
-      window.location.replace(`${scheme}://oauth/callback#${hash}`);
+      const deepLink = `${scheme}://oauth/callback#${hash}`;
+      mountApkReturnOverlay(deepLink);
+      window.location.href = deepLink;
       return;
     }
 
@@ -223,212 +268,3 @@ export class YantraAuth {
   }
 
   private processOAuthHash(hash: string): boolean {
-    const params = new URLSearchParams(hash);
-    const accessToken = params.get('access_token');
-    const state = params.get('state') || '';
-    const expiresIn = Number(params.get('expires_in') || '3600');
-
-    if (!accessToken || !state.startsWith('sutra_oauth_')) return false;
-
-    const provider: AuthProvider = state.includes('microsoft') ? 'microsoft' : 'google';
-    const expiresAt = Date.now() + expiresIn * 1000;
-
-    this.session = {
-      id: `${provider}_${Date.now()}`,
-      email: provider === 'google' ? 'Google Account' : 'Microsoft Account',
-      name: provider === 'google' ? 'Google User' : 'Microsoft User',
-      provider,
-      accessToken,
-      expiresAt,
-      isAdmin: false,
-    };
-    this.setDefaultStorageProvider(provider === 'google' ? 'google-drive' : 'onedrive');
-    this.persistSession();
-
-    void this.hydrateProfile(provider, accessToken);
-    return true;
-  }
-
-  private async hydrateProfile(provider: AuthProvider, accessToken: string): Promise<void> {
-    try {
-      if (provider === 'google') {
-        const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-          headers: { Authorization: `Bearer ${accessToken}` },
-        });
-        if (res.ok && this.session) {
-          const info = (await res.json()) as {
-            sub?: string;
-            email?: string;
-            name?: string;
-            picture?: string;
-          };
-          this.session = {
-            ...this.session,
-            id: info.sub || this.session.id,
-            email: info.email || this.session.email,
-            name: info.name || info.email || this.session.name,
-            picture: info.picture || this.session.picture,
-            isAdmin: Boolean(info.email && this.config.adminEmails?.includes(info.email)),
-          };
-          this.persistSession();
-        }
-      } else if (provider === 'microsoft') {
-        const res = await fetch('https://graph.microsoft.com/v1.0/me', {
-          headers: { Authorization: `Bearer ${accessToken}` },
-        });
-        if (res.ok && this.session) {
-          const info = (await res.json()) as {
-            id?: string;
-            mail?: string;
-            userPrincipalName?: string;
-            displayName?: string;
-          };
-          const email = info.mail || info.userPrincipalName || this.session.email;
-          this.session = {
-            ...this.session,
-            id: info.id || this.session.id,
-            email,
-            name: info.displayName || email,
-            isAdmin: Boolean(email && this.config.adminEmails?.includes(email)),
-          };
-          this.persistSession();
-        }
-      }
-    } catch {
-      // keep token session even if profile lookup fails
-    }
-  }
-
-  public getSession(): SessionWithPicture | null {
-    if (this.session?.expiresAt && this.session.expiresAt <= Date.now()) {
-      this.session = null;
-      this.persistSession();
-    }
-    return this.session;
-  }
-
-  public isUnlocked(): boolean {
-    return this.getSession() !== null;
-  }
-
-  public getCloudAccessToken(
-    provider?: StorageProvider | 'google' | 'microsoft'
-  ): string | undefined {
-    const s = this.getSession();
-    if (!s || !s.accessToken) return undefined;
-    if ((provider === 'google-drive' || provider === 'google') && s.provider !== 'google') {
-      return undefined;
-    }
-    if ((provider === 'onedrive' || provider === 'microsoft') && s.provider !== 'microsoft') {
-      return undefined;
-    }
-    return s.accessToken;
-  }
-
-  public getDefaultStorageProvider(): StorageProvider {
-    return this.defaultStorage;
-  }
-
-  public setDefaultStorageProvider(provider: StorageProvider): void {
-    this.defaultStorage = provider;
-    try {
-      localStorage.setItem(DEFAULT_STORAGE_KEY, provider);
-    } catch {
-      // ignore
-    }
-  }
-
-  public async encryptJson(data: unknown, passphrase = 'local-session'): Promise<EncryptedPayload> {
-    return encryptEnvelope(data, passphrase, 'yantra-vault');
-  }
-
-  public async decryptJson<T = unknown>(
-    payload: EncryptedPayload,
-    passphrase = 'local-session'
-  ): Promise<T> {
-    return decryptEnvelope<T>(payload, passphrase);
-  }
-
-  private launchOAuthUrl(authUrl: string): void {
-    if (isNativeCapacitor()) {
-      window.open(authUrl, '_system');
-      return;
-    }
-    window.location.assign(authUrl);
-  }
-
-  public async signIn(provider: AuthProvider): Promise<UserSession> {
-    if (provider === 'local' || provider === 'apple') {
-      const label = provider === 'apple' ? 'Apple / On-Device' : 'Local Device';
-      this.session = {
-        id: `${provider}_device`,
-        email: provider === 'apple' ? 'apple@icloud.local' : 'local@device',
-        name: label,
-        provider,
-        isAdmin: false,
-      };
-      this.setDefaultStorageProvider('local');
-      this.persistSession();
-      return this.session;
-    }
-
-    const native = isNativeCapacitor();
-    const redirectUri = native
-      ? this.config.apkBridgeRedirectUri || DEFAULT_APK_BRIDGE_URI
-      : this.config.redirectUri ||
-        (typeof window !== 'undefined' ? window.location.origin + window.location.pathname : '');
-
-    if (provider === 'google') {
-      if (!this.config.googleClientId) {
-        throw new Error(
-          'Google Client ID is not configured. Open Advanced OAuth Settings below to enter your Google Client ID.'
-        );
-      }
-      const scopes = [
-        'openid',
-        'email',
-        'profile',
-        'https://www.googleapis.com/auth/drive.file',
-      ].join(' ');
-      const state = native ? 'sutra_oauth_google_apk' : 'sutra_oauth_google';
-      const authUrl =
-        `https://accounts.google.com/o/oauth2/v2/auth` +
-        `?client_id=${encodeURIComponent(this.config.googleClientId)}` +
-        `&redirect_uri=${encodeURIComponent(redirectUri)}` +
-        `&response_type=token` +
-        `&scope=${encodeURIComponent(scopes)}` +
-        `&include_granted_scopes=true` +
-        `&prompt=select_account` +
-        `&state=${state}`;
-      this.launchOAuthUrl(authUrl);
-      return new Promise(() => {});
-    }
-
-    if (provider === 'microsoft') {
-      if (!this.config.microsoftClientId) {
-        throw new Error(
-          'Microsoft Client ID is not configured. Open Advanced OAuth Settings below to enter your Microsoft Client ID.'
-        );
-      }
-      const scopes = ['openid', 'profile', 'email', 'User.Read', 'Files.ReadWrite'].join(' ');
-      const state = native ? 'sutra_oauth_microsoft_apk' : 'sutra_oauth_microsoft';
-      const authUrl =
-        `https://login.microsoftonline.com/common/oauth2/v2.0/authorize` +
-        `?client_id=${encodeURIComponent(this.config.microsoftClientId)}` +
-        `&redirect_uri=${encodeURIComponent(redirectUri)}` +
-        `&response_type=token` +
-        `&scope=${encodeURIComponent(scopes)}` +
-        `&prompt=select_account` +
-        `&state=${state}`;
-      this.launchOAuthUrl(authUrl);
-      return new Promise(() => {});
-    }
-
-    throw new Error(`Unsupported auth provider: ${provider}`);
-  }
-
-  public signOut(): void {
-    this.session = null;
-    this.persistSession();
-  }
-}
