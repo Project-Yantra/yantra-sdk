@@ -7,6 +7,10 @@ export interface YantraAuthConfig {
   googleClientId?: string;
   microsoftClientId?: string;
   redirectUri?: string;
+  /** Live HTTPS PWA URL used as the OAuth redirect bridge when running inside a Capacitor APK */
+  apkBridgeRedirectUri?: string;
+  /** Custom URL scheme registered in AndroidManifest.xml (default: 'saar') */
+  apkCustomScheme?: string;
   adminEmails?: string[];
 }
 
@@ -15,6 +19,8 @@ type SessionWithPicture = UserSession & { picture?: string };
 const SESSION_STORAGE_KEY = 'sutra_auth_session_v2';
 const OAUTH_CONFIG_KEY = 'sutra_oauth_client_config_v2';
 const DEFAULT_STORAGE_KEY = 'sutra_default_storage_v2';
+const DEFAULT_APK_BRIDGE_URI = 'https://project-sutra.github.io/Ekam/';
+const DEFAULT_APK_SCHEME = 'saar';
 
 function readViteEnv(key: string): string {
   try {
@@ -48,10 +54,16 @@ export class YantraAuth {
       redirectUri:
         config.redirectUri ||
         (typeof window !== 'undefined' ? window.location.origin + window.location.pathname : ''),
+      apkBridgeRedirectUri:
+        config.apkBridgeRedirectUri ||
+        readViteEnv('VITE_APK_OAUTH_REDIRECT_URI') ||
+        DEFAULT_APK_BRIDGE_URI,
+      apkCustomScheme: config.apkCustomScheme || DEFAULT_APK_SCHEME,
       adminEmails: config.adminEmails || [],
     };
     this.restoreSession();
     this.handleOAuthHashCallback();
+    this.registerCapacitorDeepLinkListener();
   }
 
   private loadSavedOAuthConfig(): { googleClientId?: string; microsoftClientId?: string } {
@@ -123,15 +135,72 @@ export class YantraAuth {
     }
   }
 
+  private registerCapacitorDeepLinkListener(): void {
+    if (!isNativeCapacitor() || typeof window === 'undefined') return;
+    try {
+      const cap = (
+        window as unknown as {
+          Capacitor?: {
+            Plugins?: {
+              App?: {
+                addListener?: (
+                  event: string,
+                  cb: (data: { url?: string }) => void
+                ) => void;
+              };
+            };
+          };
+        }
+      ).Capacitor;
+
+      cap?.Plugins?.App?.addListener?.('appUrlOpen', (data) => {
+        if (data?.url && this.handleOAuthCallbackUrl(data.url)) {
+          window.location.reload();
+        }
+      });
+    } catch {
+      // ignore if App plugin is unavailable
+    }
+  }
+
+  /** Parse an OAuth callback URL (deep link or browser hash) and establish the session. */
+  public handleOAuthCallbackUrl(rawUrl: string): boolean {
+    const hashIdx = rawUrl.indexOf('#');
+    if (hashIdx === -1) return false;
+    const hash = rawUrl.slice(hashIdx + 1);
+    return this.processOAuthHash(hash, true);
+  }
+
   private handleOAuthHashCallback(): void {
     if (typeof window === 'undefined' || !window.location.hash) return;
     const hash = window.location.hash.replace(/^#/, '');
+
+    // If the live HTTPS PWA received an OAuth callback initiated by the Android APK,
+    // bounce the token hash directly back into the APK via its custom URL scheme.
+    const params = new URLSearchParams(hash);
+    const state = params.get('state') || '';
+    if (params.get('access_token') && state.endsWith('_apk') && !isNativeCapacitor()) {
+      const scheme = this.config.apkCustomScheme || DEFAULT_APK_SCHEME;
+      window.location.replace(`${scheme}://oauth/callback#${hash}`);
+      return;
+    }
+
+    if (this.processOAuthHash(hash, false)) {
+      try {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private processOAuthHash(hash: string, fromDeepLink: boolean): boolean {
     const params = new URLSearchParams(hash);
     const accessToken = params.get('access_token');
     const state = params.get('state') || '';
     const expiresIn = Number(params.get('expires_in') || '3600');
 
-    if (!accessToken || !state.startsWith('sutra_oauth_')) return;
+    if (!accessToken || !state.startsWith('sutra_oauth_')) return false;
 
     const provider: AuthProvider = state.includes('microsoft') ? 'microsoft' : 'google';
     const expiresAt = Date.now() + expiresIn * 1000;
@@ -148,13 +217,11 @@ export class YantraAuth {
     this.setDefaultStorageProvider(provider === 'google' ? 'google-drive' : 'onedrive');
     this.persistSession();
 
-    try {
-      window.history.replaceState(null, '', window.location.pathname + window.location.search);
-    } catch {
-      // ignore
-    }
-
     void this.hydrateProfile(provider, accessToken);
+    if (fromDeepLink) {
+      return true;
+    }
+    return true;
   }
 
   private async hydrateProfile(provider: AuthProvider, accessToken: string): Promise<void> {
@@ -259,7 +326,6 @@ export class YantraAuth {
 
   private launchOAuthUrl(authUrl: string): void {
     if (isNativeCapacitor()) {
-      // Open in system browser / Custom Tab on Android/iOS APK to avoid WebView OAuth blocks
       window.open(authUrl, '_system');
       return;
     }
@@ -281,9 +347,11 @@ export class YantraAuth {
       return this.session;
     }
 
-    const redirectUri =
-      this.config.redirectUri ||
-      (typeof window !== 'undefined' ? window.location.origin + window.location.pathname : '');
+    const native = isNativeCapacitor();
+    const redirectUri = native
+      ? this.config.apkBridgeRedirectUri || DEFAULT_APK_BRIDGE_URI
+      : this.config.redirectUri ||
+        (typeof window !== 'undefined' ? window.location.origin + window.location.pathname : '');
 
     if (provider === 'google') {
       if (!this.config.googleClientId) {
@@ -297,6 +365,7 @@ export class YantraAuth {
         'profile',
         'https://www.googleapis.com/auth/drive.file',
       ].join(' ');
+      const state = native ? 'sutra_oauth_google_apk' : 'sutra_oauth_google';
       const authUrl =
         `https://accounts.google.com/o/oauth2/v2/auth` +
         `?client_id=${encodeURIComponent(this.config.googleClientId)}` +
@@ -305,7 +374,7 @@ export class YantraAuth {
         `&scope=${encodeURIComponent(scopes)}` +
         `&include_granted_scopes=true` +
         `&prompt=select_account` +
-        `&state=sutra_oauth_google`;
+        `&state=${state}`;
       this.launchOAuthUrl(authUrl);
       return new Promise(() => {});
     }
@@ -317,6 +386,7 @@ export class YantraAuth {
         );
       }
       const scopes = ['openid', 'profile', 'email', 'User.Read', 'Files.ReadWrite'].join(' ');
+      const state = native ? 'sutra_oauth_microsoft_apk' : 'sutra_oauth_microsoft';
       const authUrl =
         `https://login.microsoftonline.com/common/oauth2/v2.0/authorize` +
         `?client_id=${encodeURIComponent(this.config.microsoftClientId)}` +
@@ -324,7 +394,7 @@ export class YantraAuth {
         `&response_type=token` +
         `&scope=${encodeURIComponent(scopes)}` +
         `&prompt=select_account` +
-        `&state=sutra_oauth_microsoft`;
+        `&state=${state}`;
       this.launchOAuthUrl(authUrl);
       return new Promise(() => {});
     }
