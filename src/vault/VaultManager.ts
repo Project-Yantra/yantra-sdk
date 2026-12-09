@@ -115,6 +115,17 @@ const STORAGE_LOCS_CACHE_KEY = 'sutra_storage_locations_v2';
 const VAULT_DESCS_CACHE_KEY = 'sutra_vault_descriptors_v2';
 const WORKSPACES_CACHE_KEY = 'sutra_workspaces_v2';
 const ACTIVE_WORKSPACE_KEY = 'sutra_active_workspace_id_v2';
+const DEFAULT_CLOUD_CACHE_FOLDER = 'saar_cache';
+const CLOUD_CACHE_FILENAME = 'workspaces.json';
+
+export interface CloudWorkspaceCachePayload {
+  version: string;
+  updatedAt: string;
+  activeWorkspaceId: string | null;
+  storageLocations: StorageLocationConfig[];
+  vaultDescriptors: KeyVaultDescriptor[];
+  workspaces: WorkspaceConfig[];
+}
 
 export class VaultManager {
   private catalog: GlobalModelCatalog | null = null;
@@ -124,12 +135,43 @@ export class VaultManager {
   private activeVaultUrl: string | null = null;
   private activeVaultId: string | null = null;
   private providerAuthMap = new Map<string, ProviderEndpointSpec>();
+  private useLocalCacheForCloud = true;
+  private memStorageLocations: StorageLocationConfig[] | null = null;
+  private memVaultDescriptors: KeyVaultDescriptor[] | null = null;
+  private memWorkspaces: WorkspaceConfig[] | null = null;
+  private memActiveWorkspaceId: string | null = null;
 
   constructor(
     private auth?: YantraAuth,
     private storage?: ByodStorage,
-    private registryUrl = 'https://project-yantra.github.io/yantra-kosh/catalog.json'
+    private registryUrl = 'https://project-yantra.github.io/yantra-kosh/catalog.json',
+    private cacheFolderName = DEFAULT_CLOUD_CACHE_FOLDER
   ) {}
+
+  public getCacheFolderName(): string {
+    return this.cacheFolderName;
+  }
+
+  public setCacheFolderName(folderName: string): void {
+    const clean = folderName.trim();
+    if (clean) this.cacheFolderName = clean;
+  }
+
+  public setUseLocalCacheForCloud(enabled: boolean): void {
+    this.useLocalCacheForCloud = enabled;
+  }
+
+  private getActiveCloudStorageProvider(): StorageProvider | null {
+    const provider = this.auth?.getSession()?.provider;
+    if (provider === 'google') return 'google-drive';
+    if (provider === 'microsoft') return 'onedrive';
+    return null;
+  }
+
+  private shouldUseLocalStorage(): boolean {
+    const cloud = this.getActiveCloudStorageProvider();
+    return !cloud || this.useLocalCacheForCloud;
+  }
 
   private requireStorage(): ByodStorage {
     if (!this.storage) {
@@ -248,13 +290,205 @@ export class VaultManager {
   public setActiveWorkspace(workspaceId: string): WorkspaceConfig | null {
     const match = this.listWorkspaces().find((w) => w.id === workspaceId) || null;
     if (match) {
-      localStorage.setItem(ACTIVE_WORKSPACE_KEY, match.id);
+      this.memActiveWorkspaceId = match.id;
+      if (this.shouldUseLocalStorage()) {
+        localStorage.setItem(ACTIVE_WORKSPACE_KEY, match.id);
+      }
       const storageLoc = this.listStorageLocations().find((s) => s.id === match.storageId);
       if (storageLoc && this.auth) {
         this.auth.setDefaultStorageProvider(storageLoc.provider);
       }
     }
     return match;
+  }
+
+  private writeMetadataCache(
+    storageLocations: StorageLocationConfig[],
+    vaultDescriptors: KeyVaultDescriptor[],
+    workspaces: WorkspaceConfig[],
+    activeWorkspaceId: string | null
+  ): void {
+    this.memStorageLocations = storageLocations;
+    this.memVaultDescriptors = vaultDescriptors;
+    this.memWorkspaces = workspaces;
+    this.memActiveWorkspaceId = activeWorkspaceId;
+
+    if (this.shouldUseLocalStorage()) {
+      try {
+        localStorage.setItem(STORAGE_LOCS_CACHE_KEY, JSON.stringify(storageLocations));
+        localStorage.setItem(VAULT_DESCS_CACHE_KEY, JSON.stringify(vaultDescriptors));
+        localStorage.setItem(WORKSPACES_CACHE_KEY, JSON.stringify(workspaces));
+        if (activeWorkspaceId) {
+          localStorage.setItem(ACTIVE_WORKSPACE_KEY, activeWorkspaceId);
+        } else {
+          localStorage.removeItem(ACTIVE_WORKSPACE_KEY);
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }
+
+  /**
+   * Ensure the root cloud cache folder (default: saar_cache) exists on the signed-in cloud drive,
+   * read workspaces.json, merge with any existing local cache (Phase 1 migration), and write back.
+   */
+  public async syncWorkspacesWithCloud(): Promise<{
+    workspaces: WorkspaceConfig[];
+    synced: boolean;
+    provider?: StorageProvider;
+  }> {
+    const cloudProvider = this.getActiveCloudStorageProvider();
+    if (!cloudProvider || !this.storage) {
+      return { workspaces: this.listWorkspaces(), synced: false };
+    }
+
+    await this.storage.ensureRootCloudFolder(this.cacheFolderName, cloudProvider);
+    const remote = await this.storage.readJsonFromRootFolder<CloudWorkspaceCachePayload>(
+      this.cacheFolderName,
+      CLOUD_CACHE_FILENAME,
+      cloudProvider
+    );
+
+    const localLocs = this.shouldUseLocalStorage() ? this.listStorageLocations() : this.memStorageLocations || [];
+    const localDescs = this.shouldUseLocalStorage() ? this.listVaultDescriptors() : this.memVaultDescriptors || [];
+    const localWs = this.shouldUseLocalStorage() ? this.listWorkspaces() : this.memWorkspaces || [];
+    const localActiveId = this.shouldUseLocalStorage()
+      ? localStorage.getItem(ACTIVE_WORKSPACE_KEY)
+      : this.memActiveWorkspaceId;
+
+    const remoteLocs = Array.isArray(remote?.storageLocations) ? remote.storageLocations : [];
+    const remoteDescs = Array.isArray(remote?.vaultDescriptors) ? remote.vaultDescriptors : [];
+    const remoteWs = Array.isArray(remote?.workspaces) ? remote.workspaces : [];
+
+    // 1. Merge & deduplicate storage locations (by id AND by provider+folderId/folderName)
+    const locById = new Map<string, StorageLocationConfig>();
+    const locKeyToId = new Map<string, string>();
+    const locIdRemap = new Map<string, string>();
+
+    const addLoc = (loc: StorageLocationConfig) => {
+      const folderKey = loc.folderId
+        ? `${loc.provider}::id::${loc.folderId}`
+        : `${loc.provider}::name::${(loc.folderName || '').trim().toLowerCase()}`;
+      const existingIdByKey = locKeyToId.get(folderKey);
+      if (existingIdByKey && existingIdByKey !== loc.id) {
+        locIdRemap.set(loc.id, existingIdByKey);
+        const existing = locById.get(existingIdByKey);
+        if (existing && !existing.folderId && loc.folderId) {
+          locById.set(existingIdByKey, { ...existing, folderId: loc.folderId });
+        }
+        return;
+      }
+      if (!locById.has(loc.id)) {
+        locById.set(loc.id, loc);
+        locKeyToId.set(folderKey, loc.id);
+      } else {
+        const existing = locById.get(loc.id)!;
+        if (!existing.folderId && loc.folderId) {
+          locById.set(loc.id, { ...existing, folderId: loc.folderId });
+        }
+      }
+    };
+
+    remoteLocs.forEach(addLoc);
+    localLocs.forEach(addLoc);
+
+    // 2. Merge & deduplicate vault descriptors
+    const descById = new Map<string, KeyVaultDescriptor>();
+    [...remoteDescs, ...localDescs].forEach((d) => {
+      if (d?.id && !descById.has(d.id)) descById.set(d.id, d);
+    });
+
+    // 3. Merge & deduplicate workspaces (by id AND by storageId + lowercase name)
+    const wsById = new Map<string, WorkspaceConfig>();
+    const wsKeyToId = new Map<string, string>();
+
+    const addWs = (ws: WorkspaceConfig) => {
+      if (!ws?.id) return;
+      const mappedStorageId = locIdRemap.get(ws.storageId) || ws.storageId;
+      const normalized: WorkspaceConfig = { ...ws, storageId: mappedStorageId };
+      const semanticKey = `${mappedStorageId}::${(ws.name || '').trim().toLowerCase()}`;
+
+      const existingIdBySemantic = wsKeyToId.get(semanticKey);
+      const targetId = wsById.has(normalized.id) ? normalized.id : existingIdBySemantic;
+
+      if (targetId) {
+        const existing = wsById.get(targetId)!;
+        const incomingTime = Date.parse(normalized.updatedAt || '') || 0;
+        const existingTime = Date.parse(existing.updatedAt || '') || 0;
+        if (incomingTime > existingTime) {
+          wsById.set(targetId, { ...normalized, id: targetId });
+        }
+      } else {
+        wsById.set(normalized.id, normalized);
+        wsKeyToId.set(semanticKey, normalized.id);
+      }
+    };
+
+    remoteWs.forEach(addWs);
+    localWs.forEach(addWs);
+
+    const mergedLocs = Array.from(locById.values());
+    const mergedDescs = Array.from(descById.values());
+    const mergedWs = Array.from(wsById.values());
+    const mergedActiveId =
+      (remote?.activeWorkspaceId && wsById.has(remote.activeWorkspaceId)
+        ? remote.activeWorkspaceId
+        : null) ||
+      (localActiveId && wsById.has(localActiveId) ? localActiveId : null) ||
+      mergedWs[0]?.id ||
+      null;
+
+    this.writeMetadataCache(mergedLocs, mergedDescs, mergedWs, mergedActiveId);
+
+    const payload: CloudWorkspaceCachePayload = {
+      version: '1.0',
+      updatedAt: new Date().toISOString(),
+      activeWorkspaceId: mergedActiveId,
+      storageLocations: mergedLocs,
+      vaultDescriptors: mergedDescs,
+      workspaces: mergedWs,
+    };
+
+    try {
+      await this.storage.writeJsonToRootFolder(
+        this.cacheFolderName,
+        CLOUD_CACHE_FILENAME,
+        payload,
+        cloudProvider
+      );
+    } catch {
+      // keep merged state even if cloud write fails transiently
+    }
+
+    return { workspaces: mergedWs, synced: true, provider: cloudProvider };
+  }
+
+  /** Push the current workspace & storage location metadata to saar_cache/workspaces.json. */
+  public async pushWorkspacesToCloud(): Promise<boolean> {
+    const cloudProvider = this.getActiveCloudStorageProvider();
+    if (!cloudProvider || !this.storage) return false;
+
+    const payload: CloudWorkspaceCachePayload = {
+      version: '1.0',
+      updatedAt: new Date().toISOString(),
+      activeWorkspaceId: this.getActiveWorkspace()?.id || null,
+      storageLocations: this.listStorageLocations(),
+      vaultDescriptors: this.listVaultDescriptors(),
+      workspaces: this.listWorkspaces(),
+    };
+
+    try {
+      await this.storage.writeJsonToRootFolder(
+        this.cacheFolderName,
+        CLOUD_CACHE_FILENAME,
+        payload,
+        cloudProvider
+      );
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   public getActiveVaultId(): string | null {
@@ -681,6 +915,9 @@ export class VaultManager {
         suggestedFileName: resolvedFileName,
       }
     );
+    if (saved.folderId && loc && !loc.folderId) {
+      this.saveStorageLocationConfig({ ...loc, folderId: saved.folderId });
+    }
     if (saved.shareUrl) this.activeVaultUrl = saved.shareUrl;
     return saved.shareUrl;
   }
