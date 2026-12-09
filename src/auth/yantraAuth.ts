@@ -218,8 +218,8 @@ export class YantraAuth {
       if (!cap) return;
 
       const onIncomingUrl = (url?: string) => {
-        if (url && this.handleOAuthCallbackUrl(url)) {
-          window.dispatchEvent(new CustomEvent('yantra:auth-updated', { detail: this.session }));
+        if (url) {
+          this.handleOAuthCallbackUrl(url);
         }
       };
 
@@ -249,15 +249,16 @@ export class YantraAuth {
     }
   }
 
-  /** Parse an OAuth callback URL (deep link or browser hash) and establish the session. */
+  /** Parse an OAuth callback URL (deep link or browser hash/query) and establish the session. */
   public handleOAuthCallbackUrl(rawUrl: string): boolean {
+    const queryIdx = rawUrl.indexOf('?');
+    if (queryIdx !== -1) {
+      const afterQuery = rawUrl.slice(queryIdx + 1).split('#')[0];
+      if (this.processOAuthHash(afterQuery)) return true;
+    }
     const hashIdx = rawUrl.indexOf('#');
     if (hashIdx !== -1) {
       if (this.processOAuthHash(rawUrl.slice(hashIdx + 1))) return true;
-    }
-    const queryIdx = rawUrl.indexOf('?');
-    if (queryIdx !== -1) {
-      if (this.processOAuthHash(rawUrl.slice(queryIdx + 1))) return true;
     }
     return false;
   }
@@ -267,12 +268,13 @@ export class YantraAuth {
     const hash = window.location.hash.replace(/^#/, '');
 
     // If the live HTTPS PWA received an OAuth callback initiated by the Android APK,
-    // render a one-tap return button and trigger the custom-scheme redirect back into the APK.
+    // render a one-tap return button and trigger the custom-scheme redirect back into the APK
+    // using query parameters (?...) so Android Intent URIs preserve the token reliably.
     const params = new URLSearchParams(hash);
     const state = params.get('state') || '';
     if (params.get('access_token') && state.endsWith('_apk') && !isNativeCapacitor()) {
       const scheme = this.config.apkCustomScheme || DEFAULT_APK_SCHEME;
-      const deepLink = `${scheme}://oauth/callback#${hash}`;
+      const deepLink = `${scheme}://oauth/callback?${hash}`;
       mountApkReturnOverlay(deepLink);
       window.location.href = deepLink;
       return;
@@ -294,6 +296,14 @@ export class YantraAuth {
     const expiresIn = Number(params.get('expires_in') || '3600');
 
     if (!accessToken || !state.startsWith('sutra_oauth_')) return false;
+
+    // Deduplicate when appUrlOpen and getLaunchUrl both deliver the same OAuth callback
+    if (this.session?.accessToken === accessToken) {
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('yantra:auth-updated', { detail: this.session }));
+      }
+      return true;
+    }
 
     const provider: AuthProvider = state.includes('microsoft') ? 'microsoft' : 'google';
     const expiresAt = Date.now() + expiresIn * 1000;
