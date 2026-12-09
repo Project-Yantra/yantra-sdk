@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { YantraAuth } from '../auth/yantraAuth.js';
 import { VaultManager } from '../vault/VaultManager.js';
 import { StorageProvider, WorkspaceConfig } from '../types.js';
@@ -69,6 +69,17 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
 
+  // Refresh profile/avatar when hydrateProfile completes after APK deep-link login
+  const [, setAuthTick] = useState(0);
+  useEffect(() => {
+    const onAuthUpdated = () => setAuthTick((t) => t + 1);
+    window.addEventListener('yantra:auth-updated', onAuthUpdated);
+    return () => window.removeEventListener('yantra:auth-updated', onAuthUpdated);
+  }, []);
+
+  // Cloud workspace cache sync state (saar_cache/workspaces.json)
+  const [syncingCache, setSyncingCache] = useState(false);
+
   // Corner DP state (Google picture or Microsoft Graph photo)
   const [avatarUrl, setAvatarUrl] = useState<string | null>(session?.picture || null);
 
@@ -118,19 +129,32 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
     void vaultManager.fetchGlobalCatalog(true).catch(() => {});
   }, [vaultManager]);
 
-  // Reconcile cached Google Drive workspaces against live Drive folders/files on load
-  useEffect(() => {
-    const token = auth.getSession()?.accessToken;
-    if (!token || auth.getSession()?.provider !== 'google') return;
+  // 1) Sync workspaces with cloud root cache (saar_cache/workspaces.json)
+  // 2) Reconcile Google Drive workspaces against live Drive folders and push back if pruned
+  const syncAndReconcile = useCallback(async () => {
+    const currentSession = auth.getSession();
+    const token = currentSession?.accessToken;
+    const isCloud =
+      currentSession?.provider === 'google' || currentSession?.provider === 'microsoft';
+    if (!token || !isCloud) return;
 
-    const reconcile = async () => {
-      const currentList = vaultManager.listWorkspaces();
-      if (currentList.length === 0) return;
+    setSyncingCache(true);
+    try {
+      await vaultManager.syncWorkspacesWithCloud();
+      const syncedList = vaultManager.listWorkspaces();
+      setWorkspaces(syncedList);
+      setSelectedWsId((prev) =>
+        prev && syncedList.some((w) => w.id === prev)
+          ? prev
+          : vaultManager.getActiveWorkspace()?.id || syncedList[0]?.id || ''
+      );
+
+      if (currentSession.provider !== 'google' || syncedList.length === 0) return;
 
       const locs = vaultManager.listStorageLocations();
       let changed = false;
 
-      for (const ws of currentList) {
+      for (const ws of syncedList) {
         const loc = locs.find((s) => s.id === ws.storageId);
         if (!loc || loc.provider !== 'google-drive') continue;
 
@@ -152,7 +176,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
             }
           } else if (loc.folderName) {
             const q = encodeURIComponent(
-              `trashed = false and mimeType = 'application/vnd.google-apps.folder' and name = '${loc.folderName.replace(/'/g, "\\'")}'`
+              `trashed = false and mimeType = 'application/vnd.google-apps.folder' and name = '${loc.folderName.replace(/'/g, "\'")}'`
             );
             const res = await fetch(
               `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)&pageSize=1`,
@@ -172,14 +196,21 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
       }
 
       if (changed) {
+        await vaultManager.pushWorkspacesToCloud();
         const refreshed = vaultManager.listWorkspaces();
         setWorkspaces(refreshed);
         setSelectedWsId(refreshed[0]?.id || '');
       }
-    };
-
-    void reconcile();
+    } catch {
+      // ignore transient network errors
+    } finally {
+      setSyncingCache(false);
+    }
   }, [auth, vaultManager]);
+
+  useEffect(() => {
+    void syncAndReconcile();
+  }, [syncAndReconcile]);
 
   const loadDriveFolders = async (parentId: string) => {
     const token = auth.getSession()?.accessToken;
@@ -355,6 +386,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
       });
       vaultManager.createNewOwnerVault(passphrase.trim(), ws.vaultId);
       await vaultManager.saveOwnerVault(storageProvider, 'my-key-vault', cleanFolder);
+      await vaultManager.pushWorkspacesToCloud();
       setWorkspaces(vaultManager.listWorkspaces());
       setSelectedWsId(ws.id);
       onWorkspaceReady(ws);
@@ -554,11 +586,36 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
             </label>
           )}
 
-          {workspaces.length === 1 && activeWs && (
-            <div style={{ fontSize: 14, color: '#5C4033' }}>
-              Workspace: <strong>{activeWs.name}</strong>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+            <div style={{ fontSize: 13.5, color: '#5C4033' }}>
+              {syncingCache ? (
+                <span>Syncing workspaces from {vaultManager.getCacheFolderName()}...</span>
+              ) : workspaces.length === 1 && activeWs ? (
+                (() => {
+                  const loc = vaultManager.listStorageLocations().find((s) => s.id === activeWs.storageId);
+                  return (
+                    <span>
+                      Workspace: <strong>{activeWs.name}</strong>
+                      {loc ? ` (${loc.provider} / ${loc.folderName})` : ''}
+                    </span>
+                  );
+                })()
+              ) : workspaces.length === 0 ? (
+                <span>No saved workspaces found yet.</span>
+              ) : null}
             </div>
-          )}
+            {(session?.provider === 'google' || session?.provider === 'microsoft') && (
+              <button
+                type="button"
+                style={{ ...btnStyle, padding: '4px 9px', fontSize: 12 }}
+                disabled={syncingCache || busy}
+                onClick={() => void syncAndReconcile()}
+                title={`Refresh workspaces from ${vaultManager.getCacheFolderName()}`}
+              >
+                {syncingCache ? 'Syncing…' : '↻ Sync'}
+              </button>
+            )}
+          </div>
 
           <input
             type="password"
