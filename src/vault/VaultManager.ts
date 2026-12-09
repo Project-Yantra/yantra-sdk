@@ -818,31 +818,50 @@ export class VaultManager {
   }
 
   public getEnabledModelsForStage(
-    capability?: 'chat' | 'audio' | 'transcription' | 'vision' | 'reasoning'
+    capability?: 'chat' | 'audio' | 'transcription' | 'vision' | 'reasoning' | 'translation'
   ): Array<{ labId: string; labName: string; model: ModelSpec }> {
     const overrides = this.getModelOverrides();
     const disabled = new Set(overrides.disabledModelIds);
     const results: Array<{ labId: string; labName: string; model: ModelSpec }> = [];
+    const seenIds = new Set<string>();
+
+    const matchesCap = (caps: string[]): boolean => {
+      if (!capability) return true;
+      if (capability === 'translation') {
+        return caps.includes('translation') || caps.includes('chat') || caps.includes('reasoning');
+      }
+      return caps.includes(capability);
+    };
 
     if (!this.catalog) {
       void this.fetchGlobalCatalog().catch(() => {});
     } else {
       for (const lab of this.catalog.labs) {
-        const hasKey = this.activeVault ? Boolean(this.activeVault.labKeys[lab.id]?.apiKey) : true;
+        const hasKey = this.activeVault ? Boolean(this.getProviderKey(lab.id)) : true;
         if (!hasKey && lab.protocol !== 'local') continue;
 
         for (const model of lab.models) {
-          if (!model.enabled || disabled.has(model.id)) continue;
-          if (capability && !model.capabilities.includes(capability)) continue;
+          if (!model.enabled || disabled.has(model.id) || seenIds.has(model.id)) continue;
+          if (!matchesCap(model.capabilities as string[])) continue;
+          seenIds.add(model.id);
           results.push({ labId: lab.id, labName: lab.name, model });
         }
       }
     }
 
     for (const custom of overrides.customModels) {
-      if (!custom.model.enabled || disabled.has(custom.model.id)) continue;
-      if (capability && !custom.model.capabilities.includes(capability)) continue;
+      if (!custom.model.enabled || disabled.has(custom.model.id) || seenIds.has(custom.model.id)) continue;
+      if (!matchesCap(custom.model.capabilities as string[])) continue;
+      seenIds.add(custom.model.id);
       results.push({ labId: custom.labId, labName: custom.labName, model: custom.model });
+    }
+
+    if (capability === 'translation') {
+      results.sort((a, b) => {
+        const aDed = (a.model.capabilities as string[]).includes('translation') ? 0 : 1;
+        const bDed = (b.model.capabilities as string[]).includes('translation') ? 0 : 1;
+        return aDed - bDed;
+      });
     }
 
     return results;
@@ -892,9 +911,24 @@ export class VaultManager {
     return results;
   }
 
+  private resolveModelIdAlias(modelId: string): string {
+    const map: Record<string, string> = {
+      'subq-savant': 'subq-savant-1.4',
+      'subq-snap-1.2': 'subq-snap-1.3',
+      'gemini-4-argon': 'gemini-4-carbon',
+      saaras: 'saaras:v4',
+      saarika: 'saaras:v4',
+    };
+    return map[(modelId || '').trim().toLowerCase()] || modelId;
+  }
+
   public getModel(modelId: string): RegistryModel | undefined {
     if (!modelId) return undefined;
-    return this.listAllModels().find((m) => m.id === modelId);
+    const all = this.listAllModels();
+    const direct = all.find((m) => m.id === modelId);
+    if (direct) return direct;
+    const aliased = this.resolveModelIdAlias(modelId);
+    return all.find((m) => m.id === aliased);
   }
 
   public getFunctionModels(_appId?: string, stageId?: string): RegistryModel[] {
@@ -906,7 +940,7 @@ export class VaultManager {
       ? 'shruti'
       : normalized.includes('smaran') || normalized.includes('02')
       ? 'smaran'
-      : normalized.includes('mannan') || normalized.includes('03')
+      : normalized.includes('mannan') || normalized.includes('manan') || normalized.includes('03')
       ? 'mannan'
       : normalized.includes('manthan')
       ? 'manthan'
@@ -914,7 +948,21 @@ export class VaultManager {
       ? 'translation'
       : '';
 
-    const assignedModelId = stageKey ? this.activeVault?.stageAssignments?.[stageKey]?.modelId : '';
+    const sa = this.activeVault?.stageAssignments || {};
+    const rawAssignedId =
+      stageKey === 'mannan'
+        ? sa.mannan?.modelId || sa['03_mannan']?.modelId || sa.manan?.modelId || sa.manthan?.modelId || ''
+        : stageKey === 'manthan'
+        ? sa.manthan?.modelId || sa.mannan?.modelId || sa['03_mannan']?.modelId || ''
+        : stageKey === 'shruti'
+        ? sa.shruti?.modelId || sa['01_shruti']?.modelId || ''
+        : stageKey === 'smaran'
+        ? sa.smaran?.modelId || sa['02_smaran']?.modelId || ''
+        : stageKey === 'translation'
+        ? sa.translation?.modelId || sa['04_translation']?.modelId || ''
+        : '';
+    const assignedModelId = rawAssignedId ? this.resolveModelIdAlias(rawAssignedId) : '';
+
     const keyFiltered = this.activeVault
       ? all.filter((m) => m.protocol === 'local' || Boolean(this.getProviderKey(m.labId || m.provider)))
       : all;
@@ -939,12 +987,15 @@ export class VaultManager {
       );
     }
 
-    const list = filtered.length > 0 ? filtered : pool;
+    const list = [...(filtered.length > 0 ? filtered : pool)];
     if (assignedModelId) {
-      const idx = list.findIndex((m) => m.id === assignedModelId);
+      const idx = list.findIndex((m) => m.id === assignedModelId || m.id === rawAssignedId);
       if (idx > 0) {
         const [preferred] = list.splice(idx, 1);
         list.unshift(preferred);
+      } else if (idx === -1) {
+        const fallbackMatch = all.find((m) => m.id === assignedModelId || m.id === rawAssignedId);
+        if (fallbackMatch) list.unshift(fallbackMatch);
       }
     }
     return list;
@@ -955,13 +1006,26 @@ export class VaultManager {
     const direct = this.activeVault.labKeys[providerId]?.apiKey;
     if (direct) return direct;
 
-    const normalized = providerId.toLowerCase();
+    const aliasCanon = (id: string): string => {
+      const lower = id.toLowerCase().trim();
+      if (lower === 'gemini' || lower === 'google-ai' || lower === 'google-gemini') return 'google';
+      if (lower === 'sarvam-ai') return 'sarvam';
+      if (lower === 'subq-ai') return 'subq';
+      if (lower === 'z.ai' || lower === 'zhipu') return 'zai';
+      return lower;
+    };
+
+    const normalized = aliasCanon(providerId);
     for (const [labId, entry] of Object.entries(this.activeVault.labKeys)) {
+      if (!entry?.apiKey) continue;
+      const canonLab = aliasCanon(labId);
       if (
-        labId.toLowerCase().includes(normalized) ||
+        canonLab === normalized ||
+        (normalized.length >= 3 && canonLab.includes(normalized)) ||
+        (canonLab.length >= 3 && normalized.includes(canonLab)) ||
         entry.customProtocol?.toLowerCase().includes(normalized)
       ) {
-        if (entry.apiKey) return entry.apiKey;
+        return entry.apiKey;
       }
     }
     return '';
