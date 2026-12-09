@@ -83,6 +83,66 @@ const FALLBACK_PROVIDER_ENDPOINTS: Record<string, ProviderEndpointSpec> = {
     authHeader: 'x-api-key',
     authPrefix: '',
   },
+  groq: {
+    baseUrl: 'https://api.groq.com/openai/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  zai: {
+    baseUrl: 'https://api.z.ai/api/paas/v4',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  deepseek: {
+    baseUrl: 'https://api.deepseek.com/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  alibaba: {
+    baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  mistral: {
+    baseUrl: 'https://api.mistral.ai/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  moonshot: {
+    baseUrl: 'https://api.moonshot.ai/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  minimax: {
+    baseUrl: 'https://api.minimax.io/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  xai: {
+    baseUrl: 'https://api.x.ai/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  liquid: {
+    baseUrl: 'https://api.liquid.ai/openai/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
+  voyage: {
+    baseUrl: 'https://api.voyageai.com/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
 };
 
 async function blobToBase64(blob: Blob): Promise<string> {
@@ -96,8 +156,47 @@ async function blobToBase64(blob: Blob): Promise<string> {
   return btoa(bin);
 }
 
+const MODEL_ID_ALIASES: Record<string, string> = {
+  'subq-savant': 'subq-savant-1.4',
+  'subq-snap-1.2': 'subq-snap-1.3',
+  'gemini-4-argon': 'gemini-4-carbon',
+  saaras: 'saaras:v4',
+  saarika: 'saaras:v4',
+};
+
+const MAYURA_SUPPORTED_LANGS = new Set([
+  'bn-IN', 'en-IN', 'gu-IN', 'hi-IN', 'kn-IN', 'ml-IN',
+  'mr-IN', 'od-IN', 'pa-IN', 'ta-IN', 'te-IN',
+]);
+
+function normalizeModelAlias(modelId: string): string {
+  const trimmed = (modelId || '').trim();
+  return MODEL_ID_ALIASES[trimmed.toLowerCase()] || trimmed;
+}
+
 function isGeminiProtocol(protocol: string): boolean {
   return protocol === 'gemini' || protocol === 'google-gemini';
+}
+
+function shouldOmitTemperature(labId: string, modelId: string): boolean {
+  const lab = labId.toLowerCase();
+  const id = modelId.toLowerCase();
+  if (lab === 'subq' || id.startsWith('subq-savant')) return true;
+  if (id.startsWith('gemini-4')) return true;
+  return false;
+}
+
+function detectIndicLanguageCode(text: string): string {
+  if (/[ऀ-ॿ]/.test(text)) return 'hi-IN';
+  if (/[ঀ-৿]/.test(text)) return 'bn-IN';
+  if (/[਀-੿]/.test(text)) return 'pa-IN';
+  if (/[઀-૿]/.test(text)) return 'gu-IN';
+  if (/[଀-୿]/.test(text)) return 'od-IN';
+  if (/[஀-௿]/.test(text)) return 'ta-IN';
+  if (/[ఀ-౿]/.test(text)) return 'te-IN';
+  if (/[ಀ-೿]/.test(text)) return 'kn-IN';
+  if (/[ഀ-ൿ]/.test(text)) return 'ml-IN';
+  return 'en-IN';
 }
 
 function extractApiError(json: unknown, fallback: string): string {
@@ -172,7 +271,10 @@ export class YantraModelAPI {
     apiKey: string;
     authSpec?: { authHeader: string; authPrefix: string };
   } {
-    const model = this.registry.getModel(modelCatalogId);
+    const normalizedCatalogId = normalizeModelAlias(modelCatalogId);
+    const model =
+      this.registry.getModel(modelCatalogId) ||
+      this.registry.getModel(normalizedCatalogId);
     if (!model) {
       throw new Error(`Model "${modelCatalogId}" not found in Yantra Registry.`);
     }
@@ -214,7 +316,7 @@ export class YantraModelAPI {
       throw new Error(`No API endpoint mapped for provider "${labId}".`);
     }
 
-    const modelId = (model as unknown as { modelId?: string }).modelId || model.id;
+    const modelId = normalizeModelAlias((model as unknown as { modelId?: string }).modelId || model.id);
     const authSpec =
       this.registry.getProviderAuthConfig?.(labId) ||
       this.registry.getProviderAuthConfig?.(model.provider) ||
@@ -442,10 +544,15 @@ export class YantraModelAPI {
           body: JSON.stringify({
             systemInstruction: req.systemPrompt ? { parts: [{ text: req.systemPrompt }] } : undefined,
             contents: [{ role: 'user', parts: [{ text: req.userPrompt }] }],
-            generationConfig: {
-              temperature: req.temperature ?? guardrails?.temperature ?? 0.4,
-              maxOutputTokens: req.maxTokens ?? guardrails?.maxTokens,
-            },
+            ...( (() => {
+              const cfg: Record<string, unknown> = {};
+              if (!shouldOmitTemperature(labId, modelId)) {
+                cfg.temperature = req.temperature ?? guardrails?.temperature ?? 0.4;
+              }
+              const maxOut = req.maxTokens ?? guardrails?.maxTokens;
+              if (maxOut) cfg.maxOutputTokens = maxOut;
+              return Object.keys(cfg).length > 0 ? { generationConfig: cfg } : {};
+            })() ),
           }),
         }
       );
@@ -481,8 +588,10 @@ export class YantraModelAPI {
     const body: Record<string, unknown> = {
       model: modelId,
       messages,
-      temperature: req.temperature ?? guardrails?.temperature ?? 0.4,
     };
+    if (!shouldOmitTemperature(labId, modelId)) {
+      body.temperature = req.temperature ?? guardrails?.temperature ?? 0.4;
+    }
     if (req.maxTokens ?? guardrails?.maxTokens) {
       body.max_tokens = req.maxTokens ?? guardrails?.maxTokens;
     }
@@ -518,14 +627,28 @@ export class YantraModelAPI {
 
     if (protocol === 'sarvam' && (modelId.toLowerCase().includes('translate') || modelId.toLowerCase().includes('mayura'))) {
       const isSarvamTranslate = modelId.toLowerCase().includes('sarvam-translate');
-      const maxChars = isSarvamTranslate ? 1900 : 950;
-      const chunks = chunkTextForTranslate(req.text, maxChars);
-      const sourceLang =
+      let effectiveModel = modelId;
+      let sourceLang =
         req.sourceLanguage && req.sourceLanguage !== 'auto'
           ? req.sourceLanguage
           : isSarvamTranslate
-          ? 'en-IN'
+          ? detectIndicLanguageCode(req.text)
           : 'auto';
+
+      // sarvam-translate:v1 rejects source === target and rejects 'auto';
+      // if auto-detected source matches target (e.g. Romanized Hinglish -> en-IN),
+      // delegate to mayura:v1 with source 'auto' when target is supported by Mayura.
+      if (isSarvamTranslate && sourceLang === req.targetLanguage) {
+        if (MAYURA_SUPPORTED_LANGS.has(req.targetLanguage)) {
+          effectiveModel = 'mayura:v1';
+          sourceLang = 'auto';
+        } else {
+          sourceLang = req.targetLanguage === 'en-IN' ? 'hi-IN' : 'en-IN';
+        }
+      }
+
+      const maxChars = effectiveModel.toLowerCase().includes('sarvam-translate') ? 1900 : 950;
+      const chunks = chunkTextForTranslate(req.text, maxChars);
 
       const translatedParts: string[] = [];
       for (const chunk of chunks) {
@@ -539,7 +662,7 @@ export class YantraModelAPI {
             input: chunk,
             source_language_code: sourceLang,
             target_language_code: req.targetLanguage,
-            model: modelId,
+            model: effectiveModel,
           }),
         });
         const json = await res.json();
