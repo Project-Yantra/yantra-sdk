@@ -56,7 +56,13 @@ export class ByodStorage {
     data: string | Blob | ArrayBuffer,
     format: ExportFormat,
     options: ExtendedOpenSaveOptions
-  ): Promise<{ fileName: string; fileId?: string; shareUrl?: string; provider: StorageProvider }> {
+  ): Promise<{
+    fileName: string;
+    fileId?: string;
+    folderId?: string;
+    shareUrl?: string;
+    provider: StorageProvider;
+  }> {
     const provider = options.preferredProvider || this.auth.getDefaultStorageProvider();
     const baseName = options.suggestedFileName || `export-${Date.now()}`;
     const fileName = baseName.endsWith(`.${format}`) ? baseName : `${baseName}.${format}`;
@@ -71,6 +77,144 @@ export class ByodStorage {
     }
 
     return this.saveToLocalDevice(data, fileName, mimeType);
+  }
+
+  /** Ensure a single pre-designated folder exists directly under the cloud drive root. */
+  public async ensureRootCloudFolder(
+    folderName: string,
+    provider?: StorageProvider
+  ): Promise<string | undefined> {
+    const resolvedProvider = provider || this.auth.getDefaultStorageProvider();
+    const cleanName = folderName.trim();
+    if (!cleanName || resolvedProvider === 'local') return undefined;
+
+    if (resolvedProvider === 'google-drive') {
+      const token = this.auth.getCloudAccessToken('google-drive');
+      if (!token) return undefined;
+      return this.ensureGoogleDriveFolder(token, cleanName, true);
+    }
+
+    if (resolvedProvider === 'onedrive') {
+      const token = this.auth.getCloudAccessToken('onedrive');
+      if (!token) return undefined;
+      return this.ensureOneDriveRootFolder(token, cleanName);
+    }
+
+    return undefined;
+  }
+
+  /** Read a JSON file from a root cloud folder; returns null cleanly if not found. */
+  public async readJsonFromRootFolder<T = unknown>(
+    folderName: string,
+    fileName: string,
+    provider?: StorageProvider
+  ): Promise<T | null> {
+    const resolvedProvider = provider || this.auth.getDefaultStorageProvider();
+    const cleanFolder = folderName.trim();
+    const cleanFile = fileName.trim();
+    if (!cleanFolder || !cleanFile || resolvedProvider === 'local') return null;
+
+    if (resolvedProvider === 'google-drive') {
+      const token = this.auth.getCloudAccessToken('google-drive');
+      if (!token) return null;
+
+      const folderId = await this.ensureGoogleDriveFolder(token, cleanFolder, true);
+      if (!folderId) return null;
+
+      const q = encodeURIComponent(
+        `trashed = false and '${folderId}' in parents and name = '${cleanFile.replace(/'/g, "\\'")}'`
+      );
+      const listRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime%20desc&fields=files(id,name)&pageSize=1`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!listRes.ok) return null;
+      const listData = (await listRes.json()) as { files?: Array<{ id: string; name: string }> };
+      const file = listData.files?.[0];
+      if (!file?.id) return null;
+
+      const fileRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${file.id}?alt=media`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!fileRes.ok) return null;
+      const text = await fileRes.text();
+      return text.trim() ? (JSON.parse(text) as T) : null;
+    }
+
+    if (resolvedProvider === 'onedrive') {
+      const token = this.auth.getCloudAccessToken('onedrive');
+      if (!token) return null;
+
+      await this.ensureOneDriveRootFolder(token, cleanFolder);
+      const res = await fetch(
+        `https://graph.microsoft.com/v1.0/me/drive/root:/${encodeURIComponent(cleanFolder)}/${encodeURIComponent(cleanFile)}:/content`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (res.status === 404 || !res.ok) return null;
+      const text = await res.text();
+      return text.trim() ? (JSON.parse(text) as T) : null;
+    }
+
+    return null;
+  }
+
+  /** Upsert a JSON file inside a root cloud folder (e.g., saar_cache/workspaces.json). */
+  public async writeJsonToRootFolder(
+    folderName: string,
+    fileName: string,
+    data: unknown,
+    provider?: StorageProvider
+  ): Promise<{
+    fileName: string;
+    fileId?: string;
+    folderId?: string;
+    provider: StorageProvider;
+  }> {
+    const resolvedProvider = provider || this.auth.getDefaultStorageProvider();
+    const cleanFolder = folderName.trim();
+    const cleanFile = fileName.trim();
+    const payload = JSON.stringify(data, null, 2);
+
+    if (resolvedProvider === 'google-drive') {
+      const token = this.auth.getCloudAccessToken('google-drive');
+      if (!token) throw new Error('Sign in with Google first to sync to Google Drive.');
+      const folderId = await this.ensureGoogleDriveFolder(token, cleanFolder, true);
+      const saved = await this.saveToGoogleDrive(
+        payload,
+        cleanFile,
+        'application/json',
+        folderId,
+        cleanFolder
+      );
+      return {
+        fileName: saved.fileName,
+        fileId: saved.fileId,
+        folderId: saved.folderId || folderId,
+        provider: 'google-drive',
+      };
+    }
+
+    if (resolvedProvider === 'onedrive') {
+      const token = this.auth.getCloudAccessToken('onedrive');
+      if (!token) throw new Error('Sign in with Microsoft first to sync to OneDrive.');
+      const folderId = await this.ensureOneDriveRootFolder(token, cleanFolder);
+      const saved = await this.saveToOneDrive(
+        payload,
+        cleanFile,
+        'application/json',
+        undefined,
+        cleanFolder
+      );
+      return {
+        fileName: saved.fileName,
+        fileId: saved.fileId,
+        folderId,
+        provider: 'onedrive',
+      };
+    }
+
+    return this.saveToLocalDevice(payload, cleanFile, 'application/json');
   }
 
   private openLocalFile(acceptFormats?: ExportFormat[]): Promise<PickedFileResult> {
@@ -111,20 +255,39 @@ export class ByodStorage {
     return { fileName, provider: 'local' };
   }
 
-  private async ensureGoogleDriveFolder(token: string, folderName: string): Promise<string | undefined> {
+  private async ensureGoogleDriveFolder(
+    token: string,
+    folderName: string,
+    pinToRoot = false
+  ): Promise<string | undefined> {
     const cleanName = folderName.trim();
     if (!cleanName) return undefined;
 
-    const q = encodeURIComponent(
-      `trashed = false and mimeType = 'application/vnd.google-apps.folder' and name = '${cleanName.replace(/'/g, "\\'")}'`
-    );
+    const queryParts = [
+      'trashed = false',
+      `mimeType = 'application/vnd.google-apps.folder'`,
+      `name = '${cleanName.replace(/'/g, "\\'")}'`,
+    ];
+    if (pinToRoot) {
+      queryParts.push(`'root' in parents`);
+    }
+
+    const q = encodeURIComponent(queryParts.join(' and '));
     const searchRes = await fetch(
-      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=1`,
+      `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=createdTime%20asc&fields=files(id,name)&pageSize=1`,
       { headers: { Authorization: `Bearer ${token}` } }
     );
     if (searchRes.ok) {
       const data = await searchRes.json();
       if (data.files?.[0]?.id) return data.files[0].id as string;
+    }
+
+    const metadata: Record<string, unknown> = {
+      name: cleanName,
+      mimeType: 'application/vnd.google-apps.folder',
+    };
+    if (pinToRoot) {
+      metadata.parents = ['root'];
     }
 
     const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,name', {
@@ -133,14 +296,46 @@ export class ByodStorage {
         Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({
-        name: cleanName,
-        mimeType: 'application/vnd.google-apps.folder',
-      }),
+      body: JSON.stringify(metadata),
     });
     if (createRes.ok) {
       const created = await createRes.json();
       return created.id as string;
+    }
+    return undefined;
+  }
+
+  private async ensureOneDriveRootFolder(
+    token: string,
+    folderName: string
+  ): Promise<string | undefined> {
+    const cleanName = folderName.trim().replace(/^\/+|\/+$/g, '');
+    if (!cleanName) return undefined;
+
+    const checkRes = await fetch(
+      `https://graph.microsoft.com/v1.0/me/drive/root:/${encodeURIComponent(cleanName)}`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (checkRes.ok) {
+      const existing = (await checkRes.json()) as { id?: string };
+      if (existing.id) return existing.id;
+    }
+
+    const createRes = await fetch('https://graph.microsoft.com/v1.0/me/drive/root/children', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: cleanName,
+        folder: {},
+        '@microsoft.graph.conflictBehavior': 'fail',
+      }),
+    });
+    if (createRes.ok) {
+      const created = (await createRes.json()) as { id?: string };
+      return created.id;
     }
     return undefined;
   }
@@ -197,7 +392,13 @@ export class ByodStorage {
     mimeType: string,
     folderId?: string,
     folderName?: string
-  ): Promise<{ fileName: string; fileId: string; shareUrl: string; provider: StorageProvider }> {
+  ): Promise<{
+    fileName: string;
+    fileId: string;
+    folderId?: string;
+    shareUrl: string;
+    provider: StorageProvider;
+  }> {
     const token = this.auth.getSession()?.accessToken;
     if (!token) throw new Error('Sign in with Google first to save to Google Drive.');
 
@@ -265,6 +466,7 @@ export class ByodStorage {
     return {
       fileName: saved.name,
       fileId: saved.id,
+      folderId: resolvedFolderId,
       shareUrl: `https://drive.google.com/uc?export=download&id=${saved.id}`,
       provider: 'google-drive',
     };
