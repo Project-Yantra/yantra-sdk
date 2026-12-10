@@ -1,13 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import { YantraAuth } from '../auth/yantraAuth.js';
 import { VaultManager } from '../vault/VaultManager.js';
-import { GlobalModelCatalog } from '../types.js';
+import { GlobalModelCatalog, StorageProvider } from '../types.js';
 
 export interface VaultPanelProps {
   auth: YantraAuth;
   vaultManager: VaultManager;
   onVaultStateChange?: () => void;
 }
+
+const STORAGE_TARGETS: Array<{ value: StorageProvider; label: string }> = [
+  { value: 'google-drive', label: 'Google Drive' },
+  { value: 'onedrive', label: 'Microsoft OneDrive' },
+  { value: 'local', label: 'Local Device File' },
+];
 
 export const VaultPanel: React.FC<VaultPanelProps> = ({
   auth,
@@ -27,6 +33,16 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   const [tick, setTick] = useState(0);
 
+  // Inline Key Vault passphrase / unlock state when locked
+  const initialCfg = vaultManager.getKeyVaultStorageConfig();
+  const [unlockMode, setUnlockMode] = useState<'unlock' | 'create' | 'invite'>('unlock');
+  const [unlockProvider, setUnlockProvider] = useState<StorageProvider>(initialCfg.provider);
+  const [unlockFolder, setUnlockFolder] = useState<string>(initialCfg.folderName || 'YantraVault');
+  const [unlockFileName, setUnlockFileName] = useState<string>(initialCfg.fileName || 'my-key-vault');
+  const [unlockPassphrase, setUnlockPassphrase] = useState('');
+  const [confirmPassphrase, setConfirmPassphrase] = useState('');
+  const [sharedPasscode, setSharedPasscode] = useState('');
+
   useEffect(() => {
     vaultManager
       .fetchGlobalCatalog(true)
@@ -40,8 +56,9 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   const maskedKeys = vaultManager.getMaskedLabKeys();
   const issuedInvites = vaultManager.listIssuedInvites();
   const keyVaultCfg = vaultManager.getKeyVaultStorageConfig();
+  const unusedVaultProviders = vaultManager.getUnusedVaultKeyProviders();
 
-  // Dynamically derive providers from currently enabled models in Model Registry (nothing hardcoded)
+  // Dynamically derive providers from currently selected models in Model Registry
   const enabledModels = vaultManager.listAllModels().filter((m) => m.protocol !== 'local');
   const activeProvidersMap = new Map<string, { id: string; name: string; modelNames: string[] }>();
   for (const m of enabledModels) {
@@ -63,6 +80,91 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   }
   const activeProviders = Array.from(activeProvidersMap.values());
 
+  const getMaskedForLab = (labId: string): string => {
+    if (maskedKeys[labId]?.masked) return maskedKeys[labId].masked;
+    if (vaultManager.hasProviderKey(labId)) {
+      const raw = vaultManager.getProviderKey(labId);
+      return raw.length > 6 ? `${'•'.repeat(8)}${raw.slice(-4)}` : '••••••';
+    }
+    return '';
+  };
+
+  const handleInlineUnlock = async () => {
+    setFeedback('');
+    if (!unlockPassphrase.trim()) {
+      setFeedback('Enter your Key Vault passphrase.');
+      return;
+    }
+    setIsSaving(true);
+    try {
+      const desc = vaultManager.getActiveVaultDescriptor();
+      await vaultManager.unlockOwnerVault(
+        unlockPassphrase.trim(),
+        unlockProvider,
+        desc?.id,
+        unlockFileName.trim() || 'my-key-vault',
+        unlockFolder.trim() || 'YantraVault'
+      );
+      setUnlockPassphrase('');
+      setTick((t) => t + 1);
+      onVaultStateChange?.();
+      setFeedback(`Key Vault unlocked from ${unlockProvider} / ${unlockFolder}.`);
+    } catch (err) {
+      setFeedback(`Error: ${(err as Error).message || 'Could not unlock Key Vault.'}`);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleInlineCreate = async () => {
+    setFeedback('');
+    if (!unlockPassphrase.trim() || unlockPassphrase.trim().length < 4) {
+      setFeedback('Enter a Key Vault passphrase of at least 4 characters.');
+      return;
+    }
+    if (unlockPassphrase.trim() !== confirmPassphrase.trim()) {
+      setFeedback('Passphrases do not match.');
+      return;
+    }
+    setIsSaving(true);
+    try {
+      const cleanFolder = unlockFolder.trim() || 'YantraVault';
+      const cleanFile = unlockFileName.trim() || 'my-key-vault';
+      vaultManager.createNewOwnerVault(unlockPassphrase.trim());
+      const shareUrl = await vaultManager.saveOwnerVault(unlockProvider, cleanFile, cleanFolder);
+      if (shareUrl) setVaultShareUrl(shareUrl);
+      setUnlockPassphrase('');
+      setConfirmPassphrase('');
+      setTick((t) => t + 1);
+      onVaultStateChange?.();
+      setFeedback(`Created Key Vault → ${unlockProvider} / ${cleanFolder} / ${cleanFile}.yantra-vault`);
+    } catch (err) {
+      setFeedback(`Error: ${(err as Error).message || 'Failed to create Key Vault.'}`);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleInlineInvite = async () => {
+    setFeedback('');
+    if (!sharedPasscode.trim()) {
+      setFeedback('Enter the one-time invite passcode.');
+      return;
+    }
+    setIsSaving(true);
+    try {
+      await vaultManager.acceptSharedAccessInvite(sharedPasscode.trim(), unlockProvider);
+      setSharedPasscode('');
+      setTick((t) => t + 1);
+      onVaultStateChange?.();
+      setFeedback('Connected via Read-Only Shared Access.');
+    } catch (err) {
+      setFeedback(`Error: ${(err as Error).message || 'Could not open shared invite.'}`);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
   const handleSaveKey = async (labId: string) => {
     if (!isOwner) {
       setFeedback('Read-only Shared Access mode: keys cannot be modified or saved in shared mode.');
@@ -79,7 +181,8 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       const shareUrl = await vaultManager.saveOwnerVault(
         keyVaultCfg.provider,
         keyVaultCfg.fileName,
-        keyVaultCfg.folderName
+        keyVaultCfg.folderName,
+        keyVaultCfg.folderId
       );
       if (shareUrl) setVaultShareUrl(shareUrl);
       setTick((t) => t + 1);
@@ -142,6 +245,13 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
     cursor: 'pointer',
   };
 
+  const primaryBtnStyle: React.CSSProperties = {
+    ...btnStyle,
+    borderColor: '#B8411E',
+    background: '#D8522B',
+    color: '#FAF8F3',
+  };
+
   const inputStyle: React.CSSProperties = {
     padding: '8px 10px',
     borderRadius: '6px',
@@ -149,28 +259,14 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
     background: '#FBF8F1',
     color: '#2B2622',
     fontSize: '12.5px',
+    width: '100%',
+    boxSizing: 'border-box',
   };
 
   if (!isUnlocked) {
     return (
       <div
-        style={{
-          padding: '16px',
-          borderRadius: '10px',
-          border: '1px solid #D6CFC4',
-          background: '#FAF7F0',
-          fontSize: '13px',
-          color: '#5C544C',
-        }}
-      >
-        Key Vault is currently locked. Use the Key Vault bar above to open or create a vault.
-      </div>
-    );
-  }
-
-  return (
-    <div key={tick} style={{ display: 'grid', gap: '16px' }}>
-      <section
+        key={tick}
         style={{
           padding: '16px',
           borderRadius: '10px',
@@ -188,11 +284,203 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
               fontSize: '20px',
             }}
           >
-            Selected Models &amp; API Keys
+            Unlock Ecosystem Key Vault
           </h3>
-          <div style={{ fontSize: '12px', color: '#635B52', marginTop: 2 }}>
-            Providers shown below are dynamically populated from your enabled models in Tab 1 (Model Registry).
+          <div style={{ fontSize: '12.5px', color: '#635B52', marginTop: 2 }}>
+            Enter your Key Vault passphrase to manage API keys across Yantra apps.
           </div>
+        </div>
+
+        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            style={unlockMode === 'unlock' ? primaryBtnStyle : btnStyle}
+            onClick={() => {
+              setFeedback('');
+              setUnlockMode('unlock');
+            }}
+          >
+            Unlock Vault
+          </button>
+          <button
+            type="button"
+            style={unlockMode === 'create' ? primaryBtnStyle : btnStyle}
+            onClick={() => {
+              setFeedback('');
+              setUnlockMode('create');
+            }}
+          >
+            Create New Vault
+          </button>
+          <button
+            type="button"
+            style={unlockMode === 'invite' ? primaryBtnStyle : btnStyle}
+            onClick={() => {
+              setFeedback('');
+              setUnlockMode('invite');
+            }}
+          >
+            Shared Invite
+          </button>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '8px' }}>
+          <select
+            value={unlockProvider}
+            onChange={(e) => setUnlockProvider(e.target.value as StorageProvider)}
+            style={inputStyle}
+          >
+            {STORAGE_TARGETS.map((t) => (
+              <option key={t.value} value={t.value}>
+                {t.label}
+              </option>
+            ))}
+          </select>
+          {unlockMode !== 'invite' && unlockProvider !== 'local' && (
+            <>
+              <input
+                type="text"
+                value={unlockFolder}
+                onChange={(e) => setUnlockFolder(e.target.value)}
+                placeholder="Folder name (e.g. YantraVault)"
+                style={inputStyle}
+              />
+              <input
+                type="text"
+                value={unlockFileName}
+                onChange={(e) => setUnlockFileName(e.target.value)}
+                placeholder="Vault file name"
+                style={inputStyle}
+              />
+            </>
+          )}
+        </div>
+
+        {unlockMode === 'invite' ? (
+          <div style={{ display: 'flex', gap: '8px' }}>
+            <input
+              type="password"
+              value={sharedPasscode}
+              onChange={(e) => setSharedPasscode(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleInlineInvite();
+              }}
+              placeholder="One-time shared invite passcode"
+              style={{ ...inputStyle, flex: 1 }}
+            />
+            <button
+              type="button"
+              style={primaryBtnStyle}
+              disabled={isSaving}
+              onClick={() => void handleInlineInvite()}
+            >
+              {isSaving ? 'Connecting...' : 'Open Invite'}
+            </button>
+          </div>
+        ) : (
+          <div style={{ display: 'grid', gap: '8px' }}>
+            <input
+              type="password"
+              value={unlockPassphrase}
+              onChange={(e) => setUnlockPassphrase(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && unlockMode === 'unlock') void handleInlineUnlock();
+              }}
+              placeholder={
+                unlockMode === 'create'
+                  ? 'Create Key Vault passphrase (min 4 chars)'
+                  : 'Enter Key Vault passphrase'
+              }
+              style={inputStyle}
+            />
+            {unlockMode === 'create' && (
+              <input
+                type="password"
+                value={confirmPassphrase}
+                onChange={(e) => setConfirmPassphrase(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleInlineCreate();
+                }}
+                placeholder="Confirm Key Vault passphrase"
+                style={inputStyle}
+              />
+            )}
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                style={primaryBtnStyle}
+                disabled={isSaving}
+                onClick={() =>
+                  void (unlockMode === 'unlock' ? handleInlineUnlock() : handleInlineCreate())
+                }
+              >
+                {isSaving
+                  ? 'Working...'
+                  : unlockMode === 'unlock'
+                  ? 'Unlock Key Vault'
+                  : 'Create & Save Vault'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {feedback && (
+          <div
+            style={{
+              padding: '9px 11px',
+              borderRadius: '6px',
+              background: '#F3EFE6',
+              border: '1px solid #C8BFB2',
+              fontSize: '12.5px',
+              color: feedback.startsWith('Error') ? '#A33E2B' : '#3B342D',
+            }}
+          >
+            {feedback}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div key={tick} style={{ display: 'grid', gap: '16px' }}>
+      <section
+        style={{
+          padding: '16px',
+          borderRadius: '10px',
+          border: '1px solid #D6CFC4',
+          background: '#FAF7F0',
+          display: 'grid',
+          gap: '12px',
+        }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+          <div>
+            <h3
+              style={{
+                margin: 0,
+                fontFamily: 'Garamond, "EB Garamond", Georgia, serif',
+                fontSize: '20px',
+              }}
+            >
+              Selected Models &amp; API Keys
+            </h3>
+            <div style={{ fontSize: '12px', color: '#635B52', marginTop: 2 }}>
+              Providers shown below come from your selected models in Tab 1 (Model Registry). Models
+              without a saved key are excluded from process mapping.
+            </div>
+          </div>
+          <button
+            type="button"
+            style={btnStyle}
+            onClick={() => {
+              vaultManager.lockVault();
+              setTick((t) => t + 1);
+              onVaultStateChange?.();
+            }}
+          >
+            Lock Vault
+          </button>
         </div>
 
         {!isOwner ? (
@@ -201,13 +489,14 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
           </p>
         ) : activeProviders.length === 0 ? (
           <p style={{ margin: 0, fontSize: '13px', color: '#635B52' }}>
-            No cloud models are currently enabled. Enable or add models in the <strong>Model Registry</strong> tab first.
+            No cloud models are currently selected. Select models from Yantra Kosh in the{' '}
+            <strong>Model Registry</strong> tab first.
           </p>
         ) : (
           <div style={{ display: 'grid', gap: '10px' }}>
             {activeProviders.map((lab) => {
-              const existing = maskedKeys[lab.id];
-              const isEditing = editingLabs[lab.id] || !existing?.masked;
+              const maskedVal = getMaskedForLab(lab.id);
+              const isEditing = editingLabs[lab.id] || !maskedVal;
               return (
                 <div
                   key={lab.id}
@@ -216,7 +505,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                     gap: '6px',
                     padding: '10px 12px',
                     borderRadius: '8px',
-                    border: '1px solid #E5DED2',
+                    border: maskedVal ? '1px solid #E5DED2' : '1px solid #D8522B',
                     background: '#FBF8F1',
                   }}
                 >
@@ -224,21 +513,21 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                     <div>
                       <strong style={{ fontSize: '13.5px' }}>{lab.name}</strong>
                       <div style={{ fontSize: '11.5px', color: '#756C62' }}>
-                        Active models: {lab.modelNames.join(', ')}
+                        Selected models: {lab.modelNames.join(', ')}
                       </div>
                     </div>
                     <span
                       style={{
                         fontFamily: 'ui-monospace, monospace',
                         fontSize: '10.5px',
-                        color: existing?.masked ? '#2E6B3E' : '#8A7F73',
+                        color: maskedVal ? '#2E6B3E' : '#A33E2B',
                       }}
                     >
-                      {existing?.masked ? `● SAVED (${existing.masked})` : '○ NO KEY'}
+                      {maskedVal ? `● SAVED (${maskedVal})` : '○ KEY REQUIRED'}
                     </span>
                   </div>
 
-                  {!isEditing && existing?.masked ? (
+                  {!isEditing && maskedVal ? (
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                       <span style={{ fontSize: '12px', color: '#4B6352' }}>
                         Stored in {keyVaultCfg.provider} / {keyVaultCfg.folderName}
@@ -259,7 +548,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                         onChange={(e) =>
                           setDraftKeys((prev) => ({ ...prev, [lab.id]: e.target.value }))
                         }
-                        placeholder={existing?.masked ? 'Paste new API key to replace' : `Enter ${lab.name} API key`}
+                        placeholder={maskedVal ? 'Paste new API key to replace' : `Enter ${lab.name} API key`}
                         style={{ ...inputStyle, flex: 1 }}
                       />
                       <button
@@ -270,7 +559,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                       >
                         Save Key
                       </button>
-                      {existing?.masked && (
+                      {maskedVal && (
                         <button
                           type="button"
                           style={btnStyle}
@@ -287,6 +576,20 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                 </div>
               );
             })}
+          </div>
+        )}
+
+        {unusedVaultProviders.length > 0 && (
+          <div
+            style={{
+              fontSize: '11.5px',
+              color: '#756C62',
+              borderTop: '1px solid #E5DED2',
+              paddingTop: '8px',
+            }}
+          >
+            Other ecosystem keys stored in this vault (ignored in this app&apos;s process mapping,
+            preserved automatically on save): <strong>{unusedVaultProviders.join(', ')}</strong>
           </div>
         )}
       </section>
@@ -324,7 +627,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
               type="text"
               value={vaultShareUrl}
               onChange={(e) => setVaultShareUrl(e.target.value)}
-              placeholder="View-Only cloud link to your .vault file"
+              placeholder="View-Only cloud link to your .yantra-vault file"
               style={inputStyle}
             />
             <div style={{ display: 'flex', gap: '8px' }}>
