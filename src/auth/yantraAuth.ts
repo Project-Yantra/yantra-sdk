@@ -16,11 +16,39 @@ export interface YantraAuthConfig {
 
 type SessionWithPicture = UserSession & { picture?: string };
 
+interface CapBrowserPlugin {
+  open?: (opts: { url: string; presentationStyle?: 'fullscreen' | 'popover' }) => Promise<void>;
+  close?: () => Promise<void>;
+}
+
+interface CapAppPlugin {
+  addListener?: (event: string, cb: (data: { url?: string }) => void) => void;
+  getLaunchUrl?: () => Promise<{ url?: string } | null>;
+}
+
+interface CapGlobal {
+  isNativePlatform?: () => boolean;
+  Plugins?: { App?: CapAppPlugin; Browser?: CapBrowserPlugin };
+  registerPlugin?: <T = unknown>(name: string) => T;
+  addListener?: (
+    pluginName: string,
+    eventName: string,
+    cb: (data: { url?: string }) => void
+  ) => void;
+  nativePromise?: <T = unknown>(
+    pluginName: string,
+    methodName: string,
+    options?: Record<string, unknown>
+  ) => Promise<T>;
+}
+
 const SESSION_STORAGE_KEY = 'sutra_auth_session_v2';
 const OAUTH_CONFIG_KEY = 'sutra_oauth_client_config_v2';
 const DEFAULT_STORAGE_KEY = 'sutra_default_storage_v2';
 const DEFAULT_APK_BRIDGE_URI = 'https://project-sutra.github.io/Ekam/';
 const DEFAULT_APK_SCHEME = 'saar';
+const MS_TOKEN_ENDPOINT = 'https://login.microsoftonline.com/common/oauth2/v2.0/token';
+const MS_SCOPES = ['openid', 'profile', 'email', 'offline_access', 'User.Read', 'Files.ReadWrite'];
 
 function readViteEnv(key: string): string {
   try {
@@ -31,10 +59,31 @@ function readViteEnv(key: string): string {
   }
 }
 
+function getCapGlobal(): CapGlobal | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return (window as unknown as { Capacitor?: CapGlobal }).Capacitor;
+}
+
 function isNativeCapacitor(): boolean {
-  if (typeof window === 'undefined') return false;
-  const cap = (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
-  return Boolean(cap?.isNativePlatform?.());
+  return Boolean(getCapGlobal()?.isNativePlatform?.());
+}
+
+function base64UrlEncode(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function generatePkcePair(): Promise<{ verifier: string; challenge: string }> {
+  const randomBytes = new Uint8Array(32);
+  crypto.getRandomValues(randomBytes);
+  const verifier = base64UrlEncode(randomBytes);
+  const encoded = new TextEncoder().encode(verifier);
+  const digest = await crypto.subtle.digest('SHA-256', encoded);
+  const challenge = base64UrlEncode(new Uint8Array(digest));
+  return { verifier, challenge };
 }
 
 function mountApkReturnOverlay(deepLink: string): void {
@@ -68,7 +117,7 @@ function mountApkReturnOverlay(deepLink: string): void {
     heading.setAttribute('style', 'margin:0 0 10px;font-size:26px;font-weight:700;color:#1C1E21;');
 
     const copy = document.createElement('p');
-    copy.textContent = 'Tap below to hand your authenticated session back to the Saar app.';
+    copy.textContent = 'Returning you to the Saar app. Tap below if it does not switch automatically.';
     copy.setAttribute('style', 'margin:0 0 22px;font-size:15px;color:#5C4033;line-height:1.5;');
 
     const link = document.createElement('a');
@@ -98,6 +147,7 @@ export class YantraAuth {
   private session: SessionWithPicture | null = null;
   private config: YantraAuthConfig;
   private defaultStorage: StorageProvider = 'local';
+  private refreshInFlight: Promise<string | undefined> | null = null;
 
   constructor(config: YantraAuthConfig = {}) {
     const savedCfg = this.loadSavedOAuthConfig();
@@ -119,7 +169,7 @@ export class YantraAuth {
       adminEmails: config.adminEmails || [],
     };
     this.restoreSession();
-    this.handleOAuthHashCallback();
+    void this.handleBrowserOAuthCallback();
     this.registerCapacitorDeepLinkListener();
   }
 
@@ -164,7 +214,8 @@ export class YantraAuth {
       const raw = localStorage.getItem(SESSION_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as SessionWithPicture;
-        if (!parsed.expiresAt || parsed.expiresAt > Date.now()) {
+        // Keep Microsoft session if refreshToken is present even if accessToken expired
+        if (!parsed.expiresAt || parsed.expiresAt > Date.now() || parsed.refreshToken) {
           this.session = parsed;
         }
       }
@@ -192,29 +243,37 @@ export class YantraAuth {
     }
   }
 
+  private emitAuthError(message: string): void {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('yantra:auth-error', { detail: message }));
+    }
+  }
+
+  private getBrowserPlugin(): CapBrowserPlugin | undefined {
+    const cap = getCapGlobal();
+    if (!cap) return undefined;
+    return (
+      cap.Plugins?.Browser ||
+      (typeof cap.registerPlugin === 'function'
+        ? cap.registerPlugin<CapBrowserPlugin>('Browser')
+        : undefined)
+    );
+  }
+
+  private closeNativeBrowser(): void {
+    if (!isNativeCapacitor()) return;
+    const browser = this.getBrowserPlugin();
+    if (!browser?.close) return;
+    // Brief delay lets Android finish resuming MainActivity after the custom-scheme intent
+    window.setTimeout(() => {
+      void browser.close?.().catch(() => {});
+    }, 150);
+  }
+
   private registerCapacitorDeepLinkListener(): void {
     if (!isNativeCapacitor() || typeof window === 'undefined') return;
     try {
-      type CapAppPlugin = {
-        addListener?: (event: string, cb: (data: { url?: string }) => void) => void;
-        getLaunchUrl?: () => Promise<{ url?: string } | null>;
-      };
-      type CapGlobal = {
-        Plugins?: { App?: CapAppPlugin };
-        registerPlugin?: (name: string) => CapAppPlugin;
-        addListener?: (
-          pluginName: string,
-          eventName: string,
-          cb: (data: { url?: string }) => void
-        ) => void;
-        nativePromise?: (
-          pluginName: string,
-          methodName: string,
-          options?: Record<string, unknown>
-        ) => Promise<{ url?: string } | null>;
-      };
-
-      const cap = (window as unknown as { Capacitor?: CapGlobal }).Capacitor;
+      const cap = getCapGlobal();
       if (!cap) return;
 
       const onIncomingUrl = (url?: string) => {
@@ -225,7 +284,7 @@ export class YantraAuth {
 
       const appPlugin: CapAppPlugin | undefined =
         cap.Plugins?.App ||
-        (typeof cap.registerPlugin === 'function' ? cap.registerPlugin('App') : undefined);
+        (typeof cap.registerPlugin === 'function' ? cap.registerPlugin<CapAppPlugin>('App') : undefined);
 
       if (appPlugin?.addListener) {
         appPlugin.addListener('appUrlOpen', (data) => onIncomingUrl(data?.url));
@@ -240,7 +299,7 @@ export class YantraAuth {
           .catch(() => {});
       } else if (typeof cap.nativePromise === 'function') {
         void cap
-          .nativePromise('App', 'getLaunchUrl', {})
+          .nativePromise<{ url?: string } | null>('App', 'getLaunchUrl', {})
           .then((launch) => onIncomingUrl(launch?.url))
           .catch(() => {});
       }
@@ -254,33 +313,143 @@ export class YantraAuth {
     const queryIdx = rawUrl.indexOf('?');
     if (queryIdx !== -1) {
       const afterQuery = rawUrl.slice(queryIdx + 1).split('#')[0];
-      if (this.processOAuthHash(afterQuery)) return true;
+      if (this.processOAuthParams(afterQuery)) {
+        this.closeNativeBrowser();
+        return true;
+      }
     }
     const hashIdx = rawUrl.indexOf('#');
     if (hashIdx !== -1) {
-      if (this.processOAuthHash(rawUrl.slice(hashIdx + 1))) return true;
+      if (this.processOAuthParams(rawUrl.slice(hashIdx + 1))) {
+        this.closeNativeBrowser();
+        return true;
+      }
     }
     return false;
   }
 
-  private handleOAuthHashCallback(): void {
-    if (typeof window === 'undefined' || !window.location.hash) return;
-    const hash = window.location.hash.replace(/^#/, '');
+  private async exchangeMicrosoftPkceCode(
+    code: string,
+    codeVerifier: string,
+    redirectUri: string
+  ): Promise<{ accessToken: string; expiresIn: number; refreshToken?: string }> {
+    const clientId = this.config.microsoftClientId || readViteEnv('VITE_MICROSOFT_CLIENT_ID');
+    if (!clientId) {
+      throw new Error('Microsoft Client ID is missing for PKCE token exchange.');
+    }
+    const body = new URLSearchParams({
+      client_id: clientId,
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: redirectUri,
+      code_verifier: codeVerifier,
+      scope: MS_SCOPES.join(' '),
+    });
+    const res = await fetch(MS_TOKEN_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    });
+    const data = (await res.json()) as {
+      access_token?: string;
+      expires_in?: number;
+      refresh_token?: string;
+      error?: string;
+      error_description?: string;
+    };
+    if (!res.ok || !data.access_token) {
+      throw new Error(data.error_description || data.error || 'Microsoft token exchange failed.');
+    }
+    return {
+      accessToken: data.access_token,
+      expiresIn: Number(data.expires_in || 3600),
+      refreshToken: data.refresh_token,
+    };
+  }
 
-    // If the live HTTPS PWA received an OAuth callback initiated by the Android APK,
-    // render a one-tap return button and trigger the custom-scheme redirect back into the APK
-    // using query parameters (?...) so Android Intent URIs preserve the token reliably.
-    const params = new URLSearchParams(hash);
-    const state = params.get('state') || '';
-    if (params.get('access_token') && state.endsWith('_apk') && !isNativeCapacitor()) {
+  private async handleBrowserOAuthCallback(): Promise<void> {
+    if (typeof window === 'undefined') return;
+
+    const searchStr = window.location.search.replace(/^\?/, '');
+    const hashStr = window.location.hash.replace(/^#/, '');
+    const searchParams = new URLSearchParams(searchStr);
+    const hashParams = new URLSearchParams(hashStr);
+
+    // 1. Handle Microsoft Authorization Code + PKCE callback (?code=...&state=sutra_oauth_microsoft...)
+    const authCode = searchParams.get('code');
+    const codeState = searchParams.get('state') || '';
+    if (authCode && codeState.startsWith('sutra_oauth_microsoft')) {
+      const [baseState, verifier = ''] = codeState.split('.');
+      const isApkBridge = baseState.endsWith('_apk') && !isNativeCapacitor();
+      const redirectUri =
+        this.config.redirectUri || window.location.origin + window.location.pathname;
+      try {
+        const tokens = await this.exchangeMicrosoftPkceCode(authCode, verifier, redirectUri);
+        const callbackQuery = new URLSearchParams({
+          access_token: tokens.accessToken,
+          expires_in: String(tokens.expiresIn),
+          state: baseState,
+          ...(tokens.refreshToken ? { refresh_token: tokens.refreshToken } : {}),
+        }).toString();
+
+        if (isApkBridge) {
+          const scheme = this.config.apkCustomScheme || DEFAULT_APK_SCHEME;
+          const deepLink = `${scheme}://oauth/callback?${callbackQuery}`;
+          mountApkReturnOverlay(deepLink);
+          window.location.href = deepLink;
+          return;
+        }
+
+        if (this.processOAuthParams(callbackQuery)) {
+          try {
+            window.history.replaceState(null, '', window.location.pathname);
+          } catch {
+            // ignore
+          }
+        }
+      } catch (err) {
+        const msg = (err as Error).message || 'Microsoft sign-in failed.';
+        if (isApkBridge) {
+          const scheme = this.config.apkCustomScheme || DEFAULT_APK_SCHEME;
+          const deepLink = `${scheme}://oauth/callback?error=${encodeURIComponent(msg)}&state=${encodeURIComponent(baseState)}`;
+          mountApkReturnOverlay(deepLink);
+          window.location.href = deepLink;
+          return;
+        }
+        this.emitAuthError(msg);
+      }
+      return;
+    }
+
+    // 2. Handle OAuth error returned in query or hash
+    const oauthErr = searchParams.get('error') || hashParams.get('error');
+    const errState = searchParams.get('state') || hashParams.get('state') || '';
+    if (oauthErr && errState.startsWith('sutra_oauth_')) {
+      const errDesc =
+        searchParams.get('error_description') || hashParams.get('error_description') || oauthErr;
+      if (errState.endsWith('_apk') && !isNativeCapacitor()) {
+        const scheme = this.config.apkCustomScheme || DEFAULT_APK_SCHEME;
+        const deepLink = `${scheme}://oauth/callback?error=${encodeURIComponent(errDesc)}&state=${encodeURIComponent(errState)}`;
+        mountApkReturnOverlay(deepLink);
+        window.location.href = deepLink;
+        return;
+      }
+      this.emitAuthError(errDesc);
+      return;
+    }
+
+    // 3. Handle Google implicit token callback (#access_token=...&state=sutra_oauth_google...)
+    if (!hashStr) return;
+    const state = hashParams.get('state') || '';
+    if (hashParams.get('access_token') && state.endsWith('_apk') && !isNativeCapacitor()) {
       const scheme = this.config.apkCustomScheme || DEFAULT_APK_SCHEME;
-      const deepLink = `${scheme}://oauth/callback?${hash}`;
+      const deepLink = `${scheme}://oauth/callback?${hashStr}`;
       mountApkReturnOverlay(deepLink);
       window.location.href = deepLink;
       return;
     }
 
-    if (this.processOAuthHash(hash)) {
+    if (this.processOAuthParams(hashStr)) {
       try {
         window.history.replaceState(null, '', window.location.pathname + window.location.search);
       } catch {
@@ -289,13 +458,22 @@ export class YantraAuth {
     }
   }
 
-  private processOAuthHash(hash: string): boolean {
-    const params = new URLSearchParams(hash);
-    const accessToken = params.get('access_token');
+  private processOAuthParams(rawParams: string): boolean {
+    const params = new URLSearchParams(rawParams);
     const state = params.get('state') || '';
+    if (!state.startsWith('sutra_oauth_')) return false;
+
+    const err = params.get('error');
+    if (err) {
+      this.emitAuthError(params.get('error_description') || err);
+      return true; // Return true so native browser still closes cleanly
+    }
+
+    const accessToken = params.get('access_token');
+    const refreshToken = params.get('refresh_token') || undefined;
     const expiresIn = Number(params.get('expires_in') || '3600');
 
-    if (!accessToken || !state.startsWith('sutra_oauth_')) return false;
+    if (!accessToken) return false;
 
     // Deduplicate when appUrlOpen and getLaunchUrl both deliver the same OAuth callback
     if (this.session?.accessToken === accessToken) {
@@ -314,6 +492,7 @@ export class YantraAuth {
       name: provider === 'google' ? 'Google User' : 'Microsoft User',
       provider,
       accessToken,
+      refreshToken,
       expiresAt,
       isAdmin: false,
     };
@@ -374,8 +553,60 @@ export class YantraAuth {
     }
   }
 
+  public async refreshMicrosoftAccessToken(): Promise<string | undefined> {
+    if (!this.session || this.session.provider !== 'microsoft' || !this.session.refreshToken) {
+      return undefined;
+    }
+    if (this.refreshInFlight) return this.refreshInFlight;
+
+    this.refreshInFlight = (async () => {
+      try {
+        const clientId = this.config.microsoftClientId || readViteEnv('VITE_MICROSOFT_CLIENT_ID');
+        if (!clientId || !this.session?.refreshToken) return undefined;
+
+        const body = new URLSearchParams({
+          client_id: clientId,
+          grant_type: 'refresh_token',
+          refresh_token: this.session.refreshToken,
+          scope: MS_SCOPES.join(' '),
+        });
+        const res = await fetch(MS_TOKEN_ENDPOINT, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: body.toString(),
+        });
+        if (!res.ok) return undefined;
+        const data = (await res.json()) as {
+          access_token?: string;
+          expires_in?: number;
+          refresh_token?: string;
+        };
+        if (!data.access_token || !this.session) return undefined;
+
+        this.session = {
+          ...this.session,
+          accessToken: data.access_token,
+          refreshToken: data.refresh_token || this.session.refreshToken,
+          expiresAt: Date.now() + Number(data.expires_in || 3600) * 1000,
+        };
+        this.persistSession();
+        return this.session.accessToken;
+      } catch {
+        return undefined;
+      } finally {
+        this.refreshInFlight = null;
+      }
+    })();
+
+    return this.refreshInFlight;
+  }
+
   public getSession(): SessionWithPicture | null {
     if (this.session?.expiresAt && this.session.expiresAt <= Date.now()) {
+      if (this.session.provider === 'microsoft' && this.session.refreshToken) {
+        void this.refreshMicrosoftAccessToken();
+        return this.session;
+      }
       this.session = null;
       this.persistSession();
     }
@@ -396,6 +627,14 @@ export class YantraAuth {
     }
     if ((provider === 'onedrive' || provider === 'microsoft') && s.provider !== 'microsoft') {
       return undefined;
+    }
+    if (
+      s.provider === 'microsoft' &&
+      s.refreshToken &&
+      s.expiresAt &&
+      s.expiresAt - Date.now() < 60_000
+    ) {
+      void this.refreshMicrosoftAccessToken();
     }
     return s.accessToken;
   }
@@ -426,6 +665,13 @@ export class YantraAuth {
 
   private launchOAuthUrl(authUrl: string): void {
     if (isNativeCapacitor()) {
+      const browser = this.getBrowserPlugin();
+      if (browser?.open) {
+        void browser.open({ url: authUrl, presentationStyle: 'popover' }).catch(() => {
+          window.open(authUrl, '_system');
+        });
+        return;
+      }
       window.open(authUrl, '_system');
       return;
     }
@@ -485,16 +731,20 @@ export class YantraAuth {
           'Microsoft Client ID is not configured. Open Advanced OAuth Settings below to enter your Microsoft Client ID.'
         );
       }
-      const scopes = ['openid', 'profile', 'email', 'User.Read', 'Files.ReadWrite'].join(' ');
-      const state = native ? 'sutra_oauth_microsoft_apk' : 'sutra_oauth_microsoft';
+      const { verifier, challenge } = await generatePkcePair();
+      const baseState = native ? 'sutra_oauth_microsoft_apk' : 'sutra_oauth_microsoft';
+      const state = `${baseState}.${verifier}`;
       const authUrl =
         `https://login.microsoftonline.com/common/oauth2/v2.0/authorize` +
         `?client_id=${encodeURIComponent(this.config.microsoftClientId)}` +
         `&redirect_uri=${encodeURIComponent(redirectUri)}` +
-        `&response_type=token` +
-        `&scope=${encodeURIComponent(scopes)}` +
+        `&response_type=code` +
+        `&response_mode=query` +
+        `&code_challenge=${encodeURIComponent(challenge)}` +
+        `&code_challenge_method=S256` +
+        `&scope=${encodeURIComponent(MS_SCOPES.join(' '))}` +
         `&prompt=select_account` +
-        `&state=${state}`;
+        `&state=${encodeURIComponent(state)}`;
       this.launchOAuthUrl(authUrl);
       return new Promise(() => {});
     }
