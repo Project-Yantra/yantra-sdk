@@ -1,8 +1,9 @@
 export type AuthProvider = 'google' | 'microsoft' | 'apple' | 'local';
 export type StorageProvider = 'google-drive' | 'onedrive' | 'local';
 export type VaultRole = 'owner' | 'beneficiary'; // UI maps to: 'My Vault' | 'Shared Access'
-export type ModelTier = 'high' | 'medium' | 'low';
+export type ModelTier = 'high' | 'medium' | 'low' | 'standard' | (string & {});
 export type ApiProtocol = 'openai-compatible' | 'google-gemini' | 'anthropic' | 'sarvam' | 'local' | 'custom';
+export type ModelCapability = 'chat' | 'audio' | 'transcription' | 'vision' | 'reasoning' | 'translation';
 
 export type ExportFormat =
   | 'm4a' | 'webm' | 'wav'
@@ -24,21 +25,44 @@ export interface StorageLocationConfig {
   createdAt: string;
 }
 
+export interface KeyVaultStorageConfig {
+  provider: StorageProvider;
+  folderName: string;
+  folderId?: string;
+  fileName: string;
+}
+
 export interface KeyVaultDescriptor {
   id: string;
   name: string;
   role: VaultRole;
   storageProvider: StorageProvider;
+  folderName?: string;
+  folderId?: string;
   fileName: string;
   shareUrl?: string;
   createdAt: string;
+  updatedAt?: string;
 }
+
+export interface StageModelBinding {
+  labId: string;
+  modelId: string;
+}
+
+export type StageAssignmentsMap = Record<string, StageModelBinding>;
 
 export interface WorkspaceConfig {
   id: string;
   name: string;
+  appId?: string;
   storageId: string;
-  vaultId: string;
+  /** Optional preferred Key Vault descriptor ID for this workspace */
+  vaultId?: string;
+  /** Workspace-scoped opt-in curated model IDs from yantra-kosh/catalog.json */
+  selectedModelIds?: string[];
+  /** Workspace-scoped stage-to-model routing (e.g. shruti, smaran, mannan, manthan, translation) */
+  stageAssignments?: StageAssignmentsMap;
   updatedAt: string;
 }
 
@@ -64,6 +88,7 @@ export interface UserSession {
   id: string;
   email: string;
   name: string;
+  picture?: string;
   provider: AuthProvider;
   accessToken?: string;
   expiresAt?: number;
@@ -75,7 +100,7 @@ export interface ModelSpec {
   label: string;
   size?: string;
   tier: ModelTier;
-  capabilities: Array<'chat' | 'audio' | 'transcription' | 'vision' | 'reasoning'>;
+  capabilities: ModelCapability[];
   enabled: boolean;
 }
 
@@ -88,7 +113,7 @@ export interface RegistryModel {
   protocol: ApiProtocol;
   tier: ModelTier;
   enabled: boolean;
-  capabilities: Array<'chat' | 'audio' | 'transcription' | 'vision' | 'reasoning'>;
+  capabilities: ModelCapability[];
 }
 
 export interface LabDefinition {
@@ -159,6 +184,7 @@ export interface OpenSaveOptions {
   acceptFormats?: ExportFormat[];
   suggestedFileName?: string;
   folderId?: string;
+  folderName?: string;
 }
 
 export type EncryptedPayload = EncryptedEnvelope;
