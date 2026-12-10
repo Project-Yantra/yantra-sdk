@@ -1,4 +1,9 @@
-import { ExportFormat, OpenSaveOptions, StorageProvider } from '../types.js';
+import {
+  DiscoveredCloudVaultFile,
+  ExportFormat,
+  OpenSaveOptions,
+  StorageProvider,
+} from '../types.js';
 import { YantraAuth } from '../auth/yantraAuth.js';
 
 const MIME_MAP: Record<ExportFormat, string> = {
@@ -104,6 +109,205 @@ export class ByodStorage {
     }
 
     return this.saveToLocalDevice(data, fileName, mimeType);
+  }
+
+  /**
+   * Scans the user's signed-in cloud drive for existing .yantra-vault files
+   * so legacy or previously created vaults in any folder can be discovered in 1 click.
+   */
+  public async listVaultFilesInCloud(
+    provider?: StorageProvider
+  ): Promise<DiscoveredCloudVaultFile[]> {
+    const resolved = provider || this.auth.getDefaultStorageProvider();
+
+    if (resolved === 'google-drive') {
+      const token = this.getGoogleToken();
+      if (!token) throw new Error('Sign in with Google first to scan Google Drive.');
+
+      const q = encodeURIComponent(`trashed = false and name contains '.yantra-vault'`);
+      const res = await fetch(
+        `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime%20desc&fields=files(id,name,parents,modifiedTime)&pageSize=25`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      const data = (await res.json()) as {
+        error?: { message?: string };
+        files?: Array<{ id: string; name: string; parents?: string[]; modifiedTime?: string }>;
+      };
+      if (!res.ok) {
+        throw new Error(data.error?.message || `Google Drive scan failed (HTTP ${res.status}).`);
+      }
+
+      const files = (data.files || []).filter((f) =>
+        f.name.toLowerCase().endsWith('.yantra-vault')
+      );
+
+      // Resolve unique parent folder names in parallel
+      const parentIds = Array.from(
+        new Set(files.map((f) => f.parents?.[0]).filter((id): id is string => Boolean(id)))
+      );
+      const folderNames = new Map<string, string>();
+      await Promise.all(
+        parentIds.map(async (pid) => {
+          try {
+            const fres = await fetch(
+              `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(pid)}?fields=id,name`,
+              { headers: { Authorization: `Bearer ${token}` } }
+            );
+            if (fres.ok) {
+              const fdata = (await fres.json()) as { name?: string };
+              if (fdata.name) folderNames.set(pid, fdata.name);
+            }
+          } catch {
+            // keep folderId even if name lookup fails
+          }
+        })
+      );
+
+      return files.map((f) => {
+        const pid = f.parents?.[0];
+        return {
+          id: f.id,
+          name: f.name,
+          provider: 'google-drive',
+          folderId: pid,
+          folderName: pid ? folderNames.get(pid) || 'My Drive' : 'My Drive',
+          modifiedTime: f.modifiedTime,
+          shareUrl: `https://drive.google.com/uc?export=download&id=${f.id}`,
+        };
+      });
+    }
+
+    if (resolved === 'onedrive') {
+      const token = this.getOneDriveToken();
+      if (!token) throw new Error('Sign in with Microsoft first to scan OneDrive.');
+
+      const res = await fetch(
+        `https://graph.microsoft.com/v1.0/me/drive/root/search(q='.yantra-vault')?$top=25`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!res.ok) {
+        throw new Error(`OneDrive scan failed (HTTP ${res.status}).`);
+      }
+      const data = (await res.json()) as {
+        value?: Array<{
+          id: string;
+          name: string;
+          lastModifiedDateTime?: string;
+          webUrl?: string;
+          parentReference?: { id?: string; path?: string };
+        }>;
+      };
+      return (data.value || [])
+        .filter((item) => item.name.toLowerCase().endsWith('.yantra-vault'))
+        .map((item) => {
+          const rawPath = item.parentReference?.path || '';
+          const cleanedFolder = rawPath.replace(/^\/drive\/root:?\/?/i, '') || 'OneDrive';
+          return {
+            id: item.id,
+            name: item.name,
+            provider: 'onedrive',
+            folderId: item.parentReference?.id,
+            folderName: cleanedFolder,
+            modifiedTime: item.lastModifiedDateTime,
+            shareUrl: item.webUrl,
+          };
+        });
+    }
+
+    return [];
+  }
+
+  /**
+   * Moves a .yantra-vault file to Google Drive Trash or OneDrive Recycle Bin.
+   * Returns true if a cloud file was trashed, false if not found or local.
+   */
+  public async trashVaultFile(options: {
+    provider: StorageProvider;
+    fileId?: string;
+    folderId?: string;
+    folderName?: string;
+    fileName: string;
+  }): Promise<boolean> {
+    if (options.provider === 'local') return false;
+
+    const fullFileName = options.fileName.toLowerCase().endsWith('.yantra-vault')
+      ? options.fileName
+      : `${options.fileName}.yantra-vault`;
+
+    if (options.provider === 'google-drive') {
+      const token = this.getGoogleToken();
+      if (!token) throw new Error('Sign in with Google first to delete a Google Drive vault.');
+
+      let targetFileId = options.fileId;
+      if (!targetFileId) {
+        let targetFolderId = options.folderId;
+        const leafFolder = normalizeLeafFolderName(options.folderName);
+        if (!targetFolderId && leafFolder) {
+          targetFolderId = await this.findGoogleDriveFolder(token, leafFolder);
+        }
+        const qParts = [`trashed = false`, `name = '${fullFileName.replace(/'/g, "\\'")}'`];
+        if (targetFolderId) qParts.push(`'${targetFolderId}' in parents`);
+        const q = encodeURIComponent(qParts.join(' and '));
+        const listRes = await fetch(
+          `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime%20desc&fields=files(id)&pageSize=1`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (listRes.ok) {
+          const listData = (await listRes.json()) as { files?: Array<{ id: string }> };
+          targetFileId = listData.files?.[0]?.id;
+        }
+      }
+
+      if (!targetFileId) return false;
+
+      const patchRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(targetFileId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ trashed: true }),
+        }
+      );
+      if (patchRes.status === 404) return false;
+      if (!patchRes.ok) {
+        throw new Error(`Failed to move vault file to Google Drive Trash (HTTP ${patchRes.status}).`);
+      }
+      return true;
+    }
+
+    if (options.provider === 'onedrive') {
+      const token = this.getOneDriveToken();
+      if (!token) throw new Error('Sign in with Microsoft first to delete a OneDrive vault.');
+
+      let deleteUrl = '';
+      if (options.fileId) {
+        deleteUrl = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(options.fileId)}`;
+      } else if (options.folderId) {
+        deleteUrl = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(options.folderId)}:/${encodeURIComponent(fullFileName)}`;
+      } else {
+        const safeFolder = normalizeOneDriveFolderPath(options.folderName) || 'YantraVault';
+        const encodedFolder = safeFolder
+          .split('/')
+          .map((seg) => encodeURIComponent(seg))
+          .join('/');
+        deleteUrl = `https://graph.microsoft.com/v1.0/me/drive/root:/${encodedFolder}/${encodeURIComponent(fullFileName)}`;
+      }
+
+      const delRes = await fetch(deleteUrl, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (delRes.status === 404) return false;
+      if (!delRes.ok) {
+        throw new Error(`Failed to delete vault file from OneDrive (HTTP ${delRes.status}).`);
+      }
+      return true;
+    }
+
+    return false;
   }
 
   /** Ensure a single pre-designated folder exists directly under the cloud drive root. */
@@ -509,7 +713,6 @@ export class ByodStorage {
         ? data
         : new Uint8Array(data);
 
-    // Binary-safe multipart Blob so audio recordings (.wav/.m4a/.webm) upload without UTF-8 corruption
     const multipartBody = new Blob(
       [
         `--${boundary}\r\n`,
@@ -567,7 +770,6 @@ export class ByodStorage {
       '@microsoft.graph.downloadUrl'?: string;
     }> = [];
 
-    // Scope lookup to folderId or folderName when supplied so vaults in other folders are never mismatched
     if (options.folderId) {
       const res = await fetch(
         `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(options.folderId)}/children?$top=100`,
