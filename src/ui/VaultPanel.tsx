@@ -10,6 +10,9 @@ export interface VaultPanelProps {
   onOpenKeyVaultModal?: (reason?: string) => void;
 }
 
+const SERIF_FONT = '"EB Garamond", Georgia, serif';
+const MONO_FONT = '"Space Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+
 export const VaultPanel: React.FC<VaultPanelProps> = ({
   auth,
   vaultManager,
@@ -146,12 +149,13 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   };
 
   const btnStyle: React.CSSProperties = {
-    padding: '8px 12px',
-    borderRadius: '6px',
-    border: '1px solid #C8BFB2',
-    background: '#FAF7F0',
-    color: '#2B2622',
-    fontSize: '12.5px',
+    padding: '8px 13px',
+    borderRadius: '7px',
+    border: '1px solid rgba(92, 64, 51, 0.28)',
+    background: '#FAF8F3',
+    color: '#1C1E21',
+    fontFamily: SERIF_FONT,
+    fontSize: '14px',
     fontWeight: 600,
     cursor: 'pointer',
   };
@@ -159,17 +163,18 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   const primaryBtnStyle: React.CSSProperties = {
     ...btnStyle,
     borderColor: '#B8411E',
-    background: '#D8522B',
+    background: 'linear-gradient(180deg, #E87A36 0%, #D8522B 100%)',
     color: '#FAF8F3',
   };
 
   const inputStyle: React.CSSProperties = {
-    padding: '8px 10px',
-    borderRadius: '6px',
-    border: '1px solid #C8BFB2',
-    background: '#FBF8F1',
-    color: '#2B2622',
-    fontSize: '12.5px',
+    padding: '8px 11px',
+    borderRadius: '7px',
+    border: '1px solid rgba(92, 64, 51, 0.28)',
+    background: '#EFECE4',
+    color: '#1C1E21',
+    fontFamily: MONO_FONT,
+    fontSize: '12px',
     width: '100%',
     boxSizing: 'border-box',
   };
@@ -180,27 +185,42 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       <div
         key={tick}
         style={{
-          padding: '16px',
+          padding: '18px',
           borderRadius: '10px',
-          border: '1px solid #D6CFC4',
-          background: '#FAF7F0',
+          border: '1px solid rgba(92, 64, 51, 0.24)',
+          background: '#FAF8F3',
+          color: '#1C1E21',
+          fontFamily: SERIF_FONT,
           display: 'grid',
-          gap: '10px',
+          gap: '12px',
         }}
       >
         <div>
+          <div
+            style={{
+              fontFamily: MONO_FONT,
+              fontSize: '10px',
+              letterSpacing: '0.1em',
+              color: '#5C4033',
+              marginBottom: '4px',
+            }}
+          >
+            ECOSYSTEM KEY VAULT · {vaultStatus.toUpperCase()}
+          </div>
           <h3
             style={{
               margin: 0,
-              fontFamily: 'Garamond, "EB Garamond", Georgia, serif',
-              fontSize: '20px',
+              fontFamily: SERIF_FONT,
+              fontSize: '21px',
+              fontWeight: 700,
+              color: '#1C1E21',
             }}
           >
             {vaultStatus === 'unconfigured'
               ? 'No Ecosystem Key Vault Configured'
               : 'Ecosystem Key Vault is Locked'}
           </h3>
-          <div style={{ fontSize: '13px', color: '#635B52', marginTop: 4 }}>
+          <div style={{ fontSize: '14.5px', color: '#5C4033', marginTop: 4, lineHeight: 1.45 }}>
             {vaultStatus === 'unconfigured'
               ? 'Create a new Ecosystem Key Vault or scan your cloud drive for an existing vault to store API keys.'
               : 'Unlock your Ecosystem Key Vault in the Key Vault modal to view or edit API keys.'}
@@ -228,29 +248,42 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   }
 
   return (
-    <div key={tick} style={{ display: 'grid', gap: '16px' }}>
+    <div key={tick} style={{ display: 'grid', gap: '16px', fontFamily: SERIF_FONT, color: '#1C1E21' }}>
       <section
         style={{
-          padding: '16px',
+          padding: '18px',
           borderRadius: '10px',
-          border: '1px solid #D6CFC4',
-          background: '#FAF7F0',
+          border: '1px solid rgba(92, 64, 51, 0.24)',
+          background: '#FAF8F3',
           display: 'grid',
           gap: '12px',
         }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
           <div>
+            <div
+              style={{
+                fontFamily: MONO_FONT,
+                fontSize: '10px',
+                letterSpacing: '0.1em',
+                color: '#5C4033',
+                marginBottom: '3px',
+              }}
+            >
+              BYOK CREDENTIALS · {isOwner ? 'OWNER VAULT' : 'SHARED ACCESS'}
+            </div>
             <h3
               style={{
                 margin: 0,
-                fontFamily: 'Garamond, "EB Garamond", Georgia, serif',
-                fontSize: '20px',
+                fontFamily: SERIF_FONT,
+                fontSize: '21px',
+                fontWeight: 700,
+                color: '#1C1E21',
               }}
             >
               Selected Models &amp; API Keys
             </h3>
-            <div style={{ fontSize: '12px', color: '#635B52', marginTop: 2 }}>
+            <div style={{ fontSize: '14px', color: '#5C4033', marginTop: 3, lineHeight: 1.45 }}>
               Providers shown below come from your selected models in Tab 1 (Model Registry). Models
               without a saved key are excluded from process mapping.
             </div>
@@ -267,11 +300,11 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
         </div>
 
         {!isOwner ? (
-          <p style={{ margin: 0, fontSize: '13px', color: '#635B52' }}>
+          <p style={{ margin: 0, fontSize: '14.5px', color: '#5C4033' }}>
             Connected via Shared Access. API keys are active in memory only; saving and editing are disabled in shared mode.
           </p>
         ) : activeProviders.length === 0 ? (
-          <p style={{ margin: 0, fontSize: '13px', color: '#635B52' }}>
+          <p style={{ margin: 0, fontSize: '14.5px', color: '#5C4033' }}>
             No cloud models are currently selected. Select models from Yantra Kosh in the{' '}
             <strong>Model Registry</strong> tab first.
           </p>
@@ -285,25 +318,30 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                   key={lab.id}
                   style={{
                     display: 'grid',
-                    gap: '6px',
-                    padding: '10px 12px',
+                    gap: '8px',
+                    padding: '12px 14px',
                     borderRadius: '8px',
-                    border: maskedVal ? '1px solid #E5DED2' : '1px solid #D8522B',
-                    background: '#FBF8F1',
+                    border: maskedVal
+                      ? '1px solid rgba(92, 64, 51, 0.22)'
+                      : '1px solid #D8522B',
+                    background: '#EFECE4',
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                     <div>
-                      <strong style={{ fontSize: '13.5px' }}>{lab.name}</strong>
-                      <div style={{ fontSize: '11.5px', color: '#756C62' }}>
+                      <strong style={{ fontSize: '16px', fontWeight: 700, color: '#1C1E21' }}>
+                        {lab.name}
+                      </strong>
+                      <div style={{ fontSize: '13.5px', color: '#5C4033' }}>
                         Selected models: {lab.modelNames.join(', ')}
                       </div>
                     </div>
                     <span
                       style={{
-                        fontFamily: 'ui-monospace, monospace',
+                        fontFamily: MONO_FONT,
                         fontSize: '10.5px',
-                        color: maskedVal ? '#2E6B3E' : '#A33E2B',
+                        letterSpacing: '0.04em',
+                        color: maskedVal ? '#2E6B3E' : '#B8411E',
                       }}
                     >
                       {maskedVal ? `● SAVED (${maskedVal})` : '○ KEY REQUIRED'}
@@ -312,8 +350,8 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
 
                   {!isEditing && maskedVal ? (
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                      <span style={{ fontSize: '12px', color: '#4B6352' }}>
-                        Stored in {keyVaultCfg.provider} / {keyVaultCfg.folderName}
+                      <span style={{ fontFamily: MONO_FONT, fontSize: '11px', color: '#5C4033' }}>
+                        {keyVaultCfg.provider} / {keyVaultCfg.folderName}
                       </span>
                       <button
                         type="button"
@@ -332,11 +370,11 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                           setDraftKeys((prev) => ({ ...prev, [lab.id]: e.target.value }))
                         }
                         placeholder={maskedVal ? 'Paste new API key to replace' : `Enter ${lab.name} API key`}
-                        style={{ ...inputStyle, flex: 1 }}
+                        style={{ ...inputStyle, background: '#FAF8F3', flex: 1 }}
                       />
                       <button
                         type="button"
-                        style={btnStyle}
+                        style={primaryBtnStyle}
                         disabled={isSaving || !(draftKeys[lab.id] || '').trim()}
                         onClick={() => void handleSaveKey(lab.id)}
                       >
@@ -365,10 +403,10 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
         {unusedVaultProviders.length > 0 && (
           <div
             style={{
-              fontSize: '11.5px',
-              color: '#756C62',
-              borderTop: '1px solid #E5DED2',
-              paddingTop: '8px',
+              fontSize: '13.5px',
+              color: '#5C4033',
+              borderTop: '1px solid rgba(92, 64, 51, 0.18)',
+              paddingTop: '10px',
             }}
           >
             Other ecosystem keys stored in this vault (ignored in this app&apos;s process mapping,
@@ -380,23 +418,38 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       {isOwner && (
         <section
           style={{
-            padding: '16px',
+            padding: '18px',
             borderRadius: '10px',
-            border: '1px solid #D6CFC4',
-            background: '#FAF7F0',
+            border: '1px solid rgba(92, 64, 51, 0.24)',
+            background: '#FAF8F3',
             display: 'grid',
             gap: '12px',
           }}
         >
-          <h3
-            style={{
-              margin: 0,
-              fontFamily: 'Garamond, "EB Garamond", Georgia, serif',
-              fontSize: '20px',
-            }}
-          >
-            Shared Access &amp; Revocation
-          </h3>
+          <div>
+            <div
+              style={{
+                fontFamily: MONO_FONT,
+                fontSize: '10px',
+                letterSpacing: '0.1em',
+                color: '#5C4033',
+                marginBottom: '3px',
+              }}
+            >
+              READ-ONLY DELEGATION
+            </div>
+            <h3
+              style={{
+                margin: 0,
+                fontFamily: SERIF_FONT,
+                fontSize: '21px',
+                fontWeight: 700,
+                color: '#1C1E21',
+              }}
+            >
+              Shared Access &amp; Revocation
+            </h3>
+          </div>
 
           <div style={{ display: 'grid', gap: '8px' }}>
             <input
@@ -404,7 +457,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
               value={inviteLabel}
               onChange={(e) => setInviteLabel(e.target.value)}
               placeholder="Recipient label (e.g. Family, Teammate)"
-              style={inputStyle}
+              style={{ ...inputStyle, fontFamily: SERIF_FONT, fontSize: '14.5px' }}
             />
             <input
               type="text"
@@ -428,11 +481,14 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
           </div>
 
           {issuedInvites.length > 0 && (
-            <div style={{ fontSize: '12px', color: '#5C544C', display: 'grid', gap: '4px' }}>
+            <div style={{ fontSize: '14px', color: '#5C4033', display: 'grid', gap: '4px' }}>
               <strong>Issued Invites ({issuedInvites.length}):</strong>
               {issuedInvites.map((inv) => (
                 <div key={inv.id}>
-                  · {inv.label} — {new Date(inv.issuedAt).toLocaleDateString()}
+                  · {inv.label} —{' '}
+                  <span style={{ fontFamily: MONO_FONT, fontSize: '11px' }}>
+                    {new Date(inv.issuedAt).toLocaleDateString()}
+                  </span>
                 </div>
               ))}
             </div>
@@ -440,7 +496,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
 
           <div
             style={{
-              borderTop: '1px solid #E5DED2',
+              borderTop: '1px solid rgba(92, 64, 51, 0.18)',
               paddingTop: '12px',
               display: 'flex',
               gap: '8px',
@@ -459,8 +515,8 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
               onClick={() => void handleRevokeRotate()}
               style={{
                 ...btnStyle,
-                borderColor: '#A33E2B',
-                color: '#A33E2B',
+                borderColor: '#B8411E',
+                color: '#B8411E',
               }}
             >
               Revoke &amp; Rotate Key
@@ -472,12 +528,12 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       {feedback && (
         <div
           style={{
-            padding: '10px 12px',
-            borderRadius: '6px',
-            background: '#F3EFE6',
-            border: '1px solid #C8BFB2',
-            fontSize: '12.5px',
-            color: '#3B342D',
+            padding: '10px 13px',
+            borderRadius: '7px',
+            background: '#EFECE4',
+            border: '1px solid rgba(92, 64, 51, 0.28)',
+            fontSize: '14px',
+            color: '#1C1E21',
           }}
         >
           {feedback}

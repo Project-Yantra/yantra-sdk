@@ -71,8 +71,16 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
         onAuthenticated();
       }
     };
+    const handleAuthError = (evt: Event) => {
+      const msg = (evt as CustomEvent<string>).detail;
+      if (msg) setError(msg);
+    };
     window.addEventListener('yantra:auth-updated', handleAuthUpdated);
-    return () => window.removeEventListener('yantra:auth-updated', handleAuthUpdated);
+    window.addEventListener('yantra:auth-error', handleAuthError);
+    return () => {
+      window.removeEventListener('yantra:auth-updated', handleAuthUpdated);
+      window.removeEventListener('yantra:auth-error', handleAuthError);
+    };
   }, [auth, onAuthenticated]);
 
   const handleSignIn = async (provider: AuthProvider) => {
