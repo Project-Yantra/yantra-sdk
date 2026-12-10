@@ -1,12 +1,14 @@
 import {
   ApiProtocol,
   ContentManifestItem,
+  DiscoveredCloudVaultFile,
   EncryptedEnvelope,
   GlobalModelCatalog,
   InviteDecryptedPayload,
   IssuedInviteRecord,
   KeyVaultDescriptor,
   KeyVaultPayload,
+  KeyVaultStatus,
   KeyVaultStorageConfig,
   LabKeyEntry,
   ModelCapability,
@@ -269,6 +271,13 @@ export class VaultManager {
     return this.activeVault !== null && this.activeRole === 'beneficiary';
   }
 
+  /** Explicit 3-state Key Vault status so the UI never displays a phantom "Locked" vault. */
+  public getKeyVaultStatus(): KeyVaultStatus {
+    if (this.activeVault !== null) return 'unlocked';
+    if (this.listVaultDescriptors().length > 0) return 'locked';
+    return 'unconfigured';
+  }
+
   public lockVault(): void {
     this.activeVault = null;
     this.activePassphrase = null;
@@ -336,6 +345,7 @@ export class VaultManager {
       storageProvider: desc.storageProvider,
       folderName: desc.folderName !== undefined ? desc.folderName.trim() : prev?.folderName,
       folderId: desc.folderId !== undefined ? desc.folderId : prev?.folderId,
+      fileId: desc.fileId !== undefined ? desc.fileId : prev?.fileId,
       fileName: desc.fileName.trim() || prev?.fileName || 'my-key-vault',
       shareUrl: desc.shareUrl || prev?.shareUrl,
       createdAt: desc.createdAt || prev?.createdAt || now,
@@ -384,6 +394,90 @@ export class VaultManager {
         localStorage.removeItem(ACTIVE_VAULT_DESC_KEY);
       }
     }
+  }
+
+  /**
+   * Activity 1 (Safe Unlink): Removes the Key Vault descriptor from Yantra and clears any
+   * Workspace vaultId references, while leaving the .yantra-vault file untouched in Drive/OneDrive.
+   */
+  public async unlinkVaultDescriptor(vaultId: string): Promise<void> {
+    const remaining = this.listVaultDescriptors().filter((d) => d.id !== vaultId);
+    this.memVaultDescriptors = remaining;
+    if (this.shouldUseLocalStorage()) {
+      localStorage.setItem(VAULT_DESCS_CACHE_KEY, JSON.stringify(remaining));
+    }
+
+    // Clear workspace vaultId pointers referencing this vault
+    const workspaces = this.listWorkspaces();
+    let wsChanged = false;
+    const updatedWorkspaces = workspaces.map((w) => {
+      if (w.vaultId === vaultId) {
+        wsChanged = true;
+        return { ...w, vaultId: undefined, updatedAt: new Date().toISOString() };
+      }
+      return w;
+    });
+    if (wsChanged) {
+      this.memWorkspaces = updatedWorkspaces;
+      if (this.shouldUseLocalStorage()) {
+        localStorage.setItem(WORKSPACES_CACHE_KEY, JSON.stringify(updatedWorkspaces));
+      }
+    }
+
+    const currentSavedDescId = this.shouldUseLocalStorage()
+      ? localStorage.getItem(ACTIVE_VAULT_DESC_KEY)
+      : this.memActiveVaultDescId;
+    if (currentSavedDescId === vaultId) {
+      this.setActiveVaultDescriptorId(remaining[0]?.id || null);
+    }
+
+    if (this.activeVaultId === vaultId) {
+      this.lockVault();
+    }
+
+    await this.pushWorkspacesToCloud();
+  }
+
+  /**
+   * Activity 2 (Delete & Trash): Moves the cloud .yantra-vault file to Google Drive Trash or
+   * OneDrive Recycle Bin, then unlinks the descriptor and locks memory. Works even when locked.
+   */
+  public async deleteVaultAndTrashFile(
+    vaultId: string
+  ): Promise<{ trashedInCloud: boolean; isLocal: boolean }> {
+    const desc = this.listVaultDescriptors().find((d) => d.id === vaultId);
+    const activeCfg =
+      this.activeVaultId === vaultId ? this.activeVault?.keyVaultStorage : undefined;
+
+    const provider = desc?.storageProvider || activeCfg?.provider || 'local';
+    const fileId = desc?.fileId || activeCfg?.fileId;
+    const folderId = desc?.folderId || activeCfg?.folderId;
+    const folderName = desc?.folderName || activeCfg?.folderName || 'YantraVault';
+    const fileName = desc?.fileName || activeCfg?.fileName || 'my-key-vault';
+
+    let trashedInCloud = false;
+    const isLocal = provider === 'local';
+
+    if (!isLocal && this.storage) {
+      trashedInCloud = await this.storage.trashVaultFile({
+        provider,
+        fileId,
+        folderId,
+        folderName,
+        fileName,
+      });
+    }
+
+    await this.unlinkVaultDescriptor(vaultId);
+    return { trashedInCloud, isLocal };
+  }
+
+  /** Scans Google Drive or OneDrive for any existing .yantra-vault files across all folders. */
+  public async discoverCloudVaultFiles(
+    provider?: StorageProvider
+  ): Promise<DiscoveredCloudVaultFile[]> {
+    const storage = this.requireStorage();
+    return storage.listVaultFilesInCloud(provider);
   }
 
   public listWorkspaces(): WorkspaceConfig[] {
@@ -572,7 +666,7 @@ export class VaultManager {
     remoteLocs.forEach(addLoc);
     localLocs.forEach(addLoc);
 
-    // 2. Merge & deduplicate vault descriptors (prefer newer updatedAt/createdAt)
+    // 2. Merge & deduplicate vault descriptors
     const descById = new Map<string, KeyVaultDescriptor>();
     [...remoteDescs, ...localDescs].forEach((d) => {
       if (!d?.id) return;
@@ -729,6 +823,7 @@ export class VaultManager {
           provider: specific.storageProvider,
           folderName: specific.folderName || 'YantraVault',
           folderId: specific.folderId,
+          fileId: specific.fileId,
           fileName: specific.fileName || 'my-key-vault',
         };
       }
@@ -739,6 +834,7 @@ export class VaultManager {
         provider: this.activeVault.keyVaultStorage.provider,
         folderName: this.activeVault.keyVaultStorage.folderName || 'YantraVault',
         folderId: this.activeVault.keyVaultStorage.folderId,
+        fileId: this.activeVault.keyVaultStorage.fileId,
         fileName: this.activeVault.keyVaultStorage.fileName || 'my-key-vault',
       };
     }
@@ -749,6 +845,7 @@ export class VaultManager {
         provider: desc.storageProvider,
         folderName: desc.folderName || 'YantraVault',
         folderId: desc.folderId,
+        fileId: desc.fileId,
         fileName: desc.fileName || 'my-key-vault',
       };
     }
@@ -800,11 +897,6 @@ export class VaultManager {
     }
   }
 
-  /**
-   * One-time seamless migration: if an older .yantra-vault contained stageAssignments
-   * or keyed providers and the active workspace hasn't selected models yet, hydrate
-   * the workspace cleanly so existing setups keep working without manual re-entry.
-   */
   private migrateLegacyVaultConfigToWorkspaceIfNeeded(): void {
     if (!this.activeVault || this.activeRole !== 'owner') return;
 
@@ -833,7 +925,6 @@ export class VaultManager {
       const seeded = new Set<string>();
       const disabled = new Set(this.activeVault.modelOverrides?.disabledModelIds || []);
 
-      // 1) Include any models explicitly bound in legacy stageAssignments
       const legacyRouting = nextRouting || this.activeVault.stageAssignments || {};
       for (const binding of Object.values(legacyRouting)) {
         if (binding?.modelId) {
@@ -841,8 +932,6 @@ export class VaultManager {
         }
       }
 
-      // 2) If catalog is loaded and no stage assignments existed, include catalog models
-      //    for providers that already have saved API keys (excluding legacy disabledModelIds)
       if (seeded.size === 0 && this.catalog?.labs) {
         for (const lab of this.catalog.labs) {
           if (!this.getProviderKey(lab.id)) continue;
@@ -1177,7 +1266,6 @@ export class VaultManager {
     }
   }
 
-  /** Returns all active curated models from yantra-kosh/catalog.json (for Tab 1 shortlist picker). */
   public listCatalogModels(): RegistryModel[] {
     if (!this.catalog) {
       void this.fetchGlobalCatalog().catch(() => {});
@@ -1205,7 +1293,6 @@ export class VaultManager {
     return results;
   }
 
-  /** Returns ONLY the models selected in the active Workspace (strictly curated opt-in). */
   public listAllModels(): RegistryModel[] {
     const selectedIds = new Set(this.getSelectedModelIds());
     if (selectedIds.size === 0) return [];
@@ -1242,7 +1329,6 @@ export class VaultManager {
       }
     }
 
-    // Preserve any legacy custom models still explicitly selected
     const overrides = this.getModelOverrides();
     const catalogIds = this.getCatalogModelIdSet();
     for (const custom of overrides.customModels) {
@@ -1277,14 +1363,12 @@ export class VaultManager {
     return Boolean(this.getProviderKey(providerId));
   }
 
-  /** Selected models whose provider currently has NO API key in the unlocked vault. */
   public getUnkeyedSelectedModels(): RegistryModel[] {
     return this.listAllModels().filter(
       (m) => m.protocol !== 'local' && !this.hasProviderKey(m.labId || m.provider)
     );
   }
 
-  /** Provider IDs that have saved keys in the unlocked vault but are NOT used by any selected model in this app. */
   public getUnusedVaultKeyProviders(): string[] {
     if (!this.activeVault) return [];
     const selected = this.listAllModels();
@@ -1332,10 +1416,6 @@ export class VaultManager {
     return { ok: true, labId: model.labId, labName: model.labName };
   }
 
-  /**
-   * Strict Selected ∩ Keyed intersection for Process Allocation dropdowns.
-   * Excludes any selected model missing an API key and ignores any vault keys for unselected models.
-   */
   public getEnabledModelsForStage(
     capability?: ModelCapability
   ): Array<{ labId: string; labName: string; model: ModelSpec }> {
@@ -1405,10 +1485,6 @@ export class VaultManager {
     return allCatalog.find((m) => m.id === modelId || m.id === aliased);
   }
 
-  /**
-   * Returns runnable models for a stage: strictly Selected ∩ Keyed (plus local models).
-   * Never falls back to unkeyed or unselected models.
-   */
   public getFunctionModels(_appId?: string, stageId?: string): RegistryModel[] {
     const selected = this.listAllModels();
     const runnable = selected.filter(
@@ -1598,10 +1674,10 @@ export class VaultManager {
       provider: resolvedProvider,
       folderName: resolvedFolder,
       folderId: resolvedFolderId,
+      fileId: currentCfg.fileId,
       fileName: resolvedFileName,
     };
 
-    // Strip app-specific routing from ecosystem vault saves while preserving all labKeys & invites
     const payloadToEncrypt: ExtendedKeyVaultPayload = {
       version: '2.0',
       ownerEmail: this.activeVault.ownerEmail,
@@ -1626,7 +1702,9 @@ export class VaultManager {
     );
 
     const finalFolderId = saved.folderId || resolvedFolderId;
+    const finalFileId = saved.fileId || currentCfg.fileId;
     this.activeVault.keyVaultStorage.folderId = finalFolderId;
+    this.activeVault.keyVaultStorage.fileId = finalFileId;
     if (saved.shareUrl) this.activeVaultUrl = saved.shareUrl;
 
     const desc = this.saveVaultDescriptor({
@@ -1636,6 +1714,7 @@ export class VaultManager {
       storageProvider: resolvedProvider,
       folderName: resolvedFolder,
       folderId: finalFolderId,
+      fileId: finalFileId,
       fileName: resolvedFileName,
       shareUrl: saved.shareUrl || this.activeVaultUrl || undefined,
     });
@@ -1685,6 +1764,7 @@ export class VaultManager {
 
     const finalFolderName = resolvedFolder || decrypted.keyVaultStorage?.folderName || 'YantraVault';
     const finalFolderId = picked.folderId || resolvedFolderId || decrypted.keyVaultStorage?.folderId;
+    const finalFileId = picked.fileId || existingDesc?.fileId || decrypted.keyVaultStorage?.fileId;
     const finalFileName =
       picked.name.replace(/\.yantra-vault$/i, '') || resolvedFileName || 'my-key-vault';
 
@@ -1692,6 +1772,7 @@ export class VaultManager {
       provider: resolvedProvider,
       folderName: finalFolderName,
       folderId: finalFolderId,
+      fileId: finalFileId,
       fileName: finalFileName,
     };
 
@@ -1707,6 +1788,7 @@ export class VaultManager {
       storageProvider: resolvedProvider,
       folderName: finalFolderName,
       folderId: finalFolderId,
+      fileId: finalFileId,
       fileName: finalFileName,
       shareUrl: picked.shareUrl || existingDesc?.shareUrl,
     });
