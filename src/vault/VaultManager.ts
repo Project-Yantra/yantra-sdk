@@ -7,10 +7,13 @@ import {
   IssuedInviteRecord,
   KeyVaultDescriptor,
   KeyVaultPayload,
+  KeyVaultStorageConfig,
   LabKeyEntry,
+  ModelCapability,
   ModelRegistryOverrides,
   ModelSpec,
   RegistryModel,
+  StageAssignmentsMap,
   StorageLocationConfig,
   StorageProvider,
   VaultRole,
@@ -29,16 +32,21 @@ export interface ProviderEndpointSpec {
   authPrefix: string;
 }
 
-export type VaultStageAssignments = Record<string, { labId: string; modelId: string }>;
+export type VaultStageAssignments = StageAssignmentsMap;
+
+export interface ModelRunnabilityCheck {
+  ok: boolean;
+  reason?: 'vault_locked' | 'not_selected' | 'missing_key' | 'not_found';
+  message?: string;
+  labId?: string;
+  labName?: string;
+}
 
 type ExtendedKeyVaultPayload = KeyVaultPayload & {
+  /** Legacy fields kept readable for seamless one-time migration into WorkspaceConfig */
   modelOverrides?: ModelRegistryOverrides;
   stageAssignments?: VaultStageAssignments;
-  keyVaultStorage?: {
-    provider: StorageProvider;
-    folderName: string;
-    fileName: string;
-  };
+  keyVaultStorage?: KeyVaultStorageConfig;
 };
 
 export interface CatalogCategory {
@@ -83,101 +91,100 @@ interface KoshCatalogRaw {
   providers?: KoshProviderRaw[];
 }
 
-// Built-in provider endpoint & auth map so catalog.json never needs hardcoded URLs
 const PROVIDER_MAP: Record<string, ProviderEndpointSpec> = {
   sarvam: {
     baseUrl: 'https://api.sarvam.ai',
-    protocol: 'sarvam' as ApiProtocol,
+    protocol: 'sarvam',
     authHeader: 'api-subscription-key',
     authPrefix: '',
   },
   google: {
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    protocol: 'google-gemini' as ApiProtocol,
+    protocol: 'google-gemini',
     authHeader: 'x-goog-api-key',
     authPrefix: '',
   },
   gemini: {
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    protocol: 'google-gemini' as ApiProtocol,
+    protocol: 'google-gemini',
     authHeader: 'x-goog-api-key',
     authPrefix: '',
   },
   subq: {
     baseUrl: 'https://api.subq.ai/v1',
-    protocol: 'openai-compatible' as ApiProtocol,
+    protocol: 'openai-compatible',
     authHeader: 'Authorization',
     authPrefix: 'Bearer',
   },
   openai: {
     baseUrl: 'https://api.openai.com/v1',
-    protocol: 'openai-compatible' as ApiProtocol,
+    protocol: 'openai-compatible',
     authHeader: 'Authorization',
     authPrefix: 'Bearer',
   },
   anthropic: {
     baseUrl: 'https://api.anthropic.com/v1',
-    protocol: 'anthropic' as ApiProtocol,
+    protocol: 'anthropic',
     authHeader: 'x-api-key',
     authPrefix: '',
   },
   groq: {
     baseUrl: 'https://api.groq.com/openai/v1',
-    protocol: 'openai-compatible' as ApiProtocol,
+    protocol: 'openai-compatible',
     authHeader: 'Authorization',
     authPrefix: 'Bearer',
   },
   zai: {
     baseUrl: 'https://api.z.ai/api/paas/v4',
-    protocol: 'openai-compatible' as ApiProtocol,
+    protocol: 'openai-compatible',
     authHeader: 'Authorization',
     authPrefix: 'Bearer',
   },
   deepseek: {
     baseUrl: 'https://api.deepseek.com/v1',
-    protocol: 'openai-compatible' as ApiProtocol,
+    protocol: 'openai-compatible',
     authHeader: 'Authorization',
     authPrefix: 'Bearer',
   },
   alibaba: {
     baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
-    protocol: 'openai-compatible' as ApiProtocol,
+    protocol: 'openai-compatible',
     authHeader: 'Authorization',
     authPrefix: 'Bearer',
   },
   mistral: {
     baseUrl: 'https://api.mistral.ai/v1',
-    protocol: 'openai-compatible' as ApiProtocol,
+    protocol: 'openai-compatible',
     authHeader: 'Authorization',
     authPrefix: 'Bearer',
   },
   moonshot: {
     baseUrl: 'https://api.moonshot.ai/v1',
-    protocol: 'openai-compatible' as ApiProtocol,
+    protocol: 'openai-compatible',
     authHeader: 'Authorization',
     authPrefix: 'Bearer',
   },
   minimax: {
     baseUrl: 'https://api.minimax.io/v1',
-    protocol: 'openai-compatible' as ApiProtocol,
+    protocol: 'openai-compatible',
     authHeader: 'Authorization',
     authPrefix: 'Bearer',
   },
   xai: {
     baseUrl: 'https://api.x.ai/v1',
-    protocol: 'openai-compatible' as ApiProtocol,
+    protocol: 'openai-compatible',
     authHeader: 'Authorization',
     authPrefix: 'Bearer',
   },
   liquid: {
     baseUrl: 'https://api.liquid.ai/openai/v1',
-    protocol: 'openai-compatible' as ApiProtocol,
+    protocol: 'openai-compatible',
     authHeader: 'Authorization',
     authPrefix: 'Bearer',
   },
   voyage: {
     baseUrl: 'https://api.voyageai.com/v1',
-    protocol: 'openai-compatible' as ApiProtocol,
+    protocol: 'openai-compatible',
     authHeader: 'Authorization',
     authPrefix: 'Bearer',
   },
@@ -187,6 +194,9 @@ const STORAGE_LOCS_CACHE_KEY = 'sutra_storage_locations_v2';
 const VAULT_DESCS_CACHE_KEY = 'sutra_vault_descriptors_v2';
 const WORKSPACES_CACHE_KEY = 'sutra_workspaces_v2';
 const ACTIVE_WORKSPACE_KEY = 'sutra_active_workspace_id_v2';
+const ACTIVE_VAULT_DESC_KEY = 'sutra_active_vault_descriptor_id_v2';
+const LOCAL_SELECTED_MODELS_KEY = 'sutra_selected_models_v2';
+const LOCAL_STAGE_ASSIGNMENTS_KEY = 'sutra_stage_assignments_v2';
 const DEFAULT_CLOUD_CACHE_FOLDER = 'saar_cache';
 const CLOUD_CACHE_FILENAME = 'workspaces.json';
 
@@ -194,6 +204,7 @@ export interface CloudWorkspaceCachePayload {
   version: string;
   updatedAt: string;
   activeWorkspaceId: string | null;
+  activeVaultDescriptorId?: string | null;
   storageLocations: StorageLocationConfig[];
   vaultDescriptors: KeyVaultDescriptor[];
   workspaces: WorkspaceConfig[];
@@ -213,6 +224,7 @@ export class VaultManager {
   private memVaultDescriptors: KeyVaultDescriptor[] | null = null;
   private memWorkspaces: WorkspaceConfig[] | null = null;
   private memActiveWorkspaceId: string | null = null;
+  private memActiveVaultDescId: string | null = null;
 
   constructor(
     private auth?: YantraAuth,
@@ -253,6 +265,10 @@ export class VaultManager {
     return this.storage;
   }
 
+  private isReadOnlySharedSession(): boolean {
+    return this.activeVault !== null && this.activeRole === 'beneficiary';
+  }
+
   public lockVault(): void {
     this.activeVault = null;
     this.activePassphrase = null;
@@ -261,9 +277,12 @@ export class VaultManager {
     this.activeRole = 'owner';
   }
 
-  // --- 0. LOCAL METADATA CACHE (WORKSPACES, STORAGES, VAULT DESCRIPTORS) ---
+  // --- 0. METADATA CACHE (WORKSPACES, STORAGE LOCATIONS, KEY VAULT DESCRIPTORS) ---
 
   public listStorageLocations(): StorageLocationConfig[] {
+    if (!this.shouldUseLocalStorage() && this.memStorageLocations) {
+      return this.memStorageLocations;
+    }
     try {
       const raw = localStorage.getItem(STORAGE_LOCS_CACHE_KEY);
       return raw ? (JSON.parse(raw) as StorageLocationConfig[]) : [];
@@ -285,11 +304,17 @@ export class VaultManager {
       createdAt: new Date().toISOString(),
     };
     const next = [record, ...existing.filter((x) => x.id !== record.id)];
-    localStorage.setItem(STORAGE_LOCS_CACHE_KEY, JSON.stringify(next));
+    this.memStorageLocations = next;
+    if (this.shouldUseLocalStorage()) {
+      localStorage.setItem(STORAGE_LOCS_CACHE_KEY, JSON.stringify(next));
+    }
     return record;
   }
 
   public listVaultDescriptors(): KeyVaultDescriptor[] {
+    if (!this.shouldUseLocalStorage() && this.memVaultDescriptors) {
+      return this.memVaultDescriptors;
+    }
     try {
       const raw = localStorage.getItem(VAULT_DESCS_CACHE_KEY);
       return raw ? (JSON.parse(raw) as KeyVaultDescriptor[]) : [];
@@ -299,24 +324,72 @@ export class VaultManager {
   }
 
   public saveVaultDescriptor(
-    desc: Omit<KeyVaultDescriptor, 'id' | 'createdAt'> & { id?: string }
+    desc: Omit<KeyVaultDescriptor, 'id' | 'createdAt'> & { id?: string; createdAt?: string }
   ): KeyVaultDescriptor {
     const existing = this.listVaultDescriptors();
+    const prev = desc.id ? existing.find((x) => x.id === desc.id) : undefined;
+    const now = new Date().toISOString();
     const record: KeyVaultDescriptor = {
       id: desc.id || `vlt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      name: desc.name.trim() || 'Personal Vault',
+      name: desc.name.trim() || prev?.name || 'Personal Key Vault',
       role: desc.role,
       storageProvider: desc.storageProvider,
-      fileName: desc.fileName.trim() || 'my-key-vault',
-      shareUrl: desc.shareUrl,
-      createdAt: new Date().toISOString(),
+      folderName: desc.folderName !== undefined ? desc.folderName.trim() : prev?.folderName,
+      folderId: desc.folderId !== undefined ? desc.folderId : prev?.folderId,
+      fileName: desc.fileName.trim() || prev?.fileName || 'my-key-vault',
+      shareUrl: desc.shareUrl || prev?.shareUrl,
+      createdAt: desc.createdAt || prev?.createdAt || now,
+      updatedAt: now,
     };
     const next = [record, ...existing.filter((x) => x.id !== record.id)];
-    localStorage.setItem(VAULT_DESCS_CACHE_KEY, JSON.stringify(next));
+    this.memVaultDescriptors = next;
+    if (this.shouldUseLocalStorage()) {
+      localStorage.setItem(VAULT_DESCS_CACHE_KEY, JSON.stringify(next));
+    }
     return record;
   }
 
+  public getActiveVaultDescriptor(): KeyVaultDescriptor | null {
+    const all = this.listVaultDescriptors();
+    if (all.length === 0) return null;
+
+    if (this.activeVaultId) {
+      const byActive = all.find((d) => d.id === this.activeVaultId);
+      if (byActive) return byActive;
+    }
+
+    const activeWs = this.getActiveWorkspace();
+    if (activeWs?.vaultId) {
+      const byWs = all.find((d) => d.id === activeWs.vaultId);
+      if (byWs) return byWs;
+    }
+
+    const persistedId = this.shouldUseLocalStorage()
+      ? localStorage.getItem(ACTIVE_VAULT_DESC_KEY)
+      : this.memActiveVaultDescId;
+    if (persistedId) {
+      const bySaved = all.find((d) => d.id === persistedId);
+      if (bySaved) return bySaved;
+    }
+
+    return all[0] || null;
+  }
+
+  public setActiveVaultDescriptorId(vaultId: string | null): void {
+    this.memActiveVaultDescId = vaultId;
+    if (this.shouldUseLocalStorage()) {
+      if (vaultId) {
+        localStorage.setItem(ACTIVE_VAULT_DESC_KEY, vaultId);
+      } else {
+        localStorage.removeItem(ACTIVE_VAULT_DESC_KEY);
+      }
+    }
+  }
+
   public listWorkspaces(): WorkspaceConfig[] {
+    if (!this.shouldUseLocalStorage() && this.memWorkspaces) {
+      return this.memWorkspaces;
+    }
     try {
       const raw = localStorage.getItem(WORKSPACES_CACHE_KEY);
       return raw ? (JSON.parse(raw) as WorkspaceConfig[]) : [];
@@ -329,29 +402,56 @@ export class VaultManager {
     ws: Omit<WorkspaceConfig, 'id' | 'updatedAt'> & { id?: string }
   ): WorkspaceConfig {
     const existing = this.listWorkspaces();
+    const prev = ws.id ? existing.find((x) => x.id === ws.id) : undefined;
     const record: WorkspaceConfig = {
       id: ws.id || `ws_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      name: ws.name.trim() || 'Personal Workspace',
+      name: ws.name.trim() || prev?.name || 'Personal Workspace',
+      appId: ws.appId ?? prev?.appId,
       storageId: ws.storageId,
-      vaultId: ws.vaultId,
+      vaultId: ws.vaultId !== undefined ? ws.vaultId : prev?.vaultId,
+      selectedModelIds:
+        ws.selectedModelIds !== undefined ? ws.selectedModelIds : prev?.selectedModelIds,
+      stageAssignments:
+        ws.stageAssignments !== undefined ? ws.stageAssignments : prev?.stageAssignments,
       updatedAt: new Date().toISOString(),
     };
     const next = [record, ...existing.filter((x) => x.id !== record.id)];
-    localStorage.setItem(WORKSPACES_CACHE_KEY, JSON.stringify(next));
+    this.memWorkspaces = next;
+    if (this.shouldUseLocalStorage()) {
+      localStorage.setItem(WORKSPACES_CACHE_KEY, JSON.stringify(next));
+    }
     this.setActiveWorkspace(record.id);
     return record;
   }
 
+  public setWorkspaceVaultId(workspaceId: string, vaultId?: string): WorkspaceConfig | null {
+    const existing = this.listWorkspaces();
+    const match = existing.find((w) => w.id === workspaceId);
+    if (!match) return null;
+    return this.saveWorkspace({
+      ...match,
+      vaultId: vaultId || undefined,
+    });
+  }
+
   public deleteWorkspace(workspaceId: string): void {
     const next = this.listWorkspaces().filter((w) => w.id !== workspaceId);
-    localStorage.setItem(WORKSPACES_CACHE_KEY, JSON.stringify(next));
-    if (localStorage.getItem(ACTIVE_WORKSPACE_KEY) === workspaceId) {
-      localStorage.removeItem(ACTIVE_WORKSPACE_KEY);
+    this.memWorkspaces = next;
+    if (this.shouldUseLocalStorage()) {
+      localStorage.setItem(WORKSPACES_CACHE_KEY, JSON.stringify(next));
+      if (localStorage.getItem(ACTIVE_WORKSPACE_KEY) === workspaceId) {
+        localStorage.removeItem(ACTIVE_WORKSPACE_KEY);
+      }
+    }
+    if (this.memActiveWorkspaceId === workspaceId) {
+      this.memActiveWorkspaceId = null;
     }
   }
 
   public getActiveWorkspace(): WorkspaceConfig | null {
-    const activeId = localStorage.getItem(ACTIVE_WORKSPACE_KEY);
+    const activeId = this.shouldUseLocalStorage()
+      ? localStorage.getItem(ACTIVE_WORKSPACE_KEY)
+      : this.memActiveWorkspaceId;
     const all = this.listWorkspaces();
     if (activeId) {
       const match = all.find((w) => w.id === activeId);
@@ -379,12 +479,14 @@ export class VaultManager {
     storageLocations: StorageLocationConfig[],
     vaultDescriptors: KeyVaultDescriptor[],
     workspaces: WorkspaceConfig[],
-    activeWorkspaceId: string | null
+    activeWorkspaceId: string | null,
+    activeVaultDescriptorId: string | null
   ): void {
     this.memStorageLocations = storageLocations;
     this.memVaultDescriptors = vaultDescriptors;
     this.memWorkspaces = workspaces;
     this.memActiveWorkspaceId = activeWorkspaceId;
+    this.memActiveVaultDescId = activeVaultDescriptorId;
 
     if (this.shouldUseLocalStorage()) {
       try {
@@ -396,16 +498,17 @@ export class VaultManager {
         } else {
           localStorage.removeItem(ACTIVE_WORKSPACE_KEY);
         }
+        if (activeVaultDescriptorId) {
+          localStorage.setItem(ACTIVE_VAULT_DESC_KEY, activeVaultDescriptorId);
+        } else {
+          localStorage.removeItem(ACTIVE_VAULT_DESC_KEY);
+        }
       } catch {
         // ignore storage errors
       }
     }
   }
 
-  /**
-   * Ensure the root cloud cache folder (default: saar_cache) exists on the signed-in cloud drive,
-   * read workspaces.json, merge with any existing local cache (Phase 1 migration), and write back.
-   */
   public async syncWorkspacesWithCloud(): Promise<{
     workspaces: WorkspaceConfig[];
     synced: boolean;
@@ -423,18 +526,21 @@ export class VaultManager {
       cloudProvider
     );
 
-    const localLocs = this.shouldUseLocalStorage() ? this.listStorageLocations() : this.memStorageLocations || [];
-    const localDescs = this.shouldUseLocalStorage() ? this.listVaultDescriptors() : this.memVaultDescriptors || [];
-    const localWs = this.shouldUseLocalStorage() ? this.listWorkspaces() : this.memWorkspaces || [];
+    const localLocs = this.listStorageLocations();
+    const localDescs = this.listVaultDescriptors();
+    const localWs = this.listWorkspaces();
     const localActiveId = this.shouldUseLocalStorage()
       ? localStorage.getItem(ACTIVE_WORKSPACE_KEY)
       : this.memActiveWorkspaceId;
+    const localActiveVaultId = this.shouldUseLocalStorage()
+      ? localStorage.getItem(ACTIVE_VAULT_DESC_KEY)
+      : this.memActiveVaultDescId;
 
     const remoteLocs = Array.isArray(remote?.storageLocations) ? remote.storageLocations : [];
     const remoteDescs = Array.isArray(remote?.vaultDescriptors) ? remote.vaultDescriptors : [];
     const remoteWs = Array.isArray(remote?.workspaces) ? remote.workspaces : [];
 
-    // 1. Merge & deduplicate storage locations (by id AND by provider+folderId/folderName)
+    // 1. Merge & deduplicate storage locations
     const locById = new Map<string, StorageLocationConfig>();
     const locKeyToId = new Map<string, string>();
     const locIdRemap = new Map<string, string>();
@@ -466,13 +572,23 @@ export class VaultManager {
     remoteLocs.forEach(addLoc);
     localLocs.forEach(addLoc);
 
-    // 2. Merge & deduplicate vault descriptors
+    // 2. Merge & deduplicate vault descriptors (prefer newer updatedAt/createdAt)
     const descById = new Map<string, KeyVaultDescriptor>();
     [...remoteDescs, ...localDescs].forEach((d) => {
-      if (d?.id && !descById.has(d.id)) descById.set(d.id, d);
+      if (!d?.id) return;
+      const existing = descById.get(d.id);
+      if (!existing) {
+        descById.set(d.id, d);
+      } else {
+        const incomingTime = Date.parse(d.updatedAt || d.createdAt || '') || 0;
+        const existingTime = Date.parse(existing.updatedAt || existing.createdAt || '') || 0;
+        if (incomingTime > existingTime) {
+          descById.set(d.id, { ...existing, ...d });
+        }
+      }
     });
 
-    // 3. Merge & deduplicate workspaces (by id AND by storageId + lowercase name)
+    // 3. Merge & deduplicate workspaces
     const wsById = new Map<string, WorkspaceConfig>();
     const wsKeyToId = new Map<string, string>();
 
@@ -490,7 +606,7 @@ export class VaultManager {
         const incomingTime = Date.parse(normalized.updatedAt || '') || 0;
         const existingTime = Date.parse(existing.updatedAt || '') || 0;
         if (incomingTime > existingTime) {
-          wsById.set(targetId, { ...normalized, id: targetId });
+          wsById.set(targetId, { ...existing, ...normalized, id: targetId });
         }
       } else {
         wsById.set(normalized.id, normalized);
@@ -511,13 +627,27 @@ export class VaultManager {
       (localActiveId && wsById.has(localActiveId) ? localActiveId : null) ||
       mergedWs[0]?.id ||
       null;
+    const mergedActiveVaultId =
+      (remote?.activeVaultDescriptorId && descById.has(remote.activeVaultDescriptorId)
+        ? remote.activeVaultDescriptorId
+        : null) ||
+      (localActiveVaultId && descById.has(localActiveVaultId) ? localActiveVaultId : null) ||
+      mergedDescs[0]?.id ||
+      null;
 
-    this.writeMetadataCache(mergedLocs, mergedDescs, mergedWs, mergedActiveId);
+    this.writeMetadataCache(
+      mergedLocs,
+      mergedDescs,
+      mergedWs,
+      mergedActiveId,
+      mergedActiveVaultId
+    );
 
     const payload: CloudWorkspaceCachePayload = {
-      version: '1.0',
+      version: '2.0',
       updatedAt: new Date().toISOString(),
       activeWorkspaceId: mergedActiveId,
+      activeVaultDescriptorId: mergedActiveVaultId,
       storageLocations: mergedLocs,
       vaultDescriptors: mergedDescs,
       workspaces: mergedWs,
@@ -526,6 +656,7 @@ export class VaultManager {
     const remoteSignature = remote
       ? JSON.stringify({
           activeWorkspaceId: remote.activeWorkspaceId || null,
+          activeVaultDescriptorId: remote.activeVaultDescriptorId || null,
           storageLocations: remote.storageLocations || [],
           vaultDescriptors: remote.vaultDescriptors || [],
           workspaces: remote.workspaces || [],
@@ -533,6 +664,7 @@ export class VaultManager {
       : '';
     const mergedSignature = JSON.stringify({
       activeWorkspaceId: mergedActiveId,
+      activeVaultDescriptorId: mergedActiveVaultId,
       storageLocations: mergedLocs,
       vaultDescriptors: mergedDescs,
       workspaces: mergedWs,
@@ -554,15 +686,15 @@ export class VaultManager {
     return { workspaces: mergedWs, synced: true, provider: cloudProvider };
   }
 
-  /** Push the current workspace & storage location metadata to saar_cache/workspaces.json. */
   public async pushWorkspacesToCloud(): Promise<boolean> {
     const cloudProvider = this.getActiveCloudStorageProvider();
     if (!cloudProvider || !this.storage) return false;
 
     const payload: CloudWorkspaceCachePayload = {
-      version: '1.0',
+      version: '2.0',
       updatedAt: new Date().toISOString(),
       activeWorkspaceId: this.getActiveWorkspace()?.id || null,
+      activeVaultDescriptorId: this.getActiveVaultDescriptor()?.id || null,
       storageLocations: this.listStorageLocations(),
       vaultDescriptors: this.listVaultDescriptors(),
       workspaces: this.listWorkspaces(),
@@ -585,26 +717,206 @@ export class VaultManager {
     return this.activeVaultId;
   }
 
-  public getKeyVaultStorageConfig(): {
-    provider: StorageProvider;
-    folderName: string;
-    fileName: string;
-  } {
-    if (this.activeVault?.keyVaultStorage) {
-      return this.activeVault.keyVaultStorage;
+  /**
+   * Resolves the Key Vault's independent storage location strictly from the unlocked vault
+   * or saved KeyVaultDescriptor — never borrowing the active Workspace's folderId.
+   */
+  public getKeyVaultStorageConfig(preferredVaultId?: string): KeyVaultStorageConfig {
+    if (preferredVaultId) {
+      const specific = this.listVaultDescriptors().find((d) => d.id === preferredVaultId);
+      if (specific) {
+        return {
+          provider: specific.storageProvider,
+          folderName: specific.folderName || 'YantraVault',
+          folderId: specific.folderId,
+          fileName: specific.fileName || 'my-key-vault',
+        };
+      }
     }
-    const activeWs = this.getActiveWorkspace();
-    const loc = activeWs
-      ? this.listStorageLocations().find((s) => s.id === activeWs.storageId)
-      : undefined;
+
+    if (this.activeVault?.keyVaultStorage) {
+      return {
+        provider: this.activeVault.keyVaultStorage.provider,
+        folderName: this.activeVault.keyVaultStorage.folderName || 'YantraVault',
+        folderId: this.activeVault.keyVaultStorage.folderId,
+        fileName: this.activeVault.keyVaultStorage.fileName || 'my-key-vault',
+      };
+    }
+
+    const desc = this.getActiveVaultDescriptor();
+    if (desc) {
+      return {
+        provider: desc.storageProvider,
+        folderName: desc.folderName || 'YantraVault',
+        folderId: desc.folderId,
+        fileName: desc.fileName || 'my-key-vault',
+      };
+    }
+
     return {
-      provider: loc?.provider || this.auth?.getDefaultStorageProvider() || 'local',
-      folderName: loc?.folderName || 'YantraVault',
+      provider: this.auth?.getDefaultStorageProvider() || 'local',
+      folderName: 'YantraVault',
       fileName: 'my-key-vault',
     };
   }
 
-  // --- 1. GLOBAL MODEL REGISTRY, PROVIDER MAP & VAULT-SCOPED OVERRIDES ---
+  // --- 1. GLOBAL MODEL CATALOG, WORKSPACE-SCOPED MODEL SELECTION & STAGE ROUTING ---
+
+  private readLocalSelectedModelIds(): string[] | null {
+    try {
+      const raw = localStorage.getItem(LOCAL_SELECTED_MODELS_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private writeLocalSelectedModelIds(ids: string[]): void {
+    try {
+      localStorage.setItem(LOCAL_SELECTED_MODELS_KEY, JSON.stringify(ids));
+    } catch {
+      // ignore
+    }
+  }
+
+  private readLocalStageAssignments(): VaultStageAssignments | null {
+    try {
+      const raw = localStorage.getItem(LOCAL_STAGE_ASSIGNMENTS_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? (parsed as VaultStageAssignments) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private writeLocalStageAssignments(assignments: VaultStageAssignments): void {
+    try {
+      localStorage.setItem(LOCAL_STAGE_ASSIGNMENTS_KEY, JSON.stringify(assignments));
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * One-time seamless migration: if an older .yantra-vault contained stageAssignments
+   * or keyed providers and the active workspace hasn't selected models yet, hydrate
+   * the workspace cleanly so existing setups keep working without manual re-entry.
+   */
+  private migrateLegacyVaultConfigToWorkspaceIfNeeded(): void {
+    if (!this.activeVault || this.activeRole !== 'owner') return;
+
+    const activeWs = this.getActiveWorkspace();
+    const hasWsModels = Array.isArray(activeWs?.selectedModelIds) && activeWs.selectedModelIds.length > 0;
+    const hasWsRouting =
+      Boolean(activeWs?.stageAssignments) && Object.keys(activeWs!.stageAssignments!).length > 0;
+    const localModels = this.readLocalSelectedModelIds();
+    const localRouting = this.readLocalStageAssignments();
+
+    let migrated = false;
+    let nextSelected: string[] | undefined = activeWs?.selectedModelIds ?? localModels ?? undefined;
+    let nextRouting: VaultStageAssignments | undefined =
+      activeWs?.stageAssignments ?? localRouting ?? undefined;
+
+    if (!hasWsRouting && (!localRouting || Object.keys(localRouting).length === 0)) {
+      const legacyRouting = this.activeVault.stageAssignments;
+      if (legacyRouting && Object.keys(legacyRouting).length > 0) {
+        nextRouting = { ...legacyRouting };
+        this.writeLocalStageAssignments(nextRouting);
+        migrated = true;
+      }
+    }
+
+    if (!hasWsModels && (!localModels || localModels.length === 0)) {
+      const seeded = new Set<string>();
+      const disabled = new Set(this.activeVault.modelOverrides?.disabledModelIds || []);
+
+      // 1) Include any models explicitly bound in legacy stageAssignments
+      const legacyRouting = nextRouting || this.activeVault.stageAssignments || {};
+      for (const binding of Object.values(legacyRouting)) {
+        if (binding?.modelId) {
+          seeded.add(this.resolveModelIdAlias(binding.modelId));
+        }
+      }
+
+      // 2) If catalog is loaded and no stage assignments existed, include catalog models
+      //    for providers that already have saved API keys (excluding legacy disabledModelIds)
+      if (seeded.size === 0 && this.catalog?.labs) {
+        for (const lab of this.catalog.labs) {
+          if (!this.getProviderKey(lab.id)) continue;
+          for (const m of lab.models) {
+            if (m.enabled && !disabled.has(m.id)) {
+              seeded.add(m.id);
+            }
+          }
+        }
+      }
+
+      if (seeded.size > 0) {
+        nextSelected = Array.from(seeded);
+        this.writeLocalSelectedModelIds(nextSelected);
+        migrated = true;
+      }
+    }
+
+    if (migrated && activeWs) {
+      this.saveWorkspace({
+        ...activeWs,
+        selectedModelIds: nextSelected,
+        stageAssignments: nextRouting,
+      });
+    }
+  }
+
+  public getSelectedModelIds(): string[] {
+    if (this.isReadOnlySharedSession() && this.activeVault) {
+      const fromShared = new Set<string>();
+      const sa = this.activeVault.stageAssignments || {};
+      for (const b of Object.values(sa)) {
+        if (b?.modelId) fromShared.add(this.resolveModelIdAlias(b.modelId));
+      }
+      if (fromShared.size > 0) return Array.from(fromShared);
+
+      const disabled = new Set(this.activeVault.modelOverrides?.disabledModelIds || []);
+      if (this.catalog?.labs) {
+        for (const lab of this.catalog.labs) {
+          if (lab.protocol !== 'local' && !this.getProviderKey(lab.id)) continue;
+          for (const m of lab.models) {
+            if (m.enabled && !disabled.has(m.id)) fromShared.add(m.id);
+          }
+        }
+      }
+      return Array.from(fromShared);
+    }
+
+    const activeWs = this.getActiveWorkspace();
+    if (activeWs && Array.isArray(activeWs.selectedModelIds)) {
+      return Array.from(new Set(activeWs.selectedModelIds.map((id) => this.resolveModelIdAlias(id))));
+    }
+
+    const localIds = this.readLocalSelectedModelIds();
+    if (localIds) {
+      return Array.from(new Set(localIds.map((id) => this.resolveModelIdAlias(id))));
+    }
+
+    return [];
+  }
+
+  public setSelectedModelIds(modelIds: string[]): void {
+    if (this.isReadOnlySharedSession()) {
+      throw new Error('Shared Access mode is read-only; model selection cannot be modified.');
+    }
+    const clean = Array.from(
+      new Set(modelIds.map((id) => this.resolveModelIdAlias(id)).filter(Boolean))
+    );
+    this.writeLocalSelectedModelIds(clean);
+    const activeWs = this.getActiveWorkspace();
+    if (activeWs) {
+      this.saveWorkspace({ ...activeWs, selectedModelIds: clean });
+    }
+  }
 
   public getModelOverrides(): ModelRegistryOverrides {
     const fromVault = this.activeVault?.modelOverrides;
@@ -619,23 +931,19 @@ export class VaultManager {
     return { disabledModelIds: [], customModels: [] };
   }
 
-  private saveModelOverrides(overrides: ModelRegistryOverrides): void {
-    if (this.activeRole !== 'owner' || !this.activeVault) {
-      throw new Error('Only the Key Vault owner can modify Model Registry settings.');
-    }
-    this.activeVault.modelOverrides = overrides;
-    this.activeVault.updatedAt = new Date().toISOString();
-  }
-
   public toggleModelEnabled(modelId: string, enabled: boolean): void {
-    const overrides = this.getModelOverrides();
-    const set = new Set(overrides.disabledModelIds);
-    if (enabled) {
-      set.delete(modelId);
-    } else {
-      set.add(modelId);
+    if (this.isReadOnlySharedSession()) {
+      throw new Error('Shared Access mode is read-only; model roster cannot be modified.');
     }
-    this.saveModelOverrides({ ...overrides, disabledModelIds: Array.from(set) });
+    const canonicalId = this.resolveModelIdAlias(modelId);
+    const current = new Set(this.getSelectedModelIds());
+    if (enabled) {
+      current.add(canonicalId);
+    } else {
+      current.delete(canonicalId);
+      current.delete(modelId);
+    }
+    this.setSelectedModelIds(Array.from(current));
   }
 
   public addCustomModel(entry: {
@@ -645,24 +953,46 @@ export class VaultManager {
     protocol: ApiProtocol;
     model: ModelSpec;
   }): void {
-    const overrides = this.getModelOverrides();
-    const filtered = overrides.customModels.filter((c) => c.model.id !== entry.model.id);
-    this.saveModelOverrides({
-      ...overrides,
-      customModels: [...filtered, entry],
-    });
+    if (this.isReadOnlySharedSession()) {
+      throw new Error('Shared Access mode is read-only.');
+    }
+    if (this.activeVault && this.activeRole === 'owner') {
+      const overrides = this.getModelOverrides();
+      const filtered = overrides.customModels.filter((c) => c.model.id !== entry.model.id);
+      this.activeVault.modelOverrides = {
+        ...overrides,
+        customModels: [...filtered, entry],
+      };
+      this.activeVault.updatedAt = new Date().toISOString();
+    }
+    this.toggleModelEnabled(entry.model.id, true);
   }
 
   public getStageAssignments(): VaultStageAssignments {
+    if (this.isReadOnlySharedSession() && this.activeVault?.stageAssignments) {
+      return { ...this.activeVault.stageAssignments };
+    }
+    const activeWs = this.getActiveWorkspace();
+    if (activeWs?.stageAssignments) {
+      return { ...activeWs.stageAssignments };
+    }
+    const localRouting = this.readLocalStageAssignments();
+    if (localRouting) {
+      return { ...localRouting };
+    }
     return { ...(this.activeVault?.stageAssignments || {}) };
   }
 
   public setStageAssignments(assignments: VaultStageAssignments): void {
-    if (this.activeRole !== 'owner' || !this.activeVault) {
-      throw new Error('Only the Key Vault owner can modify process-to-model mappings.');
+    if (this.isReadOnlySharedSession()) {
+      throw new Error('Shared Access mode is read-only; process-to-model mappings cannot be modified.');
     }
-    this.activeVault.stageAssignments = { ...assignments };
-    this.activeVault.updatedAt = new Date().toISOString();
+    const clean = { ...assignments };
+    this.writeLocalStageAssignments(clean);
+    const activeWs = this.getActiveWorkspace();
+    if (activeWs) {
+      this.saveWorkspace({ ...activeWs, stageAssignments: clean });
+    }
   }
 
   private resolveProviderDefaults(
@@ -678,16 +1008,16 @@ export class VaultManager {
       Object.entries(PROVIDER_MAP).find(([k]) => key.includes(k))?.[1];
 
     const baseUrl = (rawBaseUrl || builtIn?.baseUrl || '').replace(/\/+$/, '');
-    const protocol =
+    const protocol: ApiProtocol =
       rawProtocol ||
       builtIn?.protocol ||
       (baseUrl.toLowerCase().includes('generativelanguage.googleapis.com')
-        ? ('google-gemini' as ApiProtocol)
+        ? 'google-gemini'
         : baseUrl.toLowerCase().includes('sarvam.ai')
-        ? ('sarvam' as ApiProtocol)
+        ? 'sarvam'
         : baseUrl.toLowerCase().includes('anthropic.com')
-        ? ('anthropic' as ApiProtocol)
-        : ('openai-compatible' as ApiProtocol));
+        ? 'anthropic'
+        : 'openai-compatible');
 
     const authHeader = rawAuthHeader || builtIn?.authHeader || 'Authorization';
     const authPrefix =
@@ -765,7 +1095,7 @@ export class VaultManager {
                   (Array.isArray(m.tiers) && m.tiers.length > 0 ? m.tiers.join('/') : 'standard')
                 ) as ModelSpec['tier'],
                 enabled: m.active !== false,
-                capabilities: caps as ModelSpec['capabilities'],
+                capabilities: caps as ModelCapability[],
               });
             }
           }
@@ -783,7 +1113,7 @@ export class VaultManager {
                 Array.isArray(m.capabilities) && m.capabilities.length > 0
                   ? m.capabilities
                   : ['chat']
-              ) as ModelSpec['capabilities'],
+              ) as ModelCapability[],
             });
           }
         }
@@ -803,11 +1133,13 @@ export class VaultManager {
         labs,
       } as GlobalModelCatalog;
       this.pruneRedundantCustomModels();
+      this.migrateLegacyVaultConfigToWorkspaceIfNeeded();
       return this.catalog;
     }
 
     this.catalog = raw as GlobalModelCatalog;
     this.pruneRedundantCustomModels();
+    this.migrateLegacyVaultConfigToWorkspaceIfNeeded();
     return this.catalog;
   }
 
@@ -845,81 +1177,55 @@ export class VaultManager {
     }
   }
 
-  public getEnabledModelsForStage(
-    capability?: 'chat' | 'audio' | 'transcription' | 'vision' | 'reasoning' | 'translation'
-  ): Array<{ labId: string; labName: string; model: ModelSpec }> {
-    const overrides = this.getModelOverrides();
-    const disabled = new Set(overrides.disabledModelIds);
-    const results: Array<{ labId: string; labName: string; model: ModelSpec }> = [];
-    const seenIds = new Set<string>();
-
-    const matchesCap = (caps: string[]): boolean => {
-      if (!capability) return true;
-      if (capability === 'translation') {
-        return caps.includes('translation') || caps.includes('chat') || caps.includes('reasoning');
-      }
-      return caps.includes(capability);
-    };
-
+  /** Returns all active curated models from yantra-kosh/catalog.json (for Tab 1 shortlist picker). */
+  public listCatalogModels(): RegistryModel[] {
     if (!this.catalog) {
       void this.fetchGlobalCatalog().catch(() => {});
-    } else {
-      for (const lab of this.catalog.labs) {
-        const hasKey = this.activeVault ? Boolean(this.getProviderKey(lab.id)) : true;
-        if (!hasKey && lab.protocol !== 'local') continue;
-
-        for (const model of lab.models) {
-          if (!model.enabled || disabled.has(model.id) || seenIds.has(model.id)) continue;
-          if (!matchesCap(model.capabilities as string[])) continue;
-          seenIds.add(model.id);
-          results.push({ labId: lab.id, labName: lab.name, model });
-        }
+      return [];
+    }
+    const results: RegistryModel[] = [];
+    const seen = new Set<string>();
+    for (const lab of this.catalog.labs) {
+      for (const model of lab.models) {
+        if (!model.enabled || seen.has(model.id)) continue;
+        seen.add(model.id);
+        results.push({
+          id: model.id,
+          label: `${lab.name} — ${model.label}`,
+          provider: lab.id,
+          labId: lab.id,
+          labName: lab.name,
+          protocol: lab.protocol,
+          tier: model.tier,
+          enabled: model.enabled,
+          capabilities: model.capabilities,
+        });
       }
     }
-
-    const catalogIds = this.getCatalogModelIdSet();
-    for (const custom of overrides.customModels) {
-      const aliasedId = this.resolveModelIdAlias(custom.model.id);
-      if (
-        !custom.model.enabled ||
-        disabled.has(custom.model.id) ||
-        disabled.has(aliasedId) ||
-        seenIds.has(custom.model.id) ||
-        seenIds.has(aliasedId) ||
-        catalogIds.has(custom.model.id) ||
-        catalogIds.has(aliasedId)
-      ) {
-        continue;
-      }
-      if (!matchesCap(custom.model.capabilities as string[])) continue;
-      seenIds.add(custom.model.id);
-      results.push({ labId: custom.labId, labName: custom.labName, model: custom.model });
-    }
-
-    if (capability === 'translation') {
-      results.sort((a, b) => {
-        const aDed = (a.model.capabilities as string[]).includes('translation') ? 0 : 1;
-        const bDed = (b.model.capabilities as string[]).includes('translation') ? 0 : 1;
-        return aDed - bDed;
-      });
-    }
-
     return results;
   }
 
+  /** Returns ONLY the models selected in the active Workspace (strictly curated opt-in). */
   public listAllModels(): RegistryModel[] {
-    const overrides = this.getModelOverrides();
-    const disabled = new Set(overrides.disabledModelIds);
+    const selectedIds = new Set(this.getSelectedModelIds());
+    if (selectedIds.size === 0) return [];
+
     const results: RegistryModel[] = [];
     const seenIds = new Set<string>();
-    const catalogIds = this.getCatalogModelIdSet();
 
     if (!this.catalog) {
       void this.fetchGlobalCatalog().catch(() => {});
     } else {
       for (const lab of this.catalog.labs) {
         for (const model of lab.models) {
-          if (!model.enabled || disabled.has(model.id) || seenIds.has(model.id)) continue;
+          const canonical = this.resolveModelIdAlias(model.id);
+          if (
+            !model.enabled ||
+            seenIds.has(model.id) ||
+            (!selectedIds.has(model.id) && !selectedIds.has(canonical))
+          ) {
+            continue;
+          }
           seenIds.add(model.id);
           results.push({
             id: model.id,
@@ -936,16 +1242,17 @@ export class VaultManager {
       }
     }
 
+    // Preserve any legacy custom models still explicitly selected
+    const overrides = this.getModelOverrides();
+    const catalogIds = this.getCatalogModelIdSet();
     for (const custom of overrides.customModels) {
-      const aliasedId = this.resolveModelIdAlias(custom.model.id);
+      const canonical = this.resolveModelIdAlias(custom.model.id);
       if (
         !custom.model.enabled ||
-        disabled.has(custom.model.id) ||
-        disabled.has(aliasedId) ||
         seenIds.has(custom.model.id) ||
-        seenIds.has(aliasedId) ||
         catalogIds.has(custom.model.id) ||
-        catalogIds.has(aliasedId)
+        catalogIds.has(canonical) ||
+        (!selectedIds.has(custom.model.id) && !selectedIds.has(canonical))
       ) {
         continue;
       }
@@ -966,6 +1273,117 @@ export class VaultManager {
     return results;
   }
 
+  public hasProviderKey(providerId: string): boolean {
+    return Boolean(this.getProviderKey(providerId));
+  }
+
+  /** Selected models whose provider currently has NO API key in the unlocked vault. */
+  public getUnkeyedSelectedModels(): RegistryModel[] {
+    return this.listAllModels().filter(
+      (m) => m.protocol !== 'local' && !this.hasProviderKey(m.labId || m.provider)
+    );
+  }
+
+  /** Provider IDs that have saved keys in the unlocked vault but are NOT used by any selected model in this app. */
+  public getUnusedVaultKeyProviders(): string[] {
+    if (!this.activeVault) return [];
+    const selected = this.listAllModels();
+    const configured = this.getConfiguredLabIds();
+    return configured.filter(
+      (labId) => !selected.some((m) => this.providerKeysMatch(m.labId || m.provider, labId))
+    );
+  }
+
+  public isModelRunnable(modelId: string): ModelRunnabilityCheck {
+    if (!modelId) {
+      return { ok: false, reason: 'not_found', message: 'No model selected for this stage.' };
+    }
+    const selected = this.listAllModels();
+    const canonical = this.resolveModelIdAlias(modelId);
+    const model = selected.find((m) => m.id === modelId || m.id === canonical);
+    if (!model) {
+      return {
+        ok: false,
+        reason: 'not_selected',
+        message: `Model "${modelId}" is not in this workspace's selected roster.`,
+      };
+    }
+    if (model.protocol === 'local') {
+      return { ok: true, labId: model.labId, labName: model.labName };
+    }
+    if (!this.isVaultUnlocked()) {
+      return {
+        ok: false,
+        reason: 'vault_locked',
+        labId: model.labId,
+        labName: model.labName,
+        message: 'Unlock your Key Vault to run cloud models.',
+      };
+    }
+    if (!this.hasProviderKey(model.labId || model.provider)) {
+      return {
+        ok: false,
+        reason: 'missing_key',
+        labId: model.labId,
+        labName: model.labName,
+        message: `Missing API key for ${model.labName}. Add it in the API Keys tab.`,
+      };
+    }
+    return { ok: true, labId: model.labId, labName: model.labName };
+  }
+
+  /**
+   * Strict Selected ∩ Keyed intersection for Process Allocation dropdowns.
+   * Excludes any selected model missing an API key and ignores any vault keys for unselected models.
+   */
+  public getEnabledModelsForStage(
+    capability?: ModelCapability
+  ): Array<{ labId: string; labName: string; model: ModelSpec }> {
+    const selected = this.listAllModels();
+    const results: Array<{ labId: string; labName: string; model: ModelSpec }> = [];
+
+    const matchesCap = (caps: string[]): boolean => {
+      if (!capability) return true;
+      if (capability === 'translation') {
+        return caps.includes('translation') || caps.includes('chat') || caps.includes('reasoning');
+      }
+      if (capability === 'transcription') {
+        return caps.includes('transcription') || caps.includes('audio');
+      }
+      return caps.includes(capability);
+    };
+
+    for (const m of selected) {
+      if (!matchesCap(m.capabilities as string[])) continue;
+      if (m.protocol !== 'local') {
+        if (!this.isVaultUnlocked() || !this.hasProviderKey(m.labId || m.provider)) {
+          continue;
+        }
+      }
+      results.push({
+        labId: m.labId,
+        labName: m.labName,
+        model: {
+          id: m.id,
+          label: m.label.replace(`${m.labName} — `, ''),
+          tier: m.tier,
+          enabled: m.enabled,
+          capabilities: m.capabilities,
+        },
+      });
+    }
+
+    if (capability === 'translation') {
+      results.sort((a, b) => {
+        const aDed = (a.model.capabilities as string[]).includes('translation') ? 0 : 1;
+        const bDed = (b.model.capabilities as string[]).includes('translation') ? 0 : 1;
+        return aDed - bDed;
+      });
+    }
+
+    return results;
+  }
+
   private resolveModelIdAlias(modelId: string): string {
     const map: Record<string, string> = {
       'subq-savant': 'subq-savant-1.4',
@@ -979,31 +1397,42 @@ export class VaultManager {
 
   public getModel(modelId: string): RegistryModel | undefined {
     if (!modelId) return undefined;
-    const all = this.listAllModels();
-    const direct = all.find((m) => m.id === modelId);
-    if (direct) return direct;
     const aliased = this.resolveModelIdAlias(modelId);
-    return all.find((m) => m.id === aliased);
+    const selected = this.listAllModels();
+    const inSelected = selected.find((m) => m.id === modelId || m.id === aliased);
+    if (inSelected) return inSelected;
+    const allCatalog = this.listCatalogModels();
+    return allCatalog.find((m) => m.id === modelId || m.id === aliased);
   }
 
+  /**
+   * Returns runnable models for a stage: strictly Selected ∩ Keyed (plus local models).
+   * Never falls back to unkeyed or unselected models.
+   */
   public getFunctionModels(_appId?: string, stageId?: string): RegistryModel[] {
-    const all = this.listAllModels();
-    if (!stageId) return all;
+    const selected = this.listAllModels();
+    const runnable = selected.filter(
+      (m) =>
+        m.protocol === 'local' ||
+        (this.isVaultUnlocked() && this.hasProviderKey(m.labId || m.provider))
+    );
+    if (!stageId) return runnable;
 
     const normalized = stageId.toLowerCase();
-    const stageKey = normalized.includes('shruti') || normalized.includes('01')
-      ? 'shruti'
-      : normalized.includes('smaran') || normalized.includes('02')
-      ? 'smaran'
-      : normalized.includes('mannan') || normalized.includes('manan') || normalized.includes('03')
-      ? 'mannan'
-      : normalized.includes('manthan')
-      ? 'manthan'
-      : normalized.includes('translation') || normalized.includes('04')
-      ? 'translation'
-      : '';
+    const stageKey =
+      normalized.includes('shruti') || normalized.includes('01')
+        ? 'shruti'
+        : normalized.includes('smaran') || normalized.includes('02')
+        ? 'smaran'
+        : normalized.includes('mannan') || normalized.includes('manan') || normalized.includes('03')
+        ? 'mannan'
+        : normalized.includes('manthan')
+        ? 'manthan'
+        : normalized.includes('translation') || normalized.includes('04')
+        ? 'translation'
+        : '';
 
-    const sa = this.activeVault?.stageAssignments || {};
+    const sa = this.getStageAssignments();
     const rawAssignedId =
       stageKey === 'mannan'
         ? sa.mannan?.modelId || sa['03_mannan']?.modelId || sa.manan?.modelId || sa.manthan?.modelId || ''
@@ -1018,42 +1447,54 @@ export class VaultManager {
         : '';
     const assignedModelId = rawAssignedId ? this.resolveModelIdAlias(rawAssignedId) : '';
 
-    const keyFiltered = this.activeVault
-      ? all.filter((m) => m.protocol === 'local' || Boolean(this.getProviderKey(m.labId || m.provider)))
-      : all;
-    const pool = keyFiltered.length > 0 ? keyFiltered : all;
-
     let filtered: RegistryModel[];
     if (stageKey === 'shruti') {
-      filtered = pool.filter(
+      filtered = runnable.filter(
         (m) => m.capabilities.includes('transcription') || m.capabilities.includes('audio')
       );
     } else if (stageKey === 'translation') {
-      const dedicated = pool.filter((m) => (m.capabilities as string[]).includes('translation'));
-      const chatFallback = pool.filter(
+      const dedicated = runnable.filter((m) => m.capabilities.includes('translation'));
+      const chatFallback = runnable.filter(
         (m) =>
-          !(m.capabilities as string[]).includes('translation') &&
+          !m.capabilities.includes('translation') &&
           (m.capabilities.includes('chat') || m.capabilities.includes('reasoning'))
       );
       filtered = [...dedicated, ...chatFallback];
     } else {
-      filtered = pool.filter(
+      filtered = runnable.filter(
         (m) => m.capabilities.includes('chat') || m.capabilities.includes('reasoning')
       );
     }
 
-    const list = [...(filtered.length > 0 ? filtered : pool)];
+    const list = [...filtered];
     if (assignedModelId) {
       const idx = list.findIndex((m) => m.id === assignedModelId || m.id === rawAssignedId);
       if (idx > 0) {
         const [preferred] = list.splice(idx, 1);
         list.unshift(preferred);
-      } else if (idx === -1) {
-        const fallbackMatch = all.find((m) => m.id === assignedModelId || m.id === rawAssignedId);
-        if (fallbackMatch) list.unshift(fallbackMatch);
       }
     }
     return list;
+  }
+
+  private canonicalizeProviderAlias(id: string): string {
+    const lower = (id || '').toLowerCase().trim();
+    if (lower === 'gemini' || lower === 'google-ai' || lower === 'google-gemini') return 'google';
+    if (lower === 'sarvam-ai') return 'sarvam';
+    if (lower === 'subq-ai') return 'subq';
+    if (lower === 'z.ai' || lower === 'zhipu') return 'zai';
+    return lower;
+  }
+
+  private providerKeysMatch(a: string, b: string): boolean {
+    const ca = this.canonicalizeProviderAlias(a);
+    const cb = this.canonicalizeProviderAlias(b);
+    if (!ca || !cb) return false;
+    return (
+      ca === cb ||
+      (ca.length >= 3 && cb.includes(ca)) ||
+      (cb.length >= 3 && ca.includes(cb))
+    );
   }
 
   public getProviderKey(providerId: string): string {
@@ -1061,23 +1502,11 @@ export class VaultManager {
     const direct = this.activeVault.labKeys[providerId]?.apiKey;
     if (direct) return direct;
 
-    const aliasCanon = (id: string): string => {
-      const lower = id.toLowerCase().trim();
-      if (lower === 'gemini' || lower === 'google-ai' || lower === 'google-gemini') return 'google';
-      if (lower === 'sarvam-ai') return 'sarvam';
-      if (lower === 'subq-ai') return 'subq';
-      if (lower === 'z.ai' || lower === 'zhipu') return 'zai';
-      return lower;
-    };
-
-    const normalized = aliasCanon(providerId);
+    const normalized = this.canonicalizeProviderAlias(providerId);
     for (const [labId, entry] of Object.entries(this.activeVault.labKeys)) {
       if (!entry?.apiKey) continue;
-      const canonLab = aliasCanon(labId);
       if (
-        canonLab === normalized ||
-        (normalized.length >= 3 && canonLab.includes(normalized)) ||
-        (canonLab.length >= 3 && normalized.includes(canonLab)) ||
+        this.providerKeysMatch(labId, normalized) ||
         entry.customProtocol?.toLowerCase().includes(normalized)
       ) {
         return entry.apiKey;
@@ -1097,7 +1526,7 @@ export class VaultManager {
     return out;
   }
 
-  // --- 2. KEY VAULT (OWNER: MY VAULT) ---
+  // --- 2. ECOSYSTEM KEY VAULT (OWNER: MY VAULT) ---
 
   public getRole(): VaultRole {
     return this.activeRole;
@@ -1118,8 +1547,6 @@ export class VaultManager {
       updatedAt: new Date().toISOString(),
       labKeys: {},
       issuedInvites: [],
-      modelOverrides: { disabledModelIds: [], customModels: [] },
-      stageAssignments: {},
     };
     return this.activeVault;
   }
@@ -1146,44 +1573,76 @@ export class VaultManager {
   public async saveOwnerVault(
     provider?: StorageProvider,
     suggestedFileName?: string,
-    folderName?: string
+    folderName?: string,
+    folderId?: string
   ): Promise<string | undefined> {
     if (this.activeRole !== 'owner' || !this.activeVault || !this.activePassphrase) {
-      throw new Error('Unlock your vault before saving.');
+      throw new Error('Unlock your Key Vault before saving.');
     }
     const storage = this.requireStorage();
-    const activeWs = this.getActiveWorkspace();
-    const loc = activeWs
-      ? this.listStorageLocations().find((s) => s.id === activeWs.storageId)
-      : undefined;
+    const currentCfg = this.getKeyVaultStorageConfig(this.activeVaultId || undefined);
 
-    const currentCfg = this.getKeyVaultStorageConfig();
-    const resolvedProvider = provider || currentCfg.provider || loc?.provider || this.auth?.getDefaultStorageProvider() || 'local';
-    const resolvedFolder = (folderName ?? currentCfg.folderName ?? loc?.folderName ?? 'YantraVault').trim() || 'YantraVault';
+    const resolvedProvider =
+      provider || currentCfg.provider || this.auth?.getDefaultStorageProvider() || 'local';
+    const resolvedFolder =
+      (folderName ?? currentCfg.folderName ?? 'YantraVault').trim() || 'YantraVault';
+    const folderChanged =
+      Boolean(folderName) &&
+      Boolean(currentCfg.folderName) &&
+      folderName!.trim().toLowerCase() !== currentCfg.folderName.trim().toLowerCase();
+    const resolvedFolderId =
+      folderId !== undefined ? folderId : folderChanged ? undefined : currentCfg.folderId;
     const resolvedFileName = (suggestedFileName || currentCfg.fileName || 'my-key-vault').trim();
 
     this.activeVault.keyVaultStorage = {
       provider: resolvedProvider,
       folderName: resolvedFolder,
+      folderId: resolvedFolderId,
       fileName: resolvedFileName,
     };
 
-    const envelope = await encryptEnvelope(this.activeVault, this.activePassphrase, 'yantra-vault');
+    // Strip app-specific routing from ecosystem vault saves while preserving all labKeys & invites
+    const payloadToEncrypt: ExtendedKeyVaultPayload = {
+      version: '2.0',
+      ownerEmail: this.activeVault.ownerEmail,
+      updatedAt: new Date().toISOString(),
+      labKeys: this.activeVault.labKeys,
+      issuedInvites: this.activeVault.issuedInvites,
+      standaloneModelKeys: this.activeVault.standaloneModelKeys,
+      keyVaultStorage: this.activeVault.keyVaultStorage,
+    };
+
+    const envelope = await encryptEnvelope(payloadToEncrypt, this.activePassphrase, 'yantra-vault');
     const saved = await storage.saveVaultOrFile(
       JSON.stringify(envelope, null, 2),
       'yantra-vault',
       {
         purpose: 'key-vault',
         preferredProvider: resolvedProvider,
-        folderId: resolvedFolder === loc?.folderName ? loc?.folderId : undefined,
+        folderId: resolvedFolderId,
         folderName: resolvedFolder,
         suggestedFileName: resolvedFileName,
       }
     );
-    if (saved.folderId && loc && !loc.folderId) {
-      this.saveStorageLocationConfig({ ...loc, folderId: saved.folderId });
-    }
+
+    const finalFolderId = saved.folderId || resolvedFolderId;
+    this.activeVault.keyVaultStorage.folderId = finalFolderId;
     if (saved.shareUrl) this.activeVaultUrl = saved.shareUrl;
+
+    const desc = this.saveVaultDescriptor({
+      id: this.activeVaultId || undefined,
+      name: `${resolvedFileName} (${resolvedProvider} / ${resolvedFolder})`,
+      role: 'owner',
+      storageProvider: resolvedProvider,
+      folderName: resolvedFolder,
+      folderId: finalFolderId,
+      fileName: resolvedFileName,
+      shareUrl: saved.shareUrl || this.activeVaultUrl || undefined,
+    });
+    this.activeVaultId = desc.id;
+    this.setActiveVaultDescriptorId(desc.id);
+    void this.pushWorkspacesToCloud().catch(() => {});
+
     return saved.shareUrl;
   }
 
@@ -1191,33 +1650,72 @@ export class VaultManager {
     passphrase: string,
     provider?: StorageProvider,
     vaultId?: string,
-    suggestedFileName = 'my-key-vault',
-    folderName?: string
+    suggestedFileName?: string,
+    folderName?: string,
+    folderId?: string
   ): Promise<void> {
     const storage = this.requireStorage();
-    const activeWs = this.getActiveWorkspace();
-    const loc = activeWs
-      ? this.listStorageLocations().find((s) => s.id === activeWs.storageId)
-      : undefined;
-    const resolvedProvider = provider || loc?.provider || this.auth?.getDefaultStorageProvider();
-    const resolvedFolder = (folderName || loc?.folderName || '').trim() || undefined;
+    const existingDesc = vaultId
+      ? this.listVaultDescriptors().find((d) => d.id === vaultId)
+      : this.getActiveVaultDescriptor();
+
+    const resolvedProvider =
+      provider || existingDesc?.storageProvider || this.auth?.getDefaultStorageProvider() || 'local';
+    const resolvedFolder =
+      (folderName ?? existingDesc?.folderName ?? 'YantraVault').trim() || undefined;
+    const folderChanged =
+      Boolean(folderName) &&
+      Boolean(existingDesc?.folderName) &&
+      folderName!.trim().toLowerCase() !== existingDesc!.folderName!.trim().toLowerCase();
+    const resolvedFolderId =
+      folderId !== undefined ? folderId : folderChanged ? undefined : existingDesc?.folderId;
+    const resolvedFileName = (suggestedFileName || existingDesc?.fileName || 'my-key-vault').trim();
 
     const picked = await storage.openVaultOrFile({
       purpose: 'key-vault',
       preferredProvider: resolvedProvider,
-      folderId: loc?.folderId,
+      folderId: resolvedFolderId,
       folderName: resolvedFolder,
       acceptFormats: ['yantra-vault'],
-      suggestedFileName,
+      suggestedFileName: resolvedFileName,
     });
     if (!picked.contentText) throw new Error('Selected vault file is empty.');
     const envelope = JSON.parse(picked.contentText) as EncryptedEnvelope;
-    this.activeVault = await decryptEnvelope<ExtendedKeyVaultPayload>(envelope, passphrase);
+    const decrypted = await decryptEnvelope<ExtendedKeyVaultPayload>(envelope, passphrase);
+
+    const finalFolderName = resolvedFolder || decrypted.keyVaultStorage?.folderName || 'YantraVault';
+    const finalFolderId = picked.folderId || resolvedFolderId || decrypted.keyVaultStorage?.folderId;
+    const finalFileName =
+      picked.name.replace(/\.yantra-vault$/i, '') || resolvedFileName || 'my-key-vault';
+
+    decrypted.keyVaultStorage = {
+      provider: resolvedProvider,
+      folderName: finalFolderName,
+      folderId: finalFolderId,
+      fileName: finalFileName,
+    };
+
+    this.activeVault = decrypted;
     this.activePassphrase = passphrase;
     this.activeRole = 'owner';
-    this.activeVaultId = vaultId || this.activeVaultId || `vlt_${Date.now()}`;
     if (picked.shareUrl) this.activeVaultUrl = picked.shareUrl;
+
+    const desc = this.saveVaultDescriptor({
+      id: vaultId || existingDesc?.id || undefined,
+      name: `${finalFileName} (${resolvedProvider} / ${finalFolderName})`,
+      role: 'owner',
+      storageProvider: resolvedProvider,
+      folderName: finalFolderName,
+      folderId: finalFolderId,
+      fileName: finalFileName,
+      shareUrl: picked.shareUrl || existingDesc?.shareUrl,
+    });
+    this.activeVaultId = desc.id;
+    this.setActiveVaultDescriptorId(desc.id);
+
     this.pruneRedundantCustomModels();
+    this.migrateLegacyVaultConfigToWorkspaceIfNeeded();
+    void this.pushWorkspacesToCloud().catch(() => {});
   }
 
   // --- 3. SHARED ACCESS INVITES & REVOCATION ---
@@ -1255,7 +1753,7 @@ export class VaultManager {
       ownerEmail: this.activeVault.ownerEmail,
       vaultUrl,
       vaultPassphrase: this.activePassphrase,
-      sourceCloud: this.auth?.getDefaultStorageProvider() || 'local',
+      sourceCloud: this.activeVault.keyVaultStorage?.provider || this.auth?.getDefaultStorageProvider() || 'local',
       allowedLabs,
       issuedAt: new Date().toISOString(),
     };
@@ -1280,7 +1778,7 @@ export class VaultManager {
   public async revokeAndRotatePassphrase(
     newPassphrase: string,
     provider?: StorageProvider,
-    suggestedFileName = 'my-key-vault'
+    suggestedFileName?: string
   ): Promise<void> {
     if (this.activeRole !== 'owner' || !this.activeVault) {
       throw new Error('Only the vault owner can revoke invites and rotate the passphrase.');
@@ -1291,7 +1789,13 @@ export class VaultManager {
     this.activePassphrase = newPassphrase;
     this.activeVault.issuedInvites = [];
     this.activeVault.updatedAt = new Date().toISOString();
-    await this.saveOwnerVault(provider, suggestedFileName);
+    const cfg = this.getKeyVaultStorageConfig(this.activeVaultId || undefined);
+    await this.saveOwnerVault(
+      provider || cfg.provider,
+      suggestedFileName || cfg.fileName,
+      cfg.folderName,
+      cfg.folderId
+    );
   }
 
   public async acceptSharedAccessInvite(
@@ -1302,7 +1806,7 @@ export class VaultManager {
     const storage = this.requireStorage();
     const picked = await storage.openVaultOrFile({
       purpose: 'invite-bundle',
-      preferredProvider: provider,
+      preferredProvider: provider || 'local',
       acceptFormats: ['yantra-invite'],
       suggestedFileName: 'shared-access-invite',
     });
@@ -1366,35 +1870,34 @@ export class VaultManager {
     if (!this.activeVault) throw new Error('Unlock My Vault or connect Shared Access first.');
     const catalog = await this.fetchGlobalCatalog();
     const lab = catalog.labs.find((l) => l.id === params.labId);
+    const apiKey = this.getProviderKey(params.labId);
     const keyEntry = this.activeVault.labKeys[params.labId];
 
-    if (!lab || !keyEntry?.apiKey) {
+    if (!lab || !apiKey) {
       throw new Error(`No active API key configured for ${lab?.name || params.labId}.`);
     }
 
     const spec = this.getProviderEndpointConfig(params.labId);
-    const baseUrl = (keyEntry.customBaseUrl || lab.baseUrl || spec?.baseUrl || '').replace(/\/$/, '');
-    const protocol = keyEntry.customProtocol || lab.protocol || spec?.protocol;
+    const baseUrl = (keyEntry?.customBaseUrl || lab.baseUrl || spec?.baseUrl || '').replace(/\/$/, '');
+    const protocol = keyEntry?.customProtocol || lab.protocol || spec?.protocol;
     const url = `${baseUrl}${params.endpointPath.startsWith('/') ? '' : '/'}${params.endpointPath}`;
 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (spec?.authHeader) {
       const prefix = (spec.authPrefix ?? '').trim();
-      headers[spec.authHeader] = prefix
-        ? `${prefix} ${keyEntry.apiKey.trim()}`
-        : keyEntry.apiKey.trim();
+      headers[spec.authHeader] = prefix ? `${prefix} ${apiKey.trim()}` : apiKey.trim();
       if (protocol === 'anthropic') {
         headers['anthropic-version'] = '2023-06-01';
       }
     } else if (protocol === 'anthropic') {
-      headers['x-api-key'] = keyEntry.apiKey.trim();
+      headers['x-api-key'] = apiKey.trim();
       headers['anthropic-version'] = '2023-06-01';
     } else if (protocol === 'sarvam') {
-      headers['api-subscription-key'] = keyEntry.apiKey.trim();
+      headers['api-subscription-key'] = apiKey.trim();
     } else if (protocol === 'google-gemini') {
-      headers['x-goog-api-key'] = keyEntry.apiKey.trim();
+      headers['x-goog-api-key'] = apiKey.trim();
     } else {
-      headers['Authorization'] = `Bearer ${keyEntry.apiKey.trim()}`;
+      headers['Authorization'] = `Bearer ${apiKey.trim()}`;
     }
 
     return fetch(url, {
