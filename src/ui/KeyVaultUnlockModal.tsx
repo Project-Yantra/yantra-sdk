@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { YantraAuth } from '../auth/yantraAuth.js';
 import { VaultManager } from '../vault/VaultManager.js';
-import { StorageProvider } from '../types.js';
+import {
+  DiscoveredCloudVaultFile,
+  KeyVaultStatus,
+  StorageProvider,
+} from '../types.js';
 
 export interface KeyVaultUnlockModalProps {
   isOpen: boolean;
@@ -10,6 +14,7 @@ export interface KeyVaultUnlockModalProps {
   reason?: string;
   preferredVaultId?: string;
   onUnlocked: () => void;
+  onVaultStateChange?: () => void;
   onClose: () => void;
 }
 
@@ -17,6 +22,9 @@ interface DriveFolderItem {
   id: string;
   name: string;
 }
+
+type ModalMode = 'manage' | 'unlock' | 'create' | 'invite';
+type ConfirmAction = 'none' | 'unlink' | 'delete';
 
 const STORAGE_OPTIONS: Array<{ provider: StorageProvider; label: string }> = [
   { provider: 'google-drive', label: 'Google Drive' },
@@ -31,9 +39,10 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
   reason,
   preferredVaultId,
   onUnlocked,
+  onVaultStateChange,
   onClose,
 }) => {
-  const [mode, setMode] = useState<'unlock' | 'create' | 'invite'>('unlock');
+  const [mode, setMode] = useState<ModalMode>('unlock');
   const [selectedVaultId, setSelectedVaultId] = useState<string>('');
   const [provider, setProvider] = useState<StorageProvider>('local');
   const [folderName, setFolderName] = useState<string>('YantraVault');
@@ -46,6 +55,16 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
   const [linkToWorkspace, setLinkToWorkspace] = useState<boolean>(true);
   const [busy, setBusy] = useState<boolean>(false);
   const [error, setError] = useState<string>('');
+  const [notice, setNotice] = useState<string>('');
+  const [tick, setTick] = useState<number>(0);
+
+  // Separate confirmation state for Unlink (keep file) vs Delete (trash file)
+  const [confirmAction, setConfirmAction] = useState<ConfirmAction>('none');
+
+  // 1-click Cloud Vault Scanner (.yantra-vault auto-discovery)
+  const [scanningCloud, setScanningCloud] = useState<boolean>(false);
+  const [discoveredVaults, setDiscoveredVaults] = useState<DiscoveredCloudVaultFile[]>([]);
+  const [hasScanned, setHasScanned] = useState<boolean>(false);
 
   // Nested Google Drive folder picker
   const [showFolderPicker, setShowFolderPicker] = useState<boolean>(false);
@@ -54,13 +73,13 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
   const [loadingFolders, setLoadingFolders] = useState<boolean>(false);
   const [newSubfolderName, setNewSubfolderName] = useState<string>('');
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const cfg = vaultManager.getKeyVaultStorageConfig(preferredVaultId);
+  const syncFromManager = (pickDefaultMode: boolean) => {
+    const status: KeyVaultStatus = vaultManager.getKeyVaultStatus();
     const descriptors = vaultManager.listVaultDescriptors();
     const matchedDesc =
       (preferredVaultId ? descriptors.find((d) => d.id === preferredVaultId) : null) ||
       vaultManager.getActiveVaultDescriptor();
+    const cfg = vaultManager.getKeyVaultStorageConfig(matchedDesc?.id || preferredVaultId);
 
     setSelectedVaultId(matchedDesc?.id || '');
     setProvider(cfg.provider);
@@ -70,17 +89,50 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
     setPassphrase('');
     setConfirmPassphrase('');
     setInvitePasscode('');
-    setError('');
+    setConfirmAction('none');
     setShowFolderPicker(false);
+
+    if (pickDefaultMode) {
+      if (status === 'unlocked') setMode('manage');
+      else if (status === 'locked') setMode('unlock');
+      else setMode('create');
+    }
+  };
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setError('');
+    setNotice('');
+    setDiscoveredVaults([]);
+    setHasScanned(false);
+    syncFromManager(true);
   }, [isOpen, preferredVaultId, vaultManager]);
 
   if (!isOpen) return null;
 
+  const vaultStatus = vaultManager.getKeyVaultStatus();
+  const isUnlocked = vaultStatus === 'unlocked';
+  const isSharedReadOnly = isUnlocked && vaultManager.getRole() !== 'owner';
   const descriptors = vaultManager.listVaultDescriptors();
   const activeWs = vaultManager.getActiveWorkspace();
+  const activeVaultId = vaultManager.getActiveVaultId() || selectedVaultId;
+  const activeDesc =
+    descriptors.find((d) => d.id === activeVaultId) ||
+    vaultManager.getActiveVaultDescriptor();
+  const targetManageVaultId = isUnlocked
+    ? vaultManager.getActiveVaultId() || activeDesc?.id || ''
+    : selectedVaultId;
+  const targetManageDesc = descriptors.find((d) => d.id === targetManageVaultId) || null;
+
+  const notifyChange = () => {
+    setTick((t) => t + 1);
+    onVaultStateChange?.();
+  };
 
   const handleSelectDescriptor = (descId: string) => {
     setSelectedVaultId(descId);
+    setConfirmAction('none');
+    setError('');
     const match = descriptors.find((d) => d.id === descId);
     if (match) {
       setProvider(match.storageProvider);
@@ -88,6 +140,45 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
       setFolderId(match.folderId);
       setFileName(match.fileName || 'my-key-vault');
     }
+  };
+
+  const handleScanCloudVaults = async (targetProvider?: StorageProvider) => {
+    const scanProv =
+      targetProvider ||
+      (provider === 'local' ? auth.getDefaultStorageProvider() : provider);
+    if (scanProv === 'local') {
+      setError('Switch storage target to Google Drive or OneDrive to scan cloud vaults.');
+      return;
+    }
+    setError('');
+    setNotice('');
+    setScanningCloud(true);
+    setHasScanned(true);
+    try {
+      const found = await vaultManager.discoverCloudVaultFiles(scanProv);
+      setDiscoveredVaults(found);
+      if (found.length === 0) {
+        setNotice(`No .yantra-vault files found in ${scanProv}. Create a new Key Vault instead.`);
+      } else {
+        setNotice(
+          `Found ${found.length} vault file(s) in ${scanProv}. Tap one below, then enter its passphrase.`
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to scan cloud storage.');
+    } finally {
+      setScanningCloud(false);
+    }
+  };
+
+  const handlePickDiscoveredVault = (item: DiscoveredCloudVaultFile) => {
+    setSelectedVaultId('');
+    setProvider(item.provider);
+    setFolderName(item.folderName || 'My Drive');
+    setFolderId(item.folderId);
+    setFileName(item.name.replace(/\.yantra-vault$/i, ''));
+    setError('');
+    setNotice(`Selected "${item.name}" in ${item.folderName || 'Drive'}. Enter its passphrase to unlock.`);
   };
 
   const loadDriveFolders = async (parentId: string) => {
@@ -158,6 +249,7 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
 
   const handleUnlock = async () => {
     setError('');
+    setNotice('');
     if (!passphrase.trim()) {
       setError('Enter your Key Vault passphrase.');
       return;
@@ -174,6 +266,7 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
       );
       maybeBindWorkspaceVault();
       setPassphrase('');
+      notifyChange();
       onUnlocked();
     } catch (err) {
       setError(
@@ -188,6 +281,7 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
 
   const handleCreate = async () => {
     setError('');
+    setNotice('');
     if (!passphrase.trim() || passphrase.trim().length < 4) {
       setError('Enter a Key Vault passphrase of at least 4 characters.');
       return;
@@ -205,6 +299,7 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
       maybeBindWorkspaceVault();
       setPassphrase('');
       setConfirmPassphrase('');
+      notifyChange();
       onUnlocked();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create Key Vault.');
@@ -215,6 +310,7 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
 
   const handleAcceptInvite = async () => {
     setError('');
+    setNotice('');
     if (!invitePasscode.trim()) {
       setError('Enter the one-time invite passcode.');
       return;
@@ -223,9 +319,88 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
     try {
       await vaultManager.acceptSharedAccessInvite(invitePasscode.trim(), inviteProvider);
       setInvitePasscode('');
+      notifyChange();
       onUnlocked();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invalid invite passcode or vault unavailable.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveLocation = async () => {
+    if (!isUnlocked || isSharedReadOnly) return;
+    setError('');
+    setNotice('');
+    setBusy(true);
+    try {
+      const cleanFolder = folderName.trim() || 'YantraVault';
+      const cleanFile = fileName.trim() || 'my-key-vault';
+      await vaultManager.saveOwnerVault(provider, cleanFile, cleanFolder, folderId);
+      notifyChange();
+      setNotice(`Saved Key Vault → ${provider} / ${cleanFolder} / ${cleanFile}.yantra-vault`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save Key Vault.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLockVault = () => {
+    vaultManager.lockVault();
+    setConfirmAction('none');
+    setError('');
+    setNotice('Key Vault locked. Your tapes and workspaces remain open.');
+    syncFromManager(true);
+    notifyChange();
+  };
+
+  const handleConfirmUnlink = async () => {
+    if (!targetManageVaultId) return;
+    setError('');
+    setNotice('');
+    setBusy(true);
+    try {
+      await vaultManager.unlinkVaultDescriptor(targetManageVaultId);
+      setConfirmAction('none');
+      setNotice(
+        'Unlinked Key Vault from Yantra. Your .yantra-vault file was left untouched in storage.'
+      );
+      syncFromManager(true);
+      notifyChange();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to unlink Key Vault.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!targetManageVaultId) return;
+    setError('');
+    setNotice('');
+    setBusy(true);
+    try {
+      const res = await vaultManager.deleteVaultAndTrashFile(targetManageVaultId);
+      setConfirmAction('none');
+      syncFromManager(false);
+      setMode('create');
+      notifyChange();
+      if (res.isLocal) {
+        setNotice(
+          'Removed local Key Vault from Yantra (delete the .yantra-vault file from your device folder manually). You can now create a new Key Vault below.'
+        );
+      } else if (res.trashedInCloud) {
+        setNotice(
+          'Moved Key Vault file to Cloud Trash / Recycle Bin and reset Yantra. Your workspaces and tapes are untouched — create a fresh Key Vault below.'
+        );
+      } else {
+        setNotice(
+          'Removed Key Vault from Yantra (cloud file was already missing). Create a fresh Key Vault below.'
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete Key Vault.');
     } finally {
       setBusy(false);
     }
@@ -262,11 +437,307 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
     color: '#FAF8F3',
   };
 
+  const dangerBtnStyle: React.CSSProperties = {
+    ...btnStyle,
+    borderColor: '#A33E2B',
+    color: '#A33E2B',
+    background: '#FCECE8',
+  };
+
+  const statusBadgeText =
+    vaultStatus === 'unlocked'
+      ? isSharedReadOnly
+        ? 'UNLOCKED · SHARED READ-ONLY'
+        : 'UNLOCKED'
+      : vaultStatus === 'locked'
+      ? 'LOCKED'
+      : 'NOT SET UP';
+
+  const statusBadgeColor =
+    vaultStatus === 'unlocked'
+      ? '#2E6B3E'
+      : vaultStatus === 'locked'
+      ? '#B4690E'
+      : '#A33E2B';
+
+  const renderStoragePickerFields = (showFileNameOnLocal: boolean) => (
+    <>
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 6, alignItems: 'center' }}>
+        <select
+          value={provider}
+          onChange={(e) => {
+            setProvider(e.target.value as StorageProvider);
+            setFolderId(undefined);
+          }}
+          style={inputStyle}
+        >
+          {STORAGE_OPTIONS.map((opt) => (
+            <option key={opt.provider} value={opt.provider}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+        {provider === 'google-drive' && (
+          <button
+            type="button"
+            style={btnStyle}
+            disabled={busy}
+            onClick={() => {
+              setShowFolderPicker((v) => !v);
+              if (!showFolderPicker) {
+                setFolderTrail([{ id: 'root', name: 'My Drive' }]);
+                void loadDriveFolders('root');
+              }
+            }}
+          >
+            Browse…
+          </button>
+        )}
+      </div>
+
+      {provider !== 'local' && (
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+          <input
+            type="text"
+            value={folderName}
+            onChange={(e) => {
+              setFolderName(e.target.value);
+              setFolderId(undefined);
+            }}
+            placeholder="Vault folder (e.g. YantraVault)"
+            style={inputStyle}
+          />
+          <input
+            type="text"
+            value={fileName}
+            onChange={(e) => setFileName(e.target.value)}
+            placeholder="Vault file name"
+            style={inputStyle}
+          />
+        </div>
+      )}
+
+      {provider === 'local' && showFileNameOnLocal && (
+        <input
+          type="text"
+          value={fileName}
+          onChange={(e) => setFileName(e.target.value)}
+          placeholder="Vault file name (e.g. my-key-vault)"
+          style={inputStyle}
+        />
+      )}
+
+      {showFolderPicker && provider === 'google-drive' && (
+        <div
+          style={{
+            padding: 10,
+            borderRadius: 7,
+            border: '1px solid #E87A36',
+            background: '#EFECE4',
+            display: 'grid',
+            gap: 6,
+          }}
+        >
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, fontSize: 12.5 }}>
+            {folderTrail.map((f, idx) => (
+              <React.Fragment key={f.id}>
+                {idx > 0 && <span>/</span>}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = folderTrail.slice(0, idx + 1);
+                    setFolderTrail(next);
+                    void loadDriveFolders(next[next.length - 1].id);
+                  }}
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    padding: 0,
+                    cursor: 'pointer',
+                    textDecoration: 'underline',
+                    fontWeight: idx === folderTrail.length - 1 ? 700 : 400,
+                  }}
+                >
+                  {f.name}
+                </button>
+              </React.Fragment>
+            ))}
+          </div>
+          <div style={{ maxHeight: 120, overflowY: 'auto', display: 'grid', gap: 4 }}>
+            {loadingFolders ? (
+              <span style={{ fontSize: 12.5, color: '#5C4033' }}>Loading folders...</span>
+            ) : driveFolders.length === 0 ? (
+              <span style={{ fontSize: 12.5, color: '#5C4033' }}>No subfolders here.</span>
+            ) : (
+              driveFolders.map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  style={{ ...btnStyle, padding: '5px 8px', textAlign: 'left' }}
+                  onClick={() => {
+                    setFolderTrail((prev) => [...prev, f]);
+                    void loadDriveFolders(f.id);
+                  }}
+                >
+                  📁 {f.name}
+                </button>
+              ))
+            )}
+          </div>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <input
+              type="text"
+              value={newSubfolderName}
+              onChange={(e) => setNewSubfolderName(e.target.value)}
+              placeholder="New subfolder"
+              style={{ ...inputStyle, flex: 1 }}
+            />
+            <button
+              type="button"
+              style={btnStyle}
+              disabled={loadingFolders || !newSubfolderName.trim()}
+              onClick={() => void handleCreateSubfolder()}
+            >
+              + Create
+            </button>
+            <button
+              type="button"
+              style={primaryBtnStyle}
+              onClick={() => {
+                const cur = folderTrail[folderTrail.length - 1];
+                const path = folderTrail.map((x) => x.name).join(' / ');
+                setFolderName(cur.id === 'root' ? 'My Drive' : path);
+                setFolderId(cur.id === 'root' ? undefined : cur.id);
+                setShowFolderPicker(false);
+              }}
+            >
+              Use
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+
+  const renderSeparateUnlinkAndDelete = () => {
+    if (!targetManageDesc) return null;
+    return (
+      <div
+        style={{
+          marginTop: 4,
+          paddingTop: 10,
+          borderTop: '1px solid rgba(92, 64, 51, 0.2)',
+          display: 'grid',
+          gap: 8,
+        }}
+      >
+        <div
+          style={{
+            fontFamily: '"Space Mono", monospace',
+            fontSize: 10,
+            letterSpacing: '0.07em',
+            color: '#5C4033',
+          }}
+        >
+          VAULT MAINTENANCE ({targetManageDesc.name})
+        </div>
+
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            style={btnStyle}
+            disabled={busy}
+            onClick={() => setConfirmAction(confirmAction === 'unlink' ? 'none' : 'unlink')}
+          >
+            Unlink Vault (Keep File)
+          </button>
+          <button
+            type="button"
+            style={dangerBtnStyle}
+            disabled={busy}
+            onClick={() => setConfirmAction(confirmAction === 'delete' ? 'none' : 'delete')}
+          >
+            Delete Vault &amp; Recreate…
+          </button>
+        </div>
+
+        {confirmAction === 'unlink' && (
+          <div
+            style={{
+              padding: 10,
+              borderRadius: 7,
+              background: '#EFECE4',
+              border: '1px solid rgba(92, 64, 51, 0.3)',
+              display: 'grid',
+              gap: 8,
+              fontSize: 13.5,
+            }}
+          >
+            <div>
+              <strong>Unlink "{targetManageDesc.name}"?</strong> Removes this vault from Yantra
+              and clears workspace links. Your <code>.yantra-vault</code> file stays safely in{' '}
+              {targetManageDesc.storageProvider}.
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" style={btnStyle} onClick={() => setConfirmAction('none')}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                style={primaryBtnStyle}
+                disabled={busy}
+                onClick={() => void handleConfirmUnlink()}
+              >
+                {busy ? 'Unlinking...' : 'Confirm Unlink'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {confirmAction === 'delete' && (
+          <div
+            style={{
+              padding: 10,
+              borderRadius: 7,
+              background: '#FCECE8',
+              border: '1px solid #D8522B',
+              display: 'grid',
+              gap: 8,
+              fontSize: 13.5,
+              color: '#5C1E14',
+            }}
+          >
+            <div>
+              <strong>Delete "{targetManageDesc.name}"?</strong>{' '}
+              {targetManageDesc.storageProvider === 'local'
+                ? 'Removes this local vault reference from Yantra so you can create a new one.'
+                : `Moves the .yantra-vault file to ${targetManageDesc.storageProvider} Trash / Recycle Bin and resets Yantra so you can recreate a new Key Vault. Your workspaces and tapes are never touched.`}
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" style={btnStyle} onClick={() => setConfirmAction('none')}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                style={dangerBtnStyle}
+                disabled={busy}
+                onClick={() => void handleConfirmDelete()}
+              >
+                {busy ? 'Deleting...' : 'Confirm Delete & Reset'}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div
+      key={tick}
       role="dialog"
       aria-modal="true"
-      aria-label="Unlock Ecosystem Key Vault"
+      aria-label="Ecosystem Key Vault Modal"
       onClick={() => !busy && onClose()}
       style={{
         position: 'fixed',
@@ -283,7 +754,7 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
         onClick={(e) => e.stopPropagation()}
         style={{
           width: '100%',
-          maxWidth: 480,
+          maxWidth: 500,
           maxHeight: '90vh',
           overflowY: 'auto',
           background: '#FAF8F3',
@@ -297,21 +768,25 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
           gap: 12,
         }}
       >
+        {/* Header */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
           <div>
             <div
               style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
                 fontFamily: '"Space Mono", monospace',
                 fontSize: 10,
                 letterSpacing: '0.09em',
                 color: '#5C4033',
-                textTransform: 'uppercase',
               }}
             >
-              YANTRA ECOSYSTEM KEY VAULT
+              <span>YANTRA ECOSYSTEM KEY VAULT</span>
+              <span style={{ color: statusBadgeColor, fontWeight: 700 }}>● {statusBadgeText}</span>
             </div>
             <h3 style={{ margin: '2px 0 0', fontSize: 22, color: '#1C1E21' }}>
-              Unlock Key Vault
+              Key Vault Control
             </h3>
           </div>
           <button type="button" style={btnStyle} disabled={busy} onClick={onClose}>
@@ -334,22 +809,38 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
           </div>
         )}
 
+        {/* Mode Switcher */}
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          {isUnlocked && (
+            <button
+              type="button"
+              style={mode === 'manage' ? primaryBtnStyle : btnStyle}
+              onClick={() => {
+                setError('');
+                setConfirmAction('none');
+                setMode('manage');
+              }}
+            >
+              Active Vault
+            </button>
+          )}
           <button
             type="button"
             style={mode === 'unlock' ? primaryBtnStyle : btnStyle}
             onClick={() => {
               setError('');
+              setConfirmAction('none');
               setMode('unlock');
             }}
           >
-            Unlock Existing
+            {isUnlocked ? 'Switch / Open' : 'Open Existing'}
           </button>
           <button
             type="button"
             style={mode === 'create' ? primaryBtnStyle : btnStyle}
             onClick={() => {
               setError('');
+              setConfirmAction('none');
               setMode('create');
             }}
           >
@@ -360,6 +851,7 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
             style={mode === 'invite' ? primaryBtnStyle : btnStyle}
             onClick={() => {
               setError('');
+              setConfirmAction('none');
               setMode('invite');
             }}
           >
@@ -367,9 +859,59 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
           </button>
         </div>
 
-        {(mode === 'unlock' || mode === 'create') && (
+        {/* MANAGE ACTIVE VAULT MODE */}
+        {mode === 'manage' && isUnlocked && (
+          <div style={{ display: 'grid', gap: 10 }}>
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 8,
+                background: '#EFECE4',
+                border: '1px solid rgba(92, 64, 51, 0.22)',
+                display: 'grid',
+                gap: 6,
+              }}
+            >
+              <div style={{ fontSize: 15, fontWeight: 700 }}>
+                {isSharedReadOnly
+                  ? 'Shared Access Key Vault (Read-Only)'
+                  : activeDesc?.name || `${fileName} (${provider} / ${folderName})`}
+              </div>
+              <div style={{ fontSize: 13, color: '#5C4033' }}>
+                {isSharedReadOnly
+                  ? 'API keys are active in memory for this session only.'
+                  : `Stored at ${provider} / ${folderName} / ${fileName}.yantra-vault`}
+              </div>
+              <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
+                <button type="button" style={primaryBtnStyle} onClick={handleLockVault}>
+                  Lock Key Vault
+                </button>
+              </div>
+            </div>
+
+            {!isSharedReadOnly && (
+              <div style={{ display: 'grid', gap: 8 }}>
+                <strong style={{ fontSize: 14 }}>Save / Move Vault Location</strong>
+                {renderStoragePickerFields(true)}
+                <button
+                  type="button"
+                  style={btnStyle}
+                  disabled={busy}
+                  onClick={() => void handleSaveLocation()}
+                >
+                  {busy ? 'Saving...' : 'Save Vault to This Location'}
+                </button>
+              </div>
+            )}
+
+            {!isSharedReadOnly && renderSeparateUnlinkAndDelete()}
+          </div>
+        )}
+
+        {/* OPEN / UNLOCK EXISTING VAULT MODE */}
+        {mode === 'unlock' && (
           <div style={{ display: 'grid', gap: 8 }}>
-            {mode === 'unlock' && descriptors.length > 0 && (
+            {descriptors.length > 0 && (
               <label style={{ display: 'grid', gap: 4, fontSize: 13.5, fontWeight: 600 }}>
                 Saved Key Vaults
                 <select
@@ -377,7 +919,7 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
                   onChange={(e) => handleSelectDescriptor(e.target.value)}
                   style={inputStyle}
                 >
-                  <option value="">Custom folder / file below</option>
+                  <option value="">Custom folder / scan cloud below</option>
                   {descriptors.map((d) => (
                     <option key={d.id} value={d.id}>
                       {d.name}
@@ -387,188 +929,78 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
               </label>
             )}
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 6, alignItems: 'center' }}>
-              <select
-                value={provider}
-                onChange={(e) => {
-                  setProvider(e.target.value as StorageProvider);
-                  setFolderId(undefined);
-                }}
-                style={inputStyle}
-              >
-                {STORAGE_OPTIONS.map((opt) => (
-                  <option key={opt.provider} value={opt.provider}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-              {provider === 'google-drive' && (
-                <button
-                  type="button"
-                  style={btnStyle}
-                  disabled={busy}
-                  onClick={() => {
-                    setShowFolderPicker((v) => !v);
-                    if (!showFolderPicker) {
-                      setFolderTrail([{ id: 'root', name: 'My Drive' }]);
-                      void loadDriveFolders('root');
-                    }
-                  }}
-                >
-                  Browse…
-                </button>
-              )}
-            </div>
-
+            {/* 1-Click Cloud Scanner for Legacy / Existing .yantra-vault Files */}
             {provider !== 'local' && (
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                <input
-                  type="text"
-                  value={folderName}
-                  onChange={(e) => {
-                    setFolderName(e.target.value);
-                    setFolderId(undefined);
-                  }}
-                  placeholder="Vault folder (e.g. YantraVault)"
-                  style={inputStyle}
-                />
-                <input
-                  type="text"
-                  value={fileName}
-                  onChange={(e) => setFileName(e.target.value)}
-                  placeholder="Vault file name"
-                  style={inputStyle}
-                />
-              </div>
-            )}
-
-            {provider === 'local' && mode === 'create' && (
-              <input
-                type="text"
-                value={fileName}
-                onChange={(e) => setFileName(e.target.value)}
-                placeholder="Vault file name (e.g. my-key-vault)"
-                style={inputStyle}
-              />
-            )}
-
-            {showFolderPicker && provider === 'google-drive' && (
               <div
                 style={{
                   padding: 10,
-                  borderRadius: 7,
-                  border: '1px solid #E87A36',
+                  borderRadius: 8,
                   background: '#EFECE4',
+                  border: '1px solid rgba(92, 64, 51, 0.22)',
                   display: 'grid',
                   gap: 6,
                 }}
               >
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, fontSize: 12.5 }}>
-                  {folderTrail.map((f, idx) => (
-                    <React.Fragment key={f.id}>
-                      {idx > 0 && <span>/</span>}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const next = folderTrail.slice(0, idx + 1);
-                          setFolderTrail(next);
-                          void loadDriveFolders(next[next.length - 1].id);
-                        }}
-                        style={{
-                          border: 'none',
-                          background: 'transparent',
-                          padding: 0,
-                          cursor: 'pointer',
-                          textDecoration: 'underline',
-                          fontWeight: idx === folderTrail.length - 1 ? 700 : 400,
-                        }}
-                      >
-                        {f.name}
-                      </button>
-                    </React.Fragment>
-                  ))}
-                </div>
-                <div style={{ maxHeight: 120, overflowY: 'auto', display: 'grid', gap: 4 }}>
-                  {loadingFolders ? (
-                    <span style={{ fontSize: 12.5, color: '#5C4033' }}>Loading folders...</span>
-                  ) : driveFolders.length === 0 ? (
-                    <span style={{ fontSize: 12.5, color: '#5C4033' }}>No subfolders here.</span>
-                  ) : (
-                    driveFolders.map((f) => (
-                      <button
-                        key={f.id}
-                        type="button"
-                        style={{ ...btnStyle, padding: '5px 8px', textAlign: 'left' }}
-                        onClick={() => {
-                          setFolderTrail((prev) => [...prev, f]);
-                          void loadDriveFolders(f.id);
-                        }}
-                      >
-                        📁 {f.name}
-                      </button>
-                    ))
-                  )}
-                </div>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <input
-                    type="text"
-                    value={newSubfolderName}
-                    onChange={(e) => setNewSubfolderName(e.target.value)}
-                    placeholder="New subfolder"
-                    style={{ ...inputStyle, flex: 1 }}
-                  />
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 13, color: '#5C4033' }}>
+                    Find existing <code>.yantra-vault</code> files across your cloud folders:
+                  </span>
                   <button
                     type="button"
                     style={btnStyle}
-                    disabled={loadingFolders || !newSubfolderName.trim()}
-                    onClick={() => void handleCreateSubfolder()}
+                    disabled={scanningCloud || busy}
+                    onClick={() => void handleScanCloudVaults(provider)}
                   >
-                    + Create
-                  </button>
-                  <button
-                    type="button"
-                    style={primaryBtnStyle}
-                    onClick={() => {
-                      const cur = folderTrail[folderTrail.length - 1];
-                      const path = folderTrail.map((x) => x.name).join(' / ');
-                      setFolderName(cur.id === 'root' ? 'My Drive' : path);
-                      setFolderId(cur.id === 'root' ? undefined : cur.id);
-                      setShowFolderPicker(false);
-                    }}
-                  >
-                    Use
+                    {scanningCloud ? 'Scanning…' : `Scan ${provider === 'google-drive' ? 'Google Drive' : 'OneDrive'}`}
                   </button>
                 </div>
+
+                {hasScanned && discoveredVaults.length > 0 && (
+                  <div style={{ display: 'grid', gap: 4, maxHeight: 140, overflowY: 'auto' }}>
+                    {discoveredVaults.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        style={{
+                          ...btnStyle,
+                          background: '#FAF8F3',
+                          textAlign: 'left',
+                          padding: '6px 9px',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: 8,
+                        }}
+                        onClick={() => handlePickDiscoveredVault(item)}
+                      >
+                        <span style={{ fontSize: 13.5 }}>
+                          🔑 <strong>{item.name}</strong>{' '}
+                          <span style={{ color: '#5C4033' }}>({item.folderName || 'Drive'})</span>
+                        </span>
+                        {item.modifiedTime && (
+                          <span style={{ fontFamily: '"Space Mono", monospace', fontSize: 10, color: '#5C4033' }}>
+                            {new Date(item.modifiedTime).toLocaleDateString()}
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
+
+            {renderStoragePickerFields(false)}
 
             <input
               type="password"
               value={passphrase}
               onChange={(e) => setPassphrase(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && mode === 'unlock') void handleUnlock();
+                if (e.key === 'Enter') void handleUnlock();
               }}
-              placeholder={
-                mode === 'create'
-                  ? 'Create Key Vault passphrase (min 4 chars)'
-                  : 'Enter Key Vault passphrase'
-              }
+              placeholder="Enter Key Vault passphrase"
               style={inputStyle}
             />
-
-            {mode === 'create' && (
-              <input
-                type="password"
-                value={confirmPassphrase}
-                onChange={(e) => setConfirmPassphrase(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void handleCreate();
-                }}
-                placeholder="Confirm Key Vault passphrase"
-                style={inputStyle}
-              />
-            )}
 
             {activeWs && (
               <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13.5, color: '#5C4033' }}>
@@ -585,19 +1017,100 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
               type="button"
               style={primaryBtnStyle}
               disabled={busy}
-              onClick={() => void (mode === 'unlock' ? handleUnlock() : handleCreate())}
+              onClick={() => void handleUnlock()}
             >
-              {busy
-                ? mode === 'unlock'
-                  ? 'Unlocking...'
-                  : 'Creating...'
-                : mode === 'unlock'
-                ? 'Unlock Key Vault'
-                : 'Create & Save Key Vault'}
+              {busy ? 'Unlocking...' : 'Unlock Key Vault'}
+            </button>
+
+            {/* Unlink & Delete also available when Locked (e.g. forgotten passphrase) */}
+            {!isUnlocked && targetManageDesc && renderSeparateUnlinkAndDelete()}
+          </div>
+        )}
+
+        {/* CREATE NEW KEY VAULT MODE */}
+        {mode === 'create' && (
+          <div style={{ display: 'grid', gap: 8 }}>
+            {vaultStatus === 'unconfigured' && (
+              <div
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 7,
+                  background: '#EFECE4',
+                  border: '1px solid rgba(92, 64, 51, 0.22)',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                  fontSize: 13,
+                }}
+              >
+                <span>Already saved a vault in an older workspace folder?</span>
+                <button
+                  type="button"
+                  style={{ ...btnStyle, padding: '4px 9px', fontSize: 12.5 }}
+                  onClick={() => {
+                    const cloudProv =
+                      auth.getSession()?.provider === 'google'
+                        ? 'google-drive'
+                        : auth.getSession()?.provider === 'microsoft'
+                        ? 'onedrive'
+                        : provider;
+                    setProvider(cloudProv);
+                    setMode('unlock');
+                    if (cloudProv !== 'local') {
+                      void handleScanCloudVaults(cloudProv);
+                    }
+                  }}
+                >
+                  Scan Cloud &amp; Open →
+                </button>
+              </div>
+            )}
+
+            {renderStoragePickerFields(true)}
+
+            <input
+              type="password"
+              value={passphrase}
+              onChange={(e) => setPassphrase(e.target.value)}
+              placeholder="Create Key Vault passphrase (min 4 chars)"
+              style={inputStyle}
+            />
+            <input
+              type="password"
+              value={confirmPassphrase}
+              onChange={(e) => setConfirmPassphrase(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleCreate();
+              }}
+              placeholder="Confirm Key Vault passphrase"
+              style={inputStyle}
+            />
+
+            {activeWs && (
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13.5, color: '#5C4033' }}>
+                <input
+                  type="checkbox"
+                  checked={linkToWorkspace}
+                  onChange={(e) => setLinkToWorkspace(e.target.checked)}
+                />
+                Remember as preferred Key Vault for "{activeWs.name}"
+              </label>
+            )}
+
+            <button
+              type="button"
+              style={primaryBtnStyle}
+              disabled={busy}
+              onClick={() => void handleCreate()}
+            >
+              {busy ? 'Creating...' : 'Create & Save Key Vault'}
             </button>
           </div>
         )}
 
+        {/* SHARED INVITE MODE */}
         {mode === 'invite' && (
           <div style={{ display: 'grid', gap: 8 }}>
             <select
@@ -629,6 +1142,21 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
             >
               {busy ? 'Connecting...' : 'Open Shared Key Vault (Read-Only)'}
             </button>
+          </div>
+        )}
+
+        {notice && (
+          <div
+            style={{
+              padding: '9px 11px',
+              borderRadius: 7,
+              background: '#EEF5EF',
+              border: '1px solid #2E6B3E',
+              fontSize: 13.5,
+              color: '#1E4A2A',
+            }}
+          >
+            {notice}
           </div>
         )}
 
