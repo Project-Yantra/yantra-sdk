@@ -1,6 +1,7 @@
 export type AuthProvider = 'google' | 'microsoft' | 'apple' | 'local';
 export type StorageProvider = 'google-drive' | 'onedrive' | 'local';
 export type VaultRole = 'owner' | 'beneficiary'; // UI maps to: 'My Vault' | 'Shared Access'
+export type KeyVaultStatus = 'unconfigured' | 'locked' | 'unlocked';
 export type ModelTier = 'high' | 'medium' | 'low' | 'standard' | (string & {});
 export type ApiProtocol = 'openai-compatible' | 'google-gemini' | 'anthropic' | 'sarvam' | 'local' | 'custom';
 export type ModelCapability = 'chat' | 'audio' | 'transcription' | 'vision' | 'reasoning' | 'translation';
@@ -29,6 +30,7 @@ export interface KeyVaultStorageConfig {
   provider: StorageProvider;
   folderName: string;
   folderId?: string;
+  fileId?: string;
   fileName: string;
 }
 
@@ -39,10 +41,21 @@ export interface KeyVaultDescriptor {
   storageProvider: StorageProvider;
   folderName?: string;
   folderId?: string;
+  fileId?: string;
   fileName: string;
   shareUrl?: string;
   createdAt: string;
   updatedAt?: string;
+}
+
+export interface DiscoveredCloudVaultFile {
+  id: string;
+  name: string;
+  provider: StorageProvider;
+  folderId?: string;
+  folderName?: string;
+  modifiedTime?: string;
+  shareUrl?: string;
 }
 
 export interface StageModelBinding {
