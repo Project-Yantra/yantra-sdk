@@ -104,6 +104,7 @@ export interface UserSession {
   picture?: string;
   provider: AuthProvider;
   accessToken?: string;
+  refreshToken?: string;
   expiresAt?: number;
   isAdmin: boolean;
 }
