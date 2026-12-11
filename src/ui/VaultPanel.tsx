@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { YantraAuth } from '../auth/yantraAuth.js';
 import { VaultManager } from '../vault/VaultManager.js';
 import { GlobalModelCatalog } from '../types.js';
+import { YANTRA_THEME, YantraSealMark } from './YantraBrand.js';
 
 export interface VaultPanelProps {
   auth: YantraAuth;
@@ -10,8 +11,18 @@ export interface VaultPanelProps {
   onOpenKeyVaultModal?: (reason?: string) => void;
 }
 
-const SERIF_FONT = '"EB Garamond", Georgia, serif';
-const MONO_FONT = '"Space Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+const EyeToggleIcon: React.FC<{ visible: boolean }> = ({ visible }) =>
+  visible ? (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+      <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" />
+      <line x1="1" y1="1" x2="23" y2="23" />
+    </svg>
+  ) : (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+      <circle cx="12" cy="12" r="3" />
+    </svg>
+  );
 
 export const VaultPanel: React.FC<VaultPanelProps> = ({
   auth,
@@ -23,6 +34,9 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
     vaultManager.getCachedCatalog()
   );
   const [draftKeys, setDraftKeys] = useState<Record<string, string>>({});
+  const [visibleDraftKeys, setVisibleDraftKeys] = useState<Record<string, boolean>>({});
+  const [showInvitePass, setShowInvitePass] = useState(false);
+  const [showRotatePass, setShowRotatePass] = useState(false);
   const [editingLabs, setEditingLabs] = useState<Record<string, boolean>>({});
   const [inviteLabel, setInviteLabel] = useState('');
   const [invitePasscode, setInvitePasscode] = useState('');
@@ -135,13 +149,31 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
     if (!isOwner) return;
     setFeedback('');
     try {
+      const nextPhrase = rotatePassphrase.trim();
+      const activeId = vaultManager.getActiveVaultId() || undefined;
+      const existingMode = vaultManager.getSavedVaultPassphraseMode(activeId, keyVaultCfg.fileName);
       await vaultManager.revokeAndRotatePassphrase(
-        rotatePassphrase.trim(),
+        nextPhrase,
         keyVaultCfg.provider || auth.getDefaultStorageProvider()
       );
+      let passkeyNote = '';
+      if (existingMode === 'passkey' && vaultManager.isPasskeySupported()) {
+        const res = await vaultManager.saveVaultPassphraseWithPasskey(
+          nextPhrase,
+          activeId,
+          keyVaultCfg.fileName
+        );
+        passkeyNote = res.ok
+          ? ' System Passkey updated.'
+          : ' Re-enroll your System Passkey on next unlock.';
+      } else if (existingMode === 'device' || existingMode === 'session') {
+        vaultManager.setSavedVaultPassphrase(nextPhrase, existingMode, activeId, keyVaultCfg.fileName);
+      }
       setRotatePassphrase('');
       setTick((t) => t + 1);
-      setFeedback('Vault passphrase rotated and re-encrypted. All previous invites are now revoked.');
+      setFeedback(
+        `Vault passphrase rotated and re-encrypted. All previous invites are now revoked.${passkeyNote}`
+      );
       onVaultStateChange?.();
     } catch (err) {
       setFeedback((err as Error).message || 'Rotation failed.');
@@ -151,10 +183,10 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   const btnStyle: React.CSSProperties = {
     padding: '8px 13px',
     borderRadius: '7px',
-    border: '1px solid rgba(92, 64, 51, 0.28)',
-    background: '#FAF8F3',
-    color: '#1C1E21',
-    fontFamily: SERIF_FONT,
+    border: `1px solid ${YANTRA_THEME.borderStrong}`,
+    background: YANTRA_THEME.shweta,
+    color: YANTRA_THEME.masi,
+    fontFamily: YANTRA_THEME.serifFont,
     fontSize: '14px',
     fontWeight: 600,
     cursor: 'pointer',
@@ -162,24 +194,23 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
 
   const primaryBtnStyle: React.CSSProperties = {
     ...btnStyle,
-    borderColor: '#B8411E',
-    background: 'linear-gradient(180deg, #E87A36 0%, #D8522B 100%)',
-    color: '#FAF8F3',
+    borderColor: YANTRA_THEME.agniDark,
+    background: `linear-gradient(180deg, ${YANTRA_THEME.kesari} 0%, ${YANTRA_THEME.agni} 100%)`,
+    color: YANTRA_THEME.shweta,
   };
 
   const inputStyle: React.CSSProperties = {
     padding: '8px 11px',
     borderRadius: '7px',
-    border: '1px solid rgba(92, 64, 51, 0.28)',
-    background: '#EFECE4',
-    color: '#1C1E21',
-    fontFamily: MONO_FONT,
+    border: `1px solid ${YANTRA_THEME.borderStrong}`,
+    background: YANTRA_THEME.vibhuti,
+    color: YANTRA_THEME.masi,
+    fontFamily: YANTRA_THEME.monoFont,
     fontSize: '12px',
     width: '100%',
     boxSizing: 'border-box',
   };
 
-  // All vault open / create / unlock / delete operations live exclusively in KeyVaultUnlockModal
   if (!isUnlocked) {
     return (
       <div
@@ -187,43 +218,47 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
         style={{
           padding: '18px',
           borderRadius: '10px',
-          border: '1px solid rgba(92, 64, 51, 0.24)',
-          background: '#FAF8F3',
-          color: '#1C1E21',
-          fontFamily: SERIF_FONT,
+          border: `1px solid ${YANTRA_THEME.border}`,
+          borderTop: `3px solid ${YANTRA_THEME.chandan}`,
+          background: YANTRA_THEME.shweta,
+          color: YANTRA_THEME.masi,
+          fontFamily: YANTRA_THEME.serifFont,
           display: 'grid',
           gap: '12px',
         }}
       >
-        <div>
-          <div
-            style={{
-              fontFamily: MONO_FONT,
-              fontSize: '10px',
-              letterSpacing: '0.1em',
-              color: '#5C4033',
-              marginBottom: '4px',
-            }}
-          >
-            ECOSYSTEM KEY VAULT · {vaultStatus.toUpperCase()}
-          </div>
-          <h3
-            style={{
-              margin: 0,
-              fontFamily: SERIF_FONT,
-              fontSize: '21px',
-              fontWeight: 700,
-              color: '#1C1E21',
-            }}
-          >
-            {vaultStatus === 'unconfigured'
-              ? 'No Ecosystem Key Vault Configured'
-              : 'Ecosystem Key Vault is Locked'}
-          </h3>
-          <div style={{ fontSize: '14.5px', color: '#5C4033', marginTop: 4, lineHeight: 1.45 }}>
-            {vaultStatus === 'unconfigured'
-              ? 'Create a new Ecosystem Key Vault or scan your cloud drive for an existing vault to store API keys.'
-              : 'Unlock your Ecosystem Key Vault in the Key Vault modal to view or edit API keys.'}
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: '11px' }}>
+          <YantraSealMark size={30} style={{ marginTop: '2px' }} />
+          <div>
+            <div
+              style={{
+                fontFamily: YANTRA_THEME.monoFont,
+                fontSize: '10px',
+                letterSpacing: '0.1em',
+                color: YANTRA_THEME.rudraksha,
+                marginBottom: '4px',
+              }}
+            >
+              YANTRA KEY VAULT · {vaultStatus.toUpperCase()}
+            </div>
+            <h3
+              style={{
+                margin: 0,
+                fontFamily: YANTRA_THEME.serifFont,
+                fontSize: '21px',
+                fontWeight: 700,
+                color: YANTRA_THEME.masi,
+              }}
+            >
+              {vaultStatus === 'unconfigured'
+                ? 'No Ecosystem Key Vault Configured'
+                : 'Ecosystem Key Vault is Locked'}
+            </h3>
+            <div style={{ fontSize: '14.5px', color: YANTRA_THEME.rudraksha, marginTop: 4, lineHeight: 1.45 }}>
+              {vaultStatus === 'unconfigured'
+                ? 'Create a new Ecosystem Key Vault or scan your cloud drive for an existing vault to store API keys.'
+                : `Unlock ${keyVaultCfg.fileName}.yantra-vault (${keyVaultCfg.provider} / ${keyVaultCfg.folderName}) in the Key Vault modal to view or edit API keys.`}
+            </div>
           </div>
         </div>
         {onOpenKeyVaultModal && (
@@ -248,44 +283,48 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   }
 
   return (
-    <div key={tick} style={{ display: 'grid', gap: '16px', fontFamily: SERIF_FONT, color: '#1C1E21' }}>
+    <div key={tick} style={{ display: 'grid', gap: '16px', fontFamily: YANTRA_THEME.serifFont, color: YANTRA_THEME.masi }}>
       <section
         style={{
           padding: '18px',
           borderRadius: '10px',
-          border: '1px solid rgba(92, 64, 51, 0.24)',
-          background: '#FAF8F3',
+          border: `1px solid ${YANTRA_THEME.border}`,
+          borderTop: `3px solid ${YANTRA_THEME.agni}`,
+          background: YANTRA_THEME.shweta,
           display: 'grid',
           gap: '12px',
         }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
-          <div>
-            <div
-              style={{
-                fontFamily: MONO_FONT,
-                fontSize: '10px',
-                letterSpacing: '0.1em',
-                color: '#5C4033',
-                marginBottom: '3px',
-              }}
-            >
-              BYOK CREDENTIALS · {isOwner ? 'OWNER VAULT' : 'SHARED ACCESS'}
-            </div>
-            <h3
-              style={{
-                margin: 0,
-                fontFamily: SERIF_FONT,
-                fontSize: '21px',
-                fontWeight: 700,
-                color: '#1C1E21',
-              }}
-            >
-              Selected Models &amp; API Keys
-            </h3>
-            <div style={{ fontSize: '14px', color: '#5C4033', marginTop: 3, lineHeight: 1.45 }}>
-              Providers shown below come from your selected models in Tab 1 (Model Registry). Models
-              without a saved key are excluded from process mapping.
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '11px' }}>
+            <YantraSealMark size={30} style={{ marginTop: '2px' }} />
+            <div>
+              <div
+                style={{
+                  fontFamily: YANTRA_THEME.monoFont,
+                  fontSize: '10px',
+                  letterSpacing: '0.1em',
+                  color: YANTRA_THEME.rudraksha,
+                  marginBottom: '3px',
+                }}
+              >
+                BYOK CREDENTIALS · {isOwner ? 'OWNER VAULT' : 'SHARED ACCESS'}
+              </div>
+              <h3
+                style={{
+                  margin: 0,
+                  fontFamily: YANTRA_THEME.serifFont,
+                  fontSize: '21px',
+                  fontWeight: 700,
+                  color: YANTRA_THEME.masi,
+                }}
+              >
+                Selected Models &amp; API Keys
+              </h3>
+              <div style={{ fontSize: '14px', color: YANTRA_THEME.rudraksha, marginTop: 3, lineHeight: 1.45 }}>
+                Providers shown below come from your selected models in Tab 1 (Model Registry). Models
+                without a saved key are excluded from process mapping.
+              </div>
             </div>
           </div>
           {onOpenKeyVaultModal && (
@@ -300,11 +339,11 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
         </div>
 
         {!isOwner ? (
-          <p style={{ margin: 0, fontSize: '14.5px', color: '#5C4033' }}>
+          <p style={{ margin: 0, fontSize: '14.5px', color: YANTRA_THEME.rudraksha }}>
             Connected via Shared Access. API keys are active in memory only; saving and editing are disabled in shared mode.
           </p>
         ) : activeProviders.length === 0 ? (
-          <p style={{ margin: 0, fontSize: '14.5px', color: '#5C4033' }}>
+          <p style={{ margin: 0, fontSize: '14.5px', color: YANTRA_THEME.rudraksha }}>
             No cloud models are currently selected. Select models from Yantra Kosh in the{' '}
             <strong>Model Registry</strong> tab first.
           </p>
@@ -322,26 +361,26 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                     padding: '12px 14px',
                     borderRadius: '8px',
                     border: maskedVal
-                      ? '1px solid rgba(92, 64, 51, 0.22)'
-                      : '1px solid #D8522B',
-                    background: '#EFECE4',
+                      ? `1px solid ${YANTRA_THEME.border}`
+                      : `1px solid ${YANTRA_THEME.agni}`,
+                    background: YANTRA_THEME.vibhuti,
                   }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <div>
-                      <strong style={{ fontSize: '16px', fontWeight: 700, color: '#1C1E21' }}>
+                      <strong style={{ fontSize: '16px', fontWeight: 700, color: YANTRA_THEME.masi }}>
                         {lab.name}
                       </strong>
-                      <div style={{ fontSize: '13.5px', color: '#5C4033' }}>
+                      <div style={{ fontSize: '13.5px', color: YANTRA_THEME.rudraksha }}>
                         Selected models: {lab.modelNames.join(', ')}
                       </div>
                     </div>
                     <span
                       style={{
-                        fontFamily: MONO_FONT,
+                        fontFamily: YANTRA_THEME.monoFont,
                         fontSize: '10.5px',
                         letterSpacing: '0.04em',
-                        color: maskedVal ? '#2E6B3E' : '#B8411E',
+                        color: maskedVal ? YANTRA_THEME.sage : YANTRA_THEME.agniDark,
                       }}
                     >
                       {maskedVal ? `● SAVED (${maskedVal})` : '○ KEY REQUIRED'}
@@ -350,7 +389,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
 
                   {!isEditing && maskedVal ? (
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                      <span style={{ fontFamily: MONO_FONT, fontSize: '11px', color: '#5C4033' }}>
+                      <span style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: '11px', color: YANTRA_THEME.rudraksha }}>
                         {keyVaultCfg.provider} / {keyVaultCfg.folderName}
                       </span>
                       <button
@@ -362,16 +401,41 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                       </button>
                     </div>
                   ) : (
-                    <div style={{ display: 'flex', gap: '8px' }}>
-                      <input
-                        type="password"
-                        value={draftKeys[lab.id] || ''}
-                        onChange={(e) =>
-                          setDraftKeys((prev) => ({ ...prev, [lab.id]: e.target.value }))
-                        }
-                        placeholder={maskedVal ? 'Paste new API key to replace' : `Enter ${lab.name} API key`}
-                        style={{ ...inputStyle, background: '#FAF8F3', flex: 1 }}
-                      />
+                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                      <div style={{ position: 'relative', flex: 1 }}>
+                        <input
+                          type={visibleDraftKeys[lab.id] ? 'text' : 'password'}
+                          value={draftKeys[lab.id] || ''}
+                          onChange={(e) =>
+                            setDraftKeys((prev) => ({ ...prev, [lab.id]: e.target.value }))
+                          }
+                          placeholder={maskedVal ? 'Paste new API key to replace' : `Enter ${lab.name} API key`}
+                          style={{ ...inputStyle, background: YANTRA_THEME.shweta, paddingRight: 34 }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setVisibleDraftKeys((prev) => ({ ...prev, [lab.id]: !prev[lab.id] }))
+                          }
+                          aria-label={visibleDraftKeys[lab.id] ? 'Hide API key' : 'Show API key'}
+                          title={visibleDraftKeys[lab.id] ? 'Hide API key' : 'Show API key'}
+                          style={{
+                            position: 'absolute',
+                            right: 6,
+                            top: '50%',
+                            transform: 'translateY(-50%)',
+                            background: 'transparent',
+                            border: 'none',
+                            padding: 4,
+                            cursor: 'pointer',
+                            color: YANTRA_THEME.rudraksha,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                          }}
+                        >
+                          <EyeToggleIcon visible={Boolean(visibleDraftKeys[lab.id])} />
+                        </button>
+                      </div>
                       <button
                         type="button"
                         style={primaryBtnStyle}
@@ -404,8 +468,8 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
           <div
             style={{
               fontSize: '13.5px',
-              color: '#5C4033',
-              borderTop: '1px solid rgba(92, 64, 51, 0.18)',
+              color: YANTRA_THEME.rudraksha,
+              borderTop: `1px solid ${YANTRA_THEME.borderSubtle}`,
               paddingTop: '10px',
             }}
           >
@@ -420,8 +484,8 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
           style={{
             padding: '18px',
             borderRadius: '10px',
-            border: '1px solid rgba(92, 64, 51, 0.24)',
-            background: '#FAF8F3',
+            border: `1px solid ${YANTRA_THEME.border}`,
+            background: YANTRA_THEME.shweta,
             display: 'grid',
             gap: '12px',
           }}
@@ -429,10 +493,10 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
           <div>
             <div
               style={{
-                fontFamily: MONO_FONT,
+                fontFamily: YANTRA_THEME.monoFont,
                 fontSize: '10px',
                 letterSpacing: '0.1em',
-                color: '#5C4033',
+                color: YANTRA_THEME.rudraksha,
                 marginBottom: '3px',
               }}
             >
@@ -441,10 +505,10 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
             <h3
               style={{
                 margin: 0,
-                fontFamily: SERIF_FONT,
+                fontFamily: YANTRA_THEME.serifFont,
                 fontSize: '21px',
                 fontWeight: 700,
-                color: '#1C1E21',
+                color: YANTRA_THEME.masi,
               }}
             >
               Shared Access &amp; Revocation
@@ -457,7 +521,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
               value={inviteLabel}
               onChange={(e) => setInviteLabel(e.target.value)}
               placeholder="Recipient label (e.g. Family, Teammate)"
-              style={{ ...inputStyle, fontFamily: SERIF_FONT, fontSize: '14.5px' }}
+              style={{ ...inputStyle, fontFamily: YANTRA_THEME.serifFont, fontSize: '14.5px' }}
             />
             <input
               type="text"
@@ -467,13 +531,36 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
               style={inputStyle}
             />
             <div style={{ display: 'flex', gap: '8px' }}>
-              <input
-                type="password"
-                value={invitePasscode}
-                onChange={(e) => setInvitePasscode(e.target.value)}
-                placeholder="One-time invite passcode"
-                style={{ ...inputStyle, flex: 1 }}
-              />
+              <div style={{ position: 'relative', flex: 1 }}>
+                <input
+                  type={showInvitePass ? 'text' : 'password'}
+                  value={invitePasscode}
+                  onChange={(e) => setInvitePasscode(e.target.value)}
+                  placeholder="One-time invite passcode"
+                  style={{ ...inputStyle, paddingRight: 34 }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowInvitePass((v) => !v)}
+                  aria-label={showInvitePass ? 'Hide invite passcode' : 'Show invite passcode'}
+                  title={showInvitePass ? 'Hide invite passcode' : 'Show invite passcode'}
+                  style={{
+                    position: 'absolute',
+                    right: 6,
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    background: 'transparent',
+                    border: 'none',
+                    padding: 4,
+                    cursor: 'pointer',
+                    color: YANTRA_THEME.rudraksha,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                  }}
+                >
+                  <EyeToggleIcon visible={showInvitePass} />
+                </button>
+              </div>
               <button type="button" style={btnStyle} onClick={() => void handleSendInvite()}>
                 Generate Invite
               </button>
@@ -481,12 +568,12 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
           </div>
 
           {issuedInvites.length > 0 && (
-            <div style={{ fontSize: '14px', color: '#5C4033', display: 'grid', gap: '4px' }}>
+            <div style={{ fontSize: '14px', color: YANTRA_THEME.rudraksha, display: 'grid', gap: '4px' }}>
               <strong>Issued Invites ({issuedInvites.length}):</strong>
               {issuedInvites.map((inv) => (
                 <div key={inv.id}>
                   · {inv.label} —{' '}
-                  <span style={{ fontFamily: MONO_FONT, fontSize: '11px' }}>
+                  <span style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: '11px' }}>
                     {new Date(inv.issuedAt).toLocaleDateString()}
                   </span>
                 </div>
@@ -496,27 +583,51 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
 
           <div
             style={{
-              borderTop: '1px solid rgba(92, 64, 51, 0.18)',
+              borderTop: `1px solid ${YANTRA_THEME.borderSubtle}`,
               paddingTop: '12px',
               display: 'flex',
               gap: '8px',
               flexWrap: 'wrap',
             }}
           >
-            <input
-              type="password"
-              value={rotatePassphrase}
-              onChange={(e) => setRotatePassphrase(e.target.value)}
-              placeholder="New vault passphrase to revoke all invites"
-              style={{ ...inputStyle, flex: 1, minWidth: '200px' }}
-            />
+            <div style={{ position: 'relative', flex: 1, minWidth: '200px' }}>
+              <input
+                type={showRotatePass ? 'text' : 'password'}
+                autoComplete="new-password"
+                value={rotatePassphrase}
+                onChange={(e) => setRotatePassphrase(e.target.value)}
+                placeholder="New vault passphrase to revoke all invites"
+                style={{ ...inputStyle, paddingRight: 34 }}
+              />
+              <button
+                type="button"
+                onClick={() => setShowRotatePass((v) => !v)}
+                aria-label={showRotatePass ? 'Hide new passphrase' : 'Show new passphrase'}
+                title={showRotatePass ? 'Hide new passphrase' : 'Show new passphrase'}
+                style={{
+                  position: 'absolute',
+                  right: 6,
+                  top: '50%',
+                  transform: 'translateY(-50%)',
+                  background: 'transparent',
+                  border: 'none',
+                  padding: 4,
+                  cursor: 'pointer',
+                  color: YANTRA_THEME.rudraksha,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                }}
+              >
+                <EyeToggleIcon visible={showRotatePass} />
+              </button>
+            </div>
             <button
               type="button"
               onClick={() => void handleRevokeRotate()}
               style={{
                 ...btnStyle,
-                borderColor: '#B8411E',
-                color: '#B8411E',
+                borderColor: YANTRA_THEME.agniDark,
+                color: YANTRA_THEME.agniDark,
               }}
             >
               Revoke &amp; Rotate Key
@@ -530,10 +641,10 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
           style={{
             padding: '10px 13px',
             borderRadius: '7px',
-            background: '#EFECE4',
-            border: '1px solid rgba(92, 64, 51, 0.28)',
+            background: YANTRA_THEME.vibhuti,
+            border: `1px solid ${YANTRA_THEME.chandan}`,
             fontSize: '14px',
-            color: '#1C1E21',
+            color: YANTRA_THEME.masi,
           }}
         >
           {feedback}

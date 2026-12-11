@@ -4,6 +4,7 @@ import { VaultManager } from '../vault/VaultManager.js';
 import {
   DiscoveredCloudVaultFile,
   KeyVaultStatus,
+  PassphrasePersistenceMode,
   StorageProvider,
 } from '../types.js';
 import { YANTRA_THEME, YantraSealMark } from './YantraBrand.js';
@@ -23,6 +24,47 @@ interface DriveFolderItem {
   id: string;
   name: string;
 }
+
+
+const PasswordEyeButton: React.FC<{
+  visible: boolean;
+  onToggle: () => void;
+  label?: string;
+}> = ({ visible, onToggle, label = 'passphrase' }) => (
+  <button
+    type="button"
+    onClick={onToggle}
+    aria-label={visible ? `Hide ${label}` : `Show ${label}`}
+    title={visible ? `Hide ${label}` : `Show ${label}`}
+    style={{
+      position: 'absolute',
+      right: 8,
+      top: '50%',
+      transform: 'translateY(-50%)',
+      background: 'transparent',
+      border: 'none',
+      padding: '4px',
+      cursor: 'pointer',
+      color: YANTRA_THEME.rudraksha,
+      display: 'inline-flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      lineHeight: 1,
+    }}
+  >
+    {visible ? (
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+        <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" />
+        <line x1="1" y1="1" x2="23" y2="23" />
+      </svg>
+    ) : (
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+        <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+        <circle cx="12" cy="12" r="3" />
+      </svg>
+    )}
+  </button>
+);
 
 type ModalMode = 'manage' | 'unlock' | 'create' | 'invite';
 type ConfirmAction = 'none' | 'unlink' | 'delete';
@@ -51,6 +93,10 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
   const [fileName, setFileName] = useState<string>('my-key-vault');
   const [passphrase, setPassphrase] = useState<string>('');
   const [confirmPassphrase, setConfirmPassphrase] = useState<string>('');
+  const [savePassphraseMode, setSavePassphraseMode] = useState<PassphrasePersistenceMode>('session');
+  const [showPassphrase, setShowPassphrase] = useState<boolean>(false);
+  const [showConfirmPassphrase, setShowConfirmPassphrase] = useState<boolean>(false);
+  const [showInvitePasscode, setShowInvitePasscode] = useState<boolean>(false);
   const [inviteProvider, setInviteProvider] = useState<StorageProvider>('local');
   const [invitePasscode, setInvitePasscode] = useState<string>('');
   const [linkToWorkspace, setLinkToWorkspace] = useState<boolean>(true);
@@ -89,8 +135,20 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
     setFolderName(cfg.folderName || 'YantraVault');
     setFolderId(cfg.folderId);
     setFileName(cfg.fileName || 'my-key-vault');
-    setPassphrase('');
-    setConfirmPassphrase('');
+    const savedPhrase = vaultManager.getSavedVaultPassphrase(matchedDesc?.id || preferredVaultId, cfg.fileName);
+    const savedMode = vaultManager.getSavedVaultPassphraseMode(matchedDesc?.id || preferredVaultId, cfg.fileName);
+    const defaultMode: PassphrasePersistenceMode =
+      savedMode !== 'none'
+        ? savedMode
+        : vaultManager.isPasskeySupported()
+        ? 'passkey'
+        : 'session';
+    setPassphrase(savedPhrase);
+    setConfirmPassphrase(savedPhrase);
+    setSavePassphraseMode(defaultMode);
+    setShowPassphrase(false);
+    setShowConfirmPassphrase(false);
+    setShowInvitePasscode(false);
     setInvitePasscode('');
     setConfirmAction('none');
     setShowFolderPicker(false);
@@ -145,6 +203,16 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
       setFolderName(match.folderName || 'YantraVault');
       setFolderId(match.folderId);
       setFileName(match.fileName || 'my-key-vault');
+      const savedPhrase = vaultManager.getSavedVaultPassphrase(match.id, match.fileName);
+      const savedMode = vaultManager.getSavedVaultPassphraseMode(match.id, match.fileName);
+      setPassphrase(savedPhrase);
+      setSavePassphraseMode(
+        savedMode !== 'none'
+          ? savedMode
+          : vaultManager.isPasskeySupported()
+          ? 'passkey'
+          : 'session'
+      );
     }
   };
 
@@ -253,25 +321,51 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
     }
   };
 
-  const handleUnlock = async () => {
+  const persistPassphrasePreference = async (
+    rawPhrase: string,
+    vaultId: string | undefined,
+    cleanFile: string,
+    forceResealPasskey = false
+  ): Promise<void> => {
+    if (savePassphraseMode === 'passkey') {
+      if (
+        vaultManager.isPasskeySupported() &&
+        (forceResealPasskey || !vaultManager.hasPasskeyForVault(vaultId, cleanFile))
+      ) {
+        const res = await vaultManager.saveVaultPassphraseWithPasskey(rawPhrase, vaultId, cleanFile);
+        if (!res.ok) {
+          setNotice(res.message);
+        }
+      }
+      return;
+    }
+    vaultManager.setSavedVaultPassphrase(rawPhrase, savePassphraseMode, vaultId, cleanFile);
+  };
+
+  const handleUnlock = async (overridePassphrase?: string) => {
     setError('');
     setNotice('');
-    if (!passphrase.trim()) {
+    const effectivePhrase = (overridePassphrase ?? passphrase).trim();
+    if (!effectivePhrase) {
       setError('Enter your Key Vault passphrase.');
       return;
     }
     setBusy(true);
     try {
+      const cleanFile = fileName.trim() || 'my-key-vault';
       await vaultManager.unlockOwnerVault(
-        passphrase.trim(),
+        effectivePhrase,
         provider,
         selectedVaultId || undefined,
-        fileName.trim() || 'my-key-vault',
+        cleanFile,
         folderName.trim() || 'YantraVault',
         folderId
       );
+      const unlockedId = vaultManager.getActiveVaultId() || selectedVaultId || undefined;
+      if (!overridePassphrase) {
+        await persistPassphrasePreference(effectivePhrase, unlockedId, cleanFile, false);
+      }
       maybeBindWorkspaceVault();
-      setPassphrase('');
       notifyChange();
       onUnlocked();
     } catch (err) {
@@ -280,6 +374,35 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
           ? err.message
           : 'Incorrect passphrase or Key Vault not found in that location.'
       );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePasskeyUnlock = async () => {
+    setError('');
+    setNotice('');
+    setBusy(true);
+    try {
+      const cleanFile = fileName.trim() || 'my-key-vault';
+      const decryptedPhrase = await vaultManager.unlockVaultPassphraseWithPasskey(
+        selectedVaultId || undefined,
+        cleanFile
+      );
+      setPassphrase(decryptedPhrase);
+      await vaultManager.unlockOwnerVault(
+        decryptedPhrase,
+        provider,
+        selectedVaultId || undefined,
+        cleanFile,
+        folderName.trim() || 'YantraVault',
+        folderId
+      );
+      maybeBindWorkspaceVault();
+      notifyChange();
+      onUnlocked();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Passkey unlock failed or was cancelled.');
     } finally {
       setBusy(false);
     }
@@ -302,9 +425,13 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
       const cleanFile = fileName.trim() || 'my-key-vault';
       vaultManager.createNewOwnerVault(passphrase.trim());
       await vaultManager.saveOwnerVault(provider, cleanFile, cleanFolder, folderId);
+      await persistPassphrasePreference(
+        passphrase.trim(),
+        vaultManager.getActiveVaultId() || undefined,
+        cleanFile,
+        true
+      );
       maybeBindWorkspaceVault();
-      setPassphrase('');
-      setConfirmPassphrase('');
       notifyChange();
       onUnlocked();
     } catch (err) {
@@ -312,6 +439,17 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleForgetSavedCredentials = () => {
+    const targetId = activeVaultId || selectedVaultId || undefined;
+    const cleanFile = fileName.trim() || 'my-key-vault';
+    vaultManager.forgetAllSavedPassphrases(targetId, cleanFile);
+    setPassphrase('');
+    setConfirmPassphrase('');
+    setSavePassphraseMode('none');
+    setNotice('Forgot saved passphrase and Passkey link for this vault on this device.');
+    notifyChange();
   };
 
   const handleAcceptInvite = async () => {
@@ -465,6 +603,25 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
       : vaultStatus === 'locked'
       ? YANTRA_THEME.chandanInk
       : YANTRA_THEME.danger;
+
+  const passkeySupported = vaultManager.isPasskeySupported();
+  const cleanVaultLabel = (fileName.trim() || 'my-key-vault').replace(/\.yantra-vault$/i, '');
+  const vaultUsernameHint = `yantra-vault · ${cleanVaultLabel}`;
+  const hasPasskeyForSelected =
+    passkeySupported && vaultManager.hasPasskeyForVault(selectedVaultId || activeVaultId || undefined, cleanVaultLabel);
+  const currentSavedMode = vaultManager.getSavedVaultPassphraseMode(
+    activeVaultId || selectedVaultId || undefined,
+    cleanVaultLabel
+  );
+  const hasAnySavedPassphrase = hasPasskeyForSelected || currentSavedMode !== 'none';
+
+  const hiddenUsernameStyle: React.CSSProperties = {
+    position: 'absolute',
+    width: 1,
+    height: 1,
+    opacity: 0,
+    pointerEvents: 'none',
+  };
 
   const renderStoragePickerFields = (showFileNameOnLocal: boolean) => (
     <>
@@ -895,11 +1052,33 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
                   ? 'API keys are active in memory for this session only.'
                   : `${provider} / ${folderName} / ${fileName}.yantra-vault`}
               </div>
-              <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap', alignItems: 'center' }}>
                 <button type="button" style={primaryBtnStyle} onClick={handleLockVault}>
                   Lock Key Vault
                 </button>
+                {!isSharedReadOnly && hasAnySavedPassphrase && (
+                  <button
+                    type="button"
+                    style={btnStyle}
+                    disabled={busy}
+                    onClick={handleForgetSavedCredentials}
+                    title="Explicitly forget saved passphrase / Passkey (Lock & Log Out keep it intact)"
+                  >
+                    Forget Saved Passphrase
+                  </button>
+                )}
               </div>
+              {!isSharedReadOnly && (
+                <div style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 10, color: YANTRA_THEME.rudraksha, marginTop: 2 }}>
+                  {hasPasskeyForSelected
+                    ? '🔐 SYSTEM PASSKEY ACTIVE — Preserved across Lock & Log Out'
+                    : currentSavedMode === 'device'
+                    ? '💾 SAVED ON THIS DEVICE — Preserved across Lock & Log Out'
+                    : currentSavedMode === 'session'
+                    ? '● SAVED FOR THIS SESSION — OS Password Manager autofill enabled'
+                    : '○ OS PASSWORD MANAGER AUTOFILL ONLY'}
+                </div>
+              )}
             </div>
 
             {!isSharedReadOnly && (
@@ -1006,36 +1185,106 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
 
             {renderStoragePickerFields(false)}
 
-            <input
-              type="password"
-              value={passphrase}
-              onChange={(e) => setPassphrase(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') void handleUnlock();
+            <form
+              autoComplete="on"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleUnlock();
               }}
-              placeholder="Enter Key Vault passphrase"
-              style={inputStyle}
-            />
-
-            {activeWs && (
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13.5, color: YANTRA_THEME.rudraksha }}>
-                <input
-                  type="checkbox"
-                  checked={linkToWorkspace}
-                  onChange={(e) => setLinkToWorkspace(e.target.checked)}
-                />
-                Remember as preferred Key Vault for &quot;{activeWs.name}&quot;
-              </label>
-            )}
-
-            <button
-              type="button"
-              style={primaryBtnStyle}
-              disabled={busy}
-              onClick={() => void handleUnlock()}
+              style={{ display: 'grid', gap: 8 }}
             >
-              {busy ? 'Unlocking...' : 'Unlock Key Vault'}
-            </button>
+              <input
+                type="text"
+                name="username"
+                autoComplete="username"
+                value={vaultUsernameHint}
+                readOnly
+                tabIndex={-1}
+                aria-hidden="true"
+                style={hiddenUsernameStyle}
+              />
+
+              {hasPasskeyForSelected && (
+                <button
+                  type="button"
+                  style={{
+                    ...btnStyle,
+                    background: 'rgba(194, 155, 56, 0.16)',
+                    borderColor: YANTRA_THEME.chandan,
+                    color: YANTRA_THEME.chandanInk,
+                  }}
+                  disabled={busy}
+                  onClick={() => void handlePasskeyUnlock()}
+                >
+                  {busy ? 'Verifying Passkey...' : '🔐 Unlock with System Passkey'}
+                </button>
+              )}
+
+              <div style={{ position: 'relative' }}>
+                <input
+                  type={showPassphrase ? 'text' : 'password'}
+                  name="password"
+                  autoComplete="current-password"
+                  value={passphrase}
+                  onChange={(e) => setPassphrase(e.target.value)}
+                  placeholder="Enter Key Vault passphrase (OS Keychain / Passkey)"
+                  style={{ ...inputStyle, paddingRight: 36 }}
+                />
+                <PasswordEyeButton
+                  visible={showPassphrase}
+                  onToggle={() => setShowPassphrase((v) => !v)}
+                  label="Key Vault passphrase"
+                />
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', fontSize: 13, color: YANTRA_THEME.rudraksha }}>
+                <span>Re-entry ease:</span>
+                <select
+                  value={savePassphraseMode}
+                  onChange={(e) => setSavePassphraseMode(e.target.value as PassphrasePersistenceMode)}
+                  style={{ ...inputStyle, width: 'auto', padding: '4px 8px', fontSize: 12.5 }}
+                >
+                  {passkeySupported && (
+                    <option value="passkey">System Passkey (Biometric · recommended)</option>
+                  )}
+                  <option value="session">This session only (OS autofill ready)</option>
+                  <option value="device">This device (across reloads &amp; Log Out)</option>
+                  <option value="none">OS Password Manager autofill only</option>
+                </select>
+              </div>
+
+              {activeWs && (
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13.5, color: YANTRA_THEME.rudraksha }}>
+                  <input
+                    type="checkbox"
+                    checked={linkToWorkspace}
+                    onChange={(e) => setLinkToWorkspace(e.target.checked)}
+                  />
+                  Remember as preferred Key Vault for &quot;{activeWs.name}&quot;
+                </label>
+              )}
+
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="submit"
+                  style={{ ...primaryBtnStyle, flex: 1 }}
+                  disabled={busy}
+                >
+                  {busy ? 'Unlocking...' : 'Unlock Key Vault'}
+                </button>
+                {hasAnySavedPassphrase && (
+                  <button
+                    type="button"
+                    style={btnStyle}
+                    disabled={busy}
+                    onClick={handleForgetSavedCredentials}
+                    title="Forget saved passphrase / Passkey on this device"
+                  >
+                    Forget Saved
+                  </button>
+                )}
+              </div>
+            </form>
 
             {!isUnlocked && targetManageDesc && renderSeparateUnlinkAndDelete()}
           </div>
@@ -1084,43 +1333,92 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
 
             {renderStoragePickerFields(true)}
 
-            <input
-              type="password"
-              value={passphrase}
-              onChange={(e) => setPassphrase(e.target.value)}
-              placeholder="Create Key Vault passphrase (min 4 chars)"
-              style={inputStyle}
-            />
-            <input
-              type="password"
-              value={confirmPassphrase}
-              onChange={(e) => setConfirmPassphrase(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') void handleCreate();
+            <form
+              autoComplete="on"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleCreate();
               }}
-              placeholder="Confirm Key Vault passphrase"
-              style={inputStyle}
-            />
-
-            {activeWs && (
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13.5, color: YANTRA_THEME.rudraksha }}>
-                <input
-                  type="checkbox"
-                  checked={linkToWorkspace}
-                  onChange={(e) => setLinkToWorkspace(e.target.checked)}
-                />
-                Remember as preferred Key Vault for &quot;{activeWs.name}&quot;
-              </label>
-            )}
-
-            <button
-              type="button"
-              style={primaryBtnStyle}
-              disabled={busy}
-              onClick={() => void handleCreate()}
+              style={{ display: 'grid', gap: 8 }}
             >
-              {busy ? 'Creating...' : 'Create & Save Key Vault'}
-            </button>
+              <input
+                type="text"
+                name="username"
+                autoComplete="username"
+                value={vaultUsernameHint}
+                readOnly
+                tabIndex={-1}
+                aria-hidden="true"
+                style={hiddenUsernameStyle}
+              />
+              <div style={{ position: 'relative' }}>
+                <input
+                  type={showPassphrase ? 'text' : 'password'}
+                  name="password"
+                  autoComplete="new-password"
+                  value={passphrase}
+                  onChange={(e) => setPassphrase(e.target.value)}
+                  placeholder="Create Key Vault passphrase (min 4 chars)"
+                  style={{ ...inputStyle, paddingRight: 36 }}
+                />
+                <PasswordEyeButton
+                  visible={showPassphrase}
+                  onToggle={() => setShowPassphrase((v) => !v)}
+                  label="new Key Vault passphrase"
+                />
+              </div>
+              <div style={{ position: 'relative' }}>
+                <input
+                  type={showConfirmPassphrase ? 'text' : 'password'}
+                  name="confirm-password"
+                  autoComplete="new-password"
+                  value={confirmPassphrase}
+                  onChange={(e) => setConfirmPassphrase(e.target.value)}
+                  placeholder="Confirm Key Vault passphrase"
+                  style={{ ...inputStyle, paddingRight: 36 }}
+                />
+                <PasswordEyeButton
+                  visible={showConfirmPassphrase}
+                  onToggle={() => setShowConfirmPassphrase((v) => !v)}
+                  label="confirm passphrase"
+                />
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', fontSize: 13, color: YANTRA_THEME.rudraksha }}>
+                <span>Re-entry ease:</span>
+                <select
+                  value={savePassphraseMode}
+                  onChange={(e) => setSavePassphraseMode(e.target.value as PassphrasePersistenceMode)}
+                  style={{ ...inputStyle, width: 'auto', padding: '4px 8px', fontSize: 12.5 }}
+                >
+                  {passkeySupported && (
+                    <option value="passkey">System Passkey (Biometric · recommended)</option>
+                  )}
+                  <option value="session">This session only (OS autofill ready)</option>
+                  <option value="device">This device (across reloads &amp; Log Out)</option>
+                  <option value="none">OS Password Manager autofill only</option>
+                </select>
+              </div>
+
+              {activeWs && (
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13.5, color: YANTRA_THEME.rudraksha }}>
+                  <input
+                    type="checkbox"
+                    checked={linkToWorkspace}
+                    onChange={(e) => setLinkToWorkspace(e.target.checked)}
+                  />
+                  Remember as preferred Key Vault for &quot;{activeWs.name}&quot;
+                </label>
+              )}
+
+              <button
+                type="submit"
+                style={primaryBtnStyle}
+                disabled={busy}
+              >
+                {busy ? 'Creating...' : 'Create & Save Key Vault'}
+              </button>
+            </form>
           </div>
         )}
 
@@ -1138,16 +1436,23 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
                 </option>
               ))}
             </select>
-            <input
-              type="password"
-              value={invitePasscode}
-              onChange={(e) => setInvitePasscode(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') void handleAcceptInvite();
-              }}
-              placeholder="Enter one-time invite passcode"
-              style={inputStyle}
-            />
+            <div style={{ position: 'relative' }}>
+              <input
+                type={showInvitePasscode ? 'text' : 'password'}
+                value={invitePasscode}
+                onChange={(e) => setInvitePasscode(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleAcceptInvite();
+                }}
+                placeholder="Enter one-time invite passcode"
+                style={{ ...inputStyle, paddingRight: 36 }}
+              />
+              <PasswordEyeButton
+                visible={showInvitePasscode}
+                onToggle={() => setShowInvitePasscode((v) => !v)}
+                label="invite passcode"
+              />
+            </div>
             <button
               type="button"
               style={primaryBtnStyle}
