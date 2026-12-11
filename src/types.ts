@@ -1,4 +1,23 @@
 export type AuthProvider = 'google' | 'microsoft' | 'apple' | 'local';
+
+export type PassphrasePersistenceMode = 'none' | 'session' | 'device' | 'passkey';
+
+
+export interface PasskeyWrappedSecret {
+  credentialIdB64: string;
+  prfSaltB64: string;
+  ivB64: string;
+  ciphertextB64: string;
+  updatedAt: string;
+}
+
+export interface SavedVaultPassphraseEntry {
+  key: string;
+  passphrase: string;
+  mode: PassphrasePersistenceMode;
+  updatedAt: string;
+}
+
 export type StorageProvider = 'google-drive' | 'onedrive' | 'local';
 export type VaultRole = 'owner' | 'beneficiary'; // UI maps to: 'My Vault' | 'Shared Access'
 export type KeyVaultStatus = 'unconfigured' | 'locked' | 'unlocked';
