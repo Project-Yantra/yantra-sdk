@@ -215,6 +215,7 @@ const PASSKEY_VAULT_SECRETS_KEY = 'sutra_passkey_vault_secrets_v1';
 const LOCAL_SELECTED_MODELS_KEY = 'sutra_selected_models_v2';
 const LOCAL_STAGE_ASSIGNMENTS_KEY = 'sutra_stage_assignments_v2';
 const DEFAULT_CLOUD_CACHE_FOLDER = 'saar_cache';
+const DESIGNATED_VAULT_FOLDER = 'YantraVault';
 const CLOUD_CACHE_FILENAME = 'workspaces.json';
 
 export interface CloudWorkspaceCachePayload {
@@ -1047,12 +1048,129 @@ export class VaultManager {
     return { trashedInCloud, isLocal };
   }
 
+  public getDesignatedVaultFolderName(): string {
+    return DESIGNATED_VAULT_FOLDER;
+  }
+
+  /** Normalizes display breadcrumb paths like "My Drive / YantraVault" down to the leaf folder name. */
+  private normalizeLeafFolderName(folderName?: string): string {
+    if (!folderName) return DESIGNATED_VAULT_FOLDER;
+    const leaf = folderName
+      .split('/')
+      .map((s) => s.trim())
+      .filter((s) => s && s.toLowerCase() !== 'my drive')
+      .pop();
+    return leaf || DESIGNATED_VAULT_FOLDER;
+  }
+
   /** Scans Google Drive or OneDrive for any existing .yantra-vault files across all folders. */
   public async discoverCloudVaultFiles(
     provider?: StorageProvider
   ): Promise<DiscoveredCloudVaultFile[]> {
     const storage = this.requireStorage();
     return storage.listVaultFilesInCloud(provider);
+  }
+
+  /**
+   * Automatically locates the user's .yantra-vault in their signed-in cloud drive,
+   * prioritizing the designated "YantraVault" folder and falling back to any existing
+   * .yantra-vault file (e.g., from an older workspace folder like Yantra_AB_WS).
+   * Heals stale folderId / fileId pointers and registers the descriptor so sign-out -> sign-in
+   * always finds the Key Vault reliably without requiring a manual scan.
+   */
+  public async autoDiscoverAndRegisterCloudVault(
+    provider?: StorageProvider
+  ): Promise<KeyVaultDescriptor | null> {
+    const authProv = this.getCurrentAuthProvider();
+    const resolvedProvider: StorageProvider =
+      provider ||
+      (authProv === 'google'
+        ? 'google-drive'
+        : authProv === 'microsoft'
+        ? 'onedrive'
+        : 'local');
+
+    if (resolvedProvider === 'local' || !this.storage) {
+      return this.getActiveVaultDescriptor();
+    }
+
+    let files: DiscoveredCloudVaultFile[] = [];
+    try {
+      files = await this.storage.listVaultFilesInCloud(resolvedProvider);
+    } catch {
+      return this.getActiveVaultDescriptor();
+    }
+    if (files.length === 0) return this.getActiveVaultDescriptor();
+
+    const existingList = this.listVaultDescriptors();
+    const existingActive = this.getActiveVaultDescriptor();
+    const targetAuth = this.getAuthProviderForStorage(resolvedProvider);
+    const designatedLow = DESIGNATED_VAULT_FOLDER.toLowerCase();
+
+    // Rank candidates:
+    // 1. Inside designated "YantraVault" folder
+    // 2. Exact fileId match with active descriptor
+    // 3. Exact fileName match with active descriptor
+    // 4. Most recently modified .yantra-vault file
+    const pickBest = (): DiscoveredCloudVaultFile => {
+      const inDesignated = files.find(
+        (f) => this.normalizeLeafFolderName(f.folderName).toLowerCase() === designatedLow
+      );
+      if (inDesignated) return inDesignated;
+      if (existingActive?.fileId) {
+        const byId = files.find((f) => f.id === existingActive.fileId);
+        if (byId) return byId;
+      }
+      if (existingActive?.fileName) {
+        const targetBase = existingActive.fileName.replace(/\.yantra-vault$/i, '').toLowerCase();
+        const byName = files.find(
+          (f) => f.name.replace(/\.yantra-vault$/i, '').toLowerCase() === targetBase
+        );
+        if (byName) return byName;
+      }
+      return files[0];
+    };
+
+    const best = pickBest();
+    const cleanFileName = best.name.replace(/\.yantra-vault$/i, '') || 'my-key-vault';
+    const cleanFolderName = this.normalizeLeafFolderName(best.folderName);
+
+    const matchingExisting = existingList.find(
+      (d) =>
+        d.storageProvider === resolvedProvider &&
+        ((best.id && d.fileId === best.id) ||
+          (d.fileName.replace(/\.yantra-vault$/i, '').toLowerCase() === cleanFileName.toLowerCase() &&
+            this.normalizeLeafFolderName(d.folderName).toLowerCase() === cleanFolderName.toLowerCase()))
+    );
+
+    const savedDesc = this.saveVaultDescriptor({
+      id: matchingExisting?.id,
+      name: `${cleanFileName} (${resolvedProvider} / ${cleanFolderName})`,
+      role: 'owner',
+      storageProvider: resolvedProvider,
+      folderName: cleanFolderName,
+      folderId: best.folderId,
+      fileId: best.id,
+      fileName: cleanFileName,
+      shareUrl: best.shareUrl || matchingExisting?.shareUrl,
+    });
+
+    // Only set as active per-provider pointer if none exists or the existing one is missing/stale
+    const currentPtr = this.getLastVaultIdForProvider(targetAuth);
+    const currentPtrValid =
+      currentPtr &&
+      existingList.some(
+        (d) =>
+          d.id === currentPtr &&
+          d.storageProvider === resolvedProvider &&
+          (!d.fileId || files.some((f) => f.id === d.fileId))
+      );
+    if (!currentPtrValid) {
+      this.setActiveVaultDescriptorId(savedDesc.id, targetAuth);
+    }
+
+    void this.pushWorkspacesToCloud().catch(() => {});
+    return savedDesc;
   }
 
   public listWorkspaces(): WorkspaceConfig[] {
@@ -2283,8 +2401,9 @@ export class VaultManager {
 
     const resolvedProvider =
       provider || currentCfg.provider || this.auth?.getDefaultStorageProvider() || 'local';
-    const resolvedFolder =
-      (folderName ?? currentCfg.folderName ?? 'YantraVault').trim() || 'YantraVault';
+    const resolvedFolder = this.normalizeLeafFolderName(
+      folderName ?? currentCfg.folderName ?? DESIGNATED_VAULT_FOLDER
+    );
     const folderChanged =
       Boolean(folderName) &&
       Boolean(currentCfg.folderName) &&
@@ -2369,26 +2488,73 @@ export class VaultManager {
       ? this.listVaultDescriptors().find((d) => d.id === vaultId)
       : this.getActiveVaultDescriptor();
 
+    const authProv = this.getCurrentAuthProvider();
+    const fallbackCloudProvider: StorageProvider =
+      authProv === 'google'
+        ? 'google-drive'
+        : authProv === 'microsoft'
+        ? 'onedrive'
+        : this.auth?.getDefaultStorageProvider() || 'local';
     const resolvedProvider =
-      provider || existingDesc?.storageProvider || this.auth?.getDefaultStorageProvider() || 'local';
-    const resolvedFolder =
-      (folderName ?? existingDesc?.folderName ?? 'YantraVault').trim() || undefined;
+      provider || existingDesc?.storageProvider || fallbackCloudProvider;
+    let resolvedFolder: string | undefined = this.normalizeLeafFolderName(
+      folderName ?? existingDesc?.folderName ?? DESIGNATED_VAULT_FOLDER
+    );
     const folderChanged =
       Boolean(folderName) &&
       Boolean(existingDesc?.folderName) &&
-      folderName!.trim().toLowerCase() !== existingDesc!.folderName!.trim().toLowerCase();
-    const resolvedFolderId =
+      this.normalizeLeafFolderName(folderName).toLowerCase() !==
+        this.normalizeLeafFolderName(existingDesc?.folderName).toLowerCase();
+    let resolvedFolderId =
       folderId !== undefined ? folderId : folderChanged ? undefined : existingDesc?.folderId;
-    const resolvedFileName = (suggestedFileName || existingDesc?.fileName || 'my-key-vault').trim();
+    let resolvedFileName = (suggestedFileName || existingDesc?.fileName || 'my-key-vault')
+      .trim()
+      .replace(/\.yantra-vault$/i, '');
 
-    const picked = await storage.openVaultOrFile({
-      purpose: 'key-vault',
-      preferredProvider: resolvedProvider,
-      folderId: resolvedFolderId,
-      folderName: resolvedFolder,
-      acceptFormats: ['yantra-vault'],
-      suggestedFileName: resolvedFileName,
-    });
+    let picked;
+    try {
+      picked = await storage.openVaultOrFile({
+        purpose: 'key-vault',
+        preferredProvider: resolvedProvider,
+        folderId: resolvedFolderId,
+        folderName: resolvedFolder,
+        acceptFormats: ['yantra-vault'],
+        suggestedFileName: resolvedFileName,
+      });
+    } catch (directErr) {
+      if (resolvedProvider === 'local') throw directErr;
+      // Self-healing fallback: locate the .yantra-vault in the designated folder (or anywhere in cloud drive)
+      const cloudFiles = await storage.listVaultFilesInCloud(resolvedProvider).catch(() => []);
+      if (cloudFiles.length === 0) throw directErr;
+      const designatedLow = DESIGNATED_VAULT_FOLDER.toLowerCase();
+      const targetNameLow = resolvedFileName.toLowerCase();
+      const matched =
+        cloudFiles.find(
+          (f) =>
+            this.normalizeLeafFolderName(f.folderName).toLowerCase() === designatedLow &&
+            f.name.replace(/\.yantra-vault$/i, '').toLowerCase() === targetNameLow
+        ) ||
+        cloudFiles.find(
+          (f) => this.normalizeLeafFolderName(f.folderName).toLowerCase() === designatedLow
+        ) ||
+        cloudFiles.find(
+          (f) => f.name.replace(/\.yantra-vault$/i, '').toLowerCase() === targetNameLow
+        ) ||
+        cloudFiles[0];
+
+      resolvedFolder = this.normalizeLeafFolderName(matched.folderName);
+      resolvedFolderId = matched.folderId;
+      resolvedFileName = matched.name.replace(/\.yantra-vault$/i, '') || resolvedFileName;
+
+      picked = await storage.openVaultOrFile({
+        purpose: 'key-vault',
+        preferredProvider: resolvedProvider,
+        folderId: resolvedFolderId,
+        folderName: resolvedFolder,
+        acceptFormats: ['yantra-vault'],
+        suggestedFileName: resolvedFileName,
+      });
+    }
     if (!picked.contentText) throw new Error('Selected vault file is empty.');
     const envelope = JSON.parse(picked.contentText) as EncryptedEnvelope;
     const decrypted = await decryptEnvelope<ExtendedKeyVaultPayload>(envelope, passphrase);
