@@ -6,6 +6,7 @@ import {
   KeyVaultStatus,
   StorageProvider,
 } from '../types.js';
+import { YANTRA_THEME, YantraSealMark } from './YantraBrand.js';
 
 export interface KeyVaultUnlockModalProps {
   isOpen: boolean;
@@ -75,9 +76,11 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
 
   const syncFromManager = (pickDefaultMode: boolean) => {
     const status: KeyVaultStatus = vaultManager.getKeyVaultStatus();
-    const descriptors = vaultManager.listVaultDescriptors();
+    const descriptors = vaultManager.listVaultDescriptorsForProvider();
+    const lastForProv = vaultManager.getLastVaultIdForProvider();
     const matchedDesc =
       (preferredVaultId ? descriptors.find((d) => d.id === preferredVaultId) : null) ||
+      (lastForProv ? descriptors.find((d) => d.id === lastForProv) : null) ||
       vaultManager.getActiveVaultDescriptor();
     const cfg = vaultManager.getKeyVaultStorageConfig(matchedDesc?.id || preferredVaultId);
 
@@ -113,16 +116,19 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
   const vaultStatus = vaultManager.getKeyVaultStatus();
   const isUnlocked = vaultStatus === 'unlocked';
   const isSharedReadOnly = isUnlocked && vaultManager.getRole() !== 'owner';
-  const descriptors = vaultManager.listVaultDescriptors();
+  const sessionProvider = auth.getSession()?.provider || 'local';
+  const descriptors = vaultManager.listVaultDescriptorsForProvider();
+  const allDescriptors = vaultManager.listVaultDescriptors();
+  const lastForCurrentAuth = vaultManager.getLastVaultIdForProvider();
   const activeWs = vaultManager.getActiveWorkspace();
   const activeVaultId = vaultManager.getActiveVaultId() || selectedVaultId;
   const activeDesc =
-    descriptors.find((d) => d.id === activeVaultId) ||
+    allDescriptors.find((d) => d.id === activeVaultId) ||
     vaultManager.getActiveVaultDescriptor();
   const targetManageVaultId = isUnlocked
     ? vaultManager.getActiveVaultId() || activeDesc?.id || ''
     : selectedVaultId;
-  const targetManageDesc = descriptors.find((d) => d.id === targetManageVaultId) || null;
+  const targetManageDesc = allDescriptors.find((d) => d.id === targetManageVaultId) || null;
 
   const notifyChange = () => {
     setTick((t) => t + 1);
@@ -133,7 +139,7 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
     setSelectedVaultId(descId);
     setConfirmAction('none');
     setError('');
-    const match = descriptors.find((d) => d.id === descId);
+    const match = allDescriptors.find((d) => d.id === descId);
     if (match) {
       setProvider(match.storageProvider);
       setFolderName(match.folderName || 'YantraVault');
@@ -409,10 +415,10 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
   const inputStyle: React.CSSProperties = {
     padding: '9px 11px',
     borderRadius: 7,
-    border: '1px solid rgba(92, 64, 51, 0.26)',
-    background: '#FAF8F3',
-    color: '#1C1E21',
-    fontFamily: '"EB Garamond", Georgia, serif',
+    border: `1px solid ${YANTRA_THEME.border}`,
+    background: YANTRA_THEME.shweta,
+    color: YANTRA_THEME.masi,
+    fontFamily: YANTRA_THEME.serifFont,
     fontSize: 15,
     width: '100%',
     boxSizing: 'border-box',
@@ -421,10 +427,10 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
   const btnStyle: React.CSSProperties = {
     padding: '8px 12px',
     borderRadius: 7,
-    border: '1px solid rgba(92, 64, 51, 0.26)',
-    background: '#EFECE4',
-    color: '#1C1E21',
-    fontFamily: '"EB Garamond", Georgia, serif',
+    border: `1px solid ${YANTRA_THEME.border}`,
+    background: YANTRA_THEME.vibhuti,
+    color: YANTRA_THEME.masi,
+    fontFamily: YANTRA_THEME.serifFont,
     fontSize: 14,
     fontWeight: 600,
     cursor: 'pointer',
@@ -432,15 +438,15 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
 
   const primaryBtnStyle: React.CSSProperties = {
     ...btnStyle,
-    background: 'linear-gradient(180deg, #E87A36 0%, #D8522B 100%)',
-    borderColor: '#B8411E',
-    color: '#FAF8F3',
+    background: `linear-gradient(180deg, ${YANTRA_THEME.kesari} 0%, ${YANTRA_THEME.agni} 100%)`,
+    borderColor: YANTRA_THEME.agniDark,
+    color: YANTRA_THEME.shweta,
   };
 
   const dangerBtnStyle: React.CSSProperties = {
     ...btnStyle,
-    borderColor: '#A33E2B',
-    color: '#A33E2B',
+    borderColor: YANTRA_THEME.danger,
+    color: YANTRA_THEME.danger,
     background: '#FCECE8',
   };
 
@@ -455,10 +461,10 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
 
   const statusBadgeColor =
     vaultStatus === 'unlocked'
-      ? '#2E6B3E'
+      ? YANTRA_THEME.sage
       : vaultStatus === 'locked'
-      ? '#B4690E'
-      : '#A33E2B';
+      ? YANTRA_THEME.chandanInk
+      : YANTRA_THEME.danger;
 
   const renderStoragePickerFields = (showFileNameOnLocal: boolean) => (
     <>
@@ -512,7 +518,7 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
             value={fileName}
             onChange={(e) => setFileName(e.target.value)}
             placeholder="Vault file name"
-            style={inputStyle}
+            style={{ ...inputStyle, fontFamily: YANTRA_THEME.monoFont, fontSize: 12 }}
           />
         </div>
       )}
@@ -523,7 +529,7 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
           value={fileName}
           onChange={(e) => setFileName(e.target.value)}
           placeholder="Vault file name (e.g. my-key-vault)"
-          style={inputStyle}
+          style={{ ...inputStyle, fontFamily: YANTRA_THEME.monoFont, fontSize: 12 }}
         />
       )}
 
@@ -532,8 +538,8 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
           style={{
             padding: 10,
             borderRadius: 7,
-            border: '1px solid #E87A36',
-            background: '#EFECE4',
+            border: `1px solid ${YANTRA_THEME.kesari}`,
+            background: YANTRA_THEME.vibhuti,
             display: 'grid',
             gap: 6,
           }}
@@ -555,7 +561,9 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
                     padding: 0,
                     cursor: 'pointer',
                     textDecoration: 'underline',
+                    fontFamily: YANTRA_THEME.serifFont,
                     fontWeight: idx === folderTrail.length - 1 ? 700 : 400,
+                    color: YANTRA_THEME.masi,
                   }}
                 >
                   {f.name}
@@ -565,9 +573,9 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
           </div>
           <div style={{ maxHeight: 120, overflowY: 'auto', display: 'grid', gap: 4 }}>
             {loadingFolders ? (
-              <span style={{ fontSize: 12.5, color: '#5C4033' }}>Loading folders...</span>
+              <span style={{ fontSize: 12.5, color: YANTRA_THEME.rudraksha }}>Loading folders...</span>
             ) : driveFolders.length === 0 ? (
-              <span style={{ fontSize: 12.5, color: '#5C4033' }}>No subfolders here.</span>
+              <span style={{ fontSize: 12.5, color: YANTRA_THEME.rudraksha }}>No subfolders here.</span>
             ) : (
               driveFolders.map((f) => (
                 <button
@@ -626,17 +634,17 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
         style={{
           marginTop: 4,
           paddingTop: 10,
-          borderTop: '1px solid rgba(92, 64, 51, 0.2)',
+          borderTop: `1px solid ${YANTRA_THEME.borderSubtle}`,
           display: 'grid',
           gap: 8,
         }}
       >
         <div
           style={{
-            fontFamily: '"Space Mono", monospace',
+            fontFamily: YANTRA_THEME.monoFont,
             fontSize: 10,
             letterSpacing: '0.07em',
-            color: '#5C4033',
+            color: YANTRA_THEME.rudraksha,
           }}
         >
           VAULT MAINTENANCE ({targetManageDesc.name})
@@ -666,16 +674,16 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
             style={{
               padding: 10,
               borderRadius: 7,
-              background: '#EFECE4',
-              border: '1px solid rgba(92, 64, 51, 0.3)',
+              background: YANTRA_THEME.vibhuti,
+              border: `1px solid ${YANTRA_THEME.borderStrong}`,
               display: 'grid',
               gap: 8,
               fontSize: 13.5,
             }}
           >
             <div>
-              <strong>Unlink "{targetManageDesc.name}"?</strong> Removes this vault from Yantra
-              and clears workspace links. Your <code>.yantra-vault</code> file stays safely in{' '}
+              <strong>Unlink &quot;{targetManageDesc.name}&quot;?</strong> Removes this vault from Yantra
+              and clears workspace links. Your <code style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 11 }}>.yantra-vault</code> file stays safely in{' '}
               {targetManageDesc.storageProvider}.
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
@@ -700,7 +708,7 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
               padding: 10,
               borderRadius: 7,
               background: '#FCECE8',
-              border: '1px solid #D8522B',
+              border: `1px solid ${YANTRA_THEME.agni}`,
               display: 'grid',
               gap: 8,
               fontSize: 13.5,
@@ -708,7 +716,7 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
             }}
           >
             <div>
-              <strong>Delete "{targetManageDesc.name}"?</strong>{' '}
+              <strong>Delete &quot;{targetManageDesc.name}&quot;?</strong>{' '}
               {targetManageDesc.storageProvider === 'local'
                 ? 'Removes this local vault reference from Yantra so you can create a new one.'
                 : `Moves the .yantra-vault file to ${targetManageDesc.storageProvider} Trash / Recycle Bin and resets Yantra so you can recreate a new Key Vault. Your workspaces and tapes are never touched.`}
@@ -754,40 +762,45 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
         onClick={(e) => e.stopPropagation()}
         style={{
           width: '100%',
-          maxWidth: 500,
+          maxWidth: 512,
           maxHeight: '90vh',
           overflowY: 'auto',
-          background: '#FAF8F3',
-          color: '#1C1E21',
-          border: '1px solid rgba(92, 64, 51, 0.28)',
+          background: YANTRA_THEME.shweta,
+          color: YANTRA_THEME.masi,
+          border: `1px solid ${YANTRA_THEME.borderStrong}`,
+          borderTop: `3px solid ${YANTRA_THEME.agni}`,
           borderRadius: 12,
           padding: 20,
-          boxShadow: '0 16px 40px rgba(0, 0, 0, 0.28)',
-          fontFamily: '"EB Garamond", Georgia, serif',
+          boxShadow: '0 16px 40px rgba(28, 30, 33, 0.28)',
+          fontFamily: YANTRA_THEME.serifFont,
           display: 'grid',
           gap: 12,
         }}
       >
-        {/* Header */}
+        {/* Header with Locked Yantra Celestial Astrolabe Seal */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
-          <div>
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                fontFamily: '"Space Mono", monospace',
-                fontSize: 10,
-                letterSpacing: '0.09em',
-                color: '#5C4033',
-              }}
-            >
-              <span>YANTRA ECOSYSTEM KEY VAULT</span>
-              <span style={{ color: statusBadgeColor, fontWeight: 700 }}>● {statusBadgeText}</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
+            <YantraSealMark size={36} />
+            <div>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                  fontFamily: YANTRA_THEME.monoFont,
+                  fontSize: 10,
+                  letterSpacing: '0.09em',
+                  color: YANTRA_THEME.rudraksha,
+                }}
+              >
+                <span>YANTRA KEY VAULT · {sessionProvider.toUpperCase()}</span>
+                <span style={{ color: statusBadgeColor, fontWeight: 700 }}>● {statusBadgeText}</span>
+              </div>
+              <h3 style={{ margin: '2px 0 0', fontSize: 22, color: YANTRA_THEME.masi, lineHeight: 1.1 }}>
+                Key Vault Control
+              </h3>
             </div>
-            <h3 style={{ margin: '2px 0 0', fontSize: 22, color: '#1C1E21' }}>
-              Key Vault Control
-            </h3>
           </div>
           <button type="button" style={btnStyle} disabled={busy} onClick={onClose}>
             ✕
@@ -797,12 +810,12 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
         {reason && (
           <div
             style={{
-              padding: '8px 10px',
+              padding: '8px 11px',
               borderRadius: 7,
-              background: 'rgba(232, 122, 54, 0.1)',
-              border: '1px solid #E87A36',
+              background: 'rgba(194, 155, 56, 0.13)',
+              border: `1px solid ${YANTRA_THEME.chandan}`,
               fontSize: 14,
-              color: '#5C4033',
+              color: YANTRA_THEME.rudraksha,
             }}
           >
             {reason}
@@ -866,21 +879,21 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
               style={{
                 padding: 12,
                 borderRadius: 8,
-                background: '#EFECE4',
-                border: '1px solid rgba(92, 64, 51, 0.22)',
+                background: YANTRA_THEME.vibhuti,
+                border: `1px solid ${YANTRA_THEME.border}`,
                 display: 'grid',
                 gap: 6,
               }}
             >
-              <div style={{ fontSize: 15, fontWeight: 700 }}>
+              <div style={{ fontSize: 15.5, fontWeight: 700, color: YANTRA_THEME.masi }}>
                 {isSharedReadOnly
                   ? 'Shared Access Key Vault (Read-Only)'
                   : activeDesc?.name || `${fileName} (${provider} / ${folderName})`}
               </div>
-              <div style={{ fontSize: 13, color: '#5C4033' }}>
+              <div style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 11, color: YANTRA_THEME.rudraksha }}>
                 {isSharedReadOnly
                   ? 'API keys are active in memory for this session only.'
-                  : `Stored at ${provider} / ${folderName} / ${fileName}.yantra-vault`}
+                  : `${provider} / ${folderName} / ${fileName}.yantra-vault`}
               </div>
               <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
                 <button type="button" style={primaryBtnStyle} onClick={handleLockVault}>
@@ -891,7 +904,7 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
 
             {!isSharedReadOnly && (
               <div style={{ display: 'grid', gap: 8 }}>
-                <strong style={{ fontSize: 14 }}>Save / Move Vault Location</strong>
+                <strong style={{ fontSize: 14.5 }}>Save / Move Vault Location</strong>
                 {renderStoragePickerFields(true)}
                 <button
                   type="button"
@@ -913,7 +926,9 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
           <div style={{ display: 'grid', gap: 8 }}>
             {descriptors.length > 0 && (
               <label style={{ display: 'grid', gap: 4, fontSize: 13.5, fontWeight: 600 }}>
-                Saved Key Vaults
+                <span>
+                  Saved Key Vaults ({sessionProvider === 'microsoft' ? 'OneDrive & Local' : sessionProvider === 'google' ? 'Google Drive & Local' : 'Local'})
+                </span>
                 <select
                   value={selectedVaultId}
                   onChange={(e) => handleSelectDescriptor(e.target.value)}
@@ -922,28 +937,28 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
                   <option value="">Custom folder / scan cloud below</option>
                   {descriptors.map((d) => (
                     <option key={d.id} value={d.id}>
-                      {d.name}
+                      {d.id === lastForCurrentAuth ? `★ ${d.name}` : d.name}
                     </option>
                   ))}
                 </select>
               </label>
             )}
 
-            {/* 1-Click Cloud Scanner for Legacy / Existing .yantra-vault Files */}
+            {/* 1-Click Cloud Scanner for Existing .yantra-vault Files */}
             {provider !== 'local' && (
               <div
                 style={{
                   padding: 10,
                   borderRadius: 8,
-                  background: '#EFECE4',
-                  border: '1px solid rgba(92, 64, 51, 0.22)',
+                  background: YANTRA_THEME.vibhuti,
+                  border: `1px solid ${YANTRA_THEME.border}`,
                   display: 'grid',
                   gap: 6,
                 }}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <span style={{ fontSize: 13, color: '#5C4033' }}>
-                    Find existing <code>.yantra-vault</code> files across your cloud folders:
+                  <span style={{ fontSize: 13.5, color: YANTRA_THEME.rudraksha }}>
+                    Find existing <code style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 11 }}>.yantra-vault</code> files across your cloud folders:
                   </span>
                   <button
                     type="button"
@@ -963,7 +978,7 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
                         type="button"
                         style={{
                           ...btnStyle,
-                          background: '#FAF8F3',
+                          background: YANTRA_THEME.shweta,
                           textAlign: 'left',
                           padding: '6px 9px',
                           display: 'flex',
@@ -975,10 +990,10 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
                       >
                         <span style={{ fontSize: 13.5 }}>
                           🔑 <strong>{item.name}</strong>{' '}
-                          <span style={{ color: '#5C4033' }}>({item.folderName || 'Drive'})</span>
+                          <span style={{ color: YANTRA_THEME.rudraksha }}>({item.folderName || 'Drive'})</span>
                         </span>
                         {item.modifiedTime && (
-                          <span style={{ fontFamily: '"Space Mono", monospace', fontSize: 10, color: '#5C4033' }}>
+                          <span style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 10, color: YANTRA_THEME.rudraksha }}>
                             {new Date(item.modifiedTime).toLocaleDateString()}
                           </span>
                         )}
@@ -1003,13 +1018,13 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
             />
 
             {activeWs && (
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13.5, color: '#5C4033' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13.5, color: YANTRA_THEME.rudraksha }}>
                 <input
                   type="checkbox"
                   checked={linkToWorkspace}
                   onChange={(e) => setLinkToWorkspace(e.target.checked)}
                 />
-                Remember as preferred Key Vault for "{activeWs.name}"
+                Remember as preferred Key Vault for &quot;{activeWs.name}&quot;
               </label>
             )}
 
@@ -1022,7 +1037,6 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
               {busy ? 'Unlocking...' : 'Unlock Key Vault'}
             </button>
 
-            {/* Unlink & Delete also available when Locked (e.g. forgotten passphrase) */}
             {!isUnlocked && targetManageDesc && renderSeparateUnlinkAndDelete()}
           </div>
         )}
@@ -1035,14 +1049,14 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
                 style={{
                   padding: '8px 10px',
                   borderRadius: 7,
-                  background: '#EFECE4',
-                  border: '1px solid rgba(92, 64, 51, 0.22)',
+                  background: YANTRA_THEME.vibhuti,
+                  border: `1px solid ${YANTRA_THEME.border}`,
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'center',
                   gap: 8,
                   flexWrap: 'wrap',
-                  fontSize: 13,
+                  fontSize: 13.5,
                 }}
               >
                 <span>Already saved a vault in an older workspace folder?</span>
@@ -1089,13 +1103,13 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
             />
 
             {activeWs && (
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13.5, color: '#5C4033' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13.5, color: YANTRA_THEME.rudraksha }}>
                 <input
                   type="checkbox"
                   checked={linkToWorkspace}
                   onChange={(e) => setLinkToWorkspace(e.target.checked)}
                 />
-                Remember as preferred Key Vault for "{activeWs.name}"
+                Remember as preferred Key Vault for &quot;{activeWs.name}&quot;
               </label>
             )}
 
@@ -1151,7 +1165,7 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
               padding: '9px 11px',
               borderRadius: 7,
               background: '#EEF5EF',
-              border: '1px solid #2E6B3E',
+              border: `1px solid ${YANTRA_THEME.sage}`,
               fontSize: 13.5,
               color: '#1E4A2A',
             }}
@@ -1167,7 +1181,7 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
               padding: '9px 11px',
               borderRadius: 7,
               background: '#FCECE8',
-              border: '1px solid #D8522B',
+              border: `1px solid ${YANTRA_THEME.agni}`,
               fontSize: 13.5,
               color: '#8E2D1E',
             }}

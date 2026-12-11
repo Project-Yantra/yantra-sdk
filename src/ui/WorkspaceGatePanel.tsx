@@ -2,12 +2,15 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { YantraAuth } from '../auth/yantraAuth.js';
 import { VaultManager } from '../vault/VaultManager.js';
 import { StorageProvider, WorkspaceConfig } from '../types.js';
+import { YANTRA_THEME, YantraSealMark } from './YantraBrand.js';
 
 export interface WorkspaceGatePanelProps {
   auth: YantraAuth;
   vaultManager: VaultManager;
   appTitle?: string;
   appId?: string;
+  /** Optional app-specific mark (defaults to the locked Yantra Celestial Astrolabe Seal) */
+  brandIcon?: React.ReactNode;
   onWorkspaceReady: (ws: WorkspaceConfig | null) => void;
   onSwitchAccount?: () => void;
 }
@@ -37,6 +40,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   vaultManager,
   appTitle = 'Saar',
   appId,
+  brandIcon,
   onWorkspaceReady,
   onSwitchAccount,
 }) => {
@@ -68,7 +72,9 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   const [storageProvider, setStorageProvider] = useState<StorageProvider>(defaultProvider);
   const [folderName, setFolderName] = useState('SaarWorkspace');
   const [selectedFolderId, setSelectedFolderId] = useState<string | undefined>(undefined);
-  const [preferredVaultId, setPreferredVaultId] = useState<string>('');
+  const [preferredVaultId, setPreferredVaultId] = useState<string>(
+    () => vaultManager.getLastVaultIdForProvider() || ''
+  );
   const [mode, setMode] = useState<'open' | 'create'>(() =>
     vaultManager.listWorkspaces().length > 0 ? 'open' : 'create'
   );
@@ -83,10 +89,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
     return () => window.removeEventListener('yantra:auth-updated', onAuthUpdated);
   }, []);
 
-  // Cloud workspace cache sync state (saar_cache/workspaces.json)
   const [syncingCache, setSyncingCache] = useState(false);
-
-  // Corner DP state (Google picture or Microsoft Graph photo)
   const [avatarUrl, setAvatarUrl] = useState<string | null>(session?.picture || null);
 
   // Nested Google Drive Folder Picker state
@@ -159,6 +162,11 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
             ? prev
             : vaultManager.getActiveWorkspace()?.id || syncedList[0]?.id || ''
         );
+
+        const lastForProv = vaultManager.getLastVaultIdForProvider();
+        if (lastForProv) {
+          setPreferredVaultId((prev) => prev || lastForProv);
+        }
 
         if (currentSession.provider === 'google' && syncedList.length > 0) {
           const locs = vaultManager.listStorageLocations();
@@ -321,7 +329,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   const activeWs =
     workspaces.find((w) => w.id === selectedWsId) ||
     (workspaces.length === 1 ? workspaces[0] : null);
-  const savedVaultDescriptors = vaultManager.listVaultDescriptors();
+  const savedVaultDescriptors = vaultManager.listVaultDescriptorsForProvider();
 
   const handleOpenExistingWorkspace = async () => {
     setStatus('');
@@ -373,14 +381,16 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   };
 
   const boxStyle: React.CSSProperties = {
-    maxWidth: 520,
+    maxWidth: 528,
     margin: '32px auto',
     padding: 22,
     borderRadius: 12,
-    border: '1px solid rgba(92, 64, 51, 0.24)',
-    background: '#FAF8F3',
-    color: '#1C1E21',
-    fontFamily: '"EB Garamond", Georgia, serif',
+    border: `1px solid ${YANTRA_THEME.border}`,
+    borderTop: `3px solid ${YANTRA_THEME.agni}`,
+    background: YANTRA_THEME.shweta,
+    color: YANTRA_THEME.masi,
+    fontFamily: YANTRA_THEME.serifFont,
+    boxShadow: '0 4px 18px rgba(28, 30, 33, 0.06)',
     display: 'grid',
     gap: 14,
   };
@@ -388,10 +398,10 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   const inputStyle: React.CSSProperties = {
     padding: '9px 11px',
     borderRadius: 7,
-    border: '1px solid rgba(92, 64, 51, 0.26)',
-    background: '#FAF8F3',
-    color: '#1C1E21',
-    fontFamily: '"EB Garamond", Georgia, serif',
+    border: `1px solid ${YANTRA_THEME.border}`,
+    background: YANTRA_THEME.shweta,
+    color: YANTRA_THEME.masi,
+    fontFamily: YANTRA_THEME.serifFont,
     fontSize: 15,
     width: '100%',
     boxSizing: 'border-box',
@@ -400,10 +410,10 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
   const btnStyle: React.CSSProperties = {
     padding: '9px 14px',
     borderRadius: 7,
-    border: '1px solid rgba(92, 64, 51, 0.26)',
-    background: '#EFECE4',
-    color: '#1C1E21',
-    fontFamily: '"EB Garamond", Georgia, serif',
+    border: `1px solid ${YANTRA_THEME.border}`,
+    background: YANTRA_THEME.vibhuti,
+    color: YANTRA_THEME.masi,
+    fontFamily: YANTRA_THEME.serifFont,
     fontSize: 14,
     fontWeight: 600,
     cursor: 'pointer',
@@ -411,36 +421,40 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
 
   const primaryBtnStyle: React.CSSProperties = {
     ...btnStyle,
-    background: 'linear-gradient(180deg, #E87A36 0%, #D8522B 100%)',
-    borderColor: '#B8411E',
-    color: '#FAF8F3',
+    background: `linear-gradient(180deg, ${YANTRA_THEME.kesari} 0%, ${YANTRA_THEME.agni} 100%)`,
+    borderColor: YANTRA_THEME.agniDark,
+    color: YANTRA_THEME.shweta,
   };
 
   return (
     <div style={boxStyle}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-        <div>
-          <div
-            style={{
-              fontFamily: '"Space Mono", monospace',
-              fontSize: 10,
-              letterSpacing: '0.09em',
-              color: '#5C4033',
-              textTransform: 'uppercase',
-            }}
-          >
-            {appTitle} · {defaultProvider.replace('-', ' ')}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
+          {brandIcon ?? <YantraSealMark size={38} />}
+          <div>
+            <div
+              style={{
+                fontFamily: YANTRA_THEME.monoFont,
+                fontSize: 10,
+                letterSpacing: '0.09em',
+                color: YANTRA_THEME.rudraksha,
+                textTransform: 'uppercase',
+              }}
+            >
+              {appTitle} · {defaultProvider.replace('-', ' ')} · 2 / 2
+            </div>
+            <h2
+              style={{
+                margin: '2px 0 0',
+                fontFamily: YANTRA_THEME.serifFont,
+                fontSize: 24,
+                color: YANTRA_THEME.masi,
+                lineHeight: 1.08,
+              }}
+            >
+              Choose Workspace
+            </h2>
           </div>
-          <h2
-            style={{
-              margin: '2px 0 0',
-              fontFamily: '"EB Garamond", Georgia, serif',
-              fontSize: 24,
-              color: '#1C1E21',
-            }}
-          >
-            Choose Workspace
-          </h2>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -450,10 +464,10 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
               width: 32,
               height: 32,
               borderRadius: '50%',
-              border: '1.5px solid #5C4033',
-              background: avatarUrl ? '#FAF8F3' : '#E87A36',
-              color: '#FAF8F3',
-              fontFamily: '"Space Mono", monospace',
+              border: `1.5px solid ${YANTRA_THEME.rudraksha}`,
+              background: avatarUrl ? YANTRA_THEME.shweta : YANTRA_THEME.kesari,
+              color: YANTRA_THEME.shweta,
+              fontFamily: YANTRA_THEME.monoFont,
               fontSize: 11,
               fontWeight: 700,
               display: 'inline-flex',
@@ -484,7 +498,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
         </div>
       </div>
 
-      <p style={{ margin: 0, fontSize: 14, color: '#5C4033', lineHeight: 1.4 }}>
+      <p style={{ margin: 0, fontSize: 14.5, color: YANTRA_THEME.rudraksha, lineHeight: 1.45 }}>
         Workspaces hold your tapes, transcripts, and Folios with no passphrase required. Your
         encrypted Ecosystem Key Vault unlocks separately on demand when you run AI stages or open
         Keys.
@@ -537,7 +551,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
           )}
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-            <div style={{ fontSize: 13.5, color: '#5C4033' }}>
+            <div style={{ fontSize: 13.5, color: YANTRA_THEME.rudraksha }}>
               {syncingCache ? (
                 <span>Syncing workspaces from {vaultManager.getCacheFolderName()}...</span>
               ) : workspaces.length === 1 && activeWs ? (
@@ -632,8 +646,8 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
               style={{
                 padding: 12,
                 borderRadius: 8,
-                border: '1px solid #E87A36',
-                background: '#EFECE4',
+                border: `1px solid ${YANTRA_THEME.kesari}`,
+                background: YANTRA_THEME.vibhuti,
                 display: 'grid',
                 gap: 8,
               }}
@@ -651,8 +665,9 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
                         padding: 0,
                         cursor: 'pointer',
                         fontWeight: idx === folderTrail.length - 1 ? 700 : 500,
-                        color: '#1C1E21',
+                        color: YANTRA_THEME.masi,
                         textDecoration: 'underline',
+                        fontFamily: YANTRA_THEME.serifFont,
                       }}
                     >
                       {item.name}
@@ -667,16 +682,16 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
                   overflowY: 'auto',
                   display: 'grid',
                   gap: 4,
-                  background: '#FAF8F3',
+                  background: YANTRA_THEME.shweta,
                   padding: 6,
                   borderRadius: 6,
-                  border: '1px solid rgba(92, 64, 51, 0.2)',
+                  border: `1px solid ${YANTRA_THEME.borderSubtle}`,
                 }}
               >
                 {loadingFolders ? (
-                  <span style={{ fontSize: 12.5, color: '#5C4033' }}>Loading folders...</span>
+                  <span style={{ fontSize: 12.5, color: YANTRA_THEME.rudraksha }}>Loading folders...</span>
                 ) : driveFolders.length === 0 ? (
-                  <span style={{ fontSize: 12.5, color: '#5C4033' }}>No subfolders here.</span>
+                  <span style={{ fontSize: 12.5, color: YANTRA_THEME.rudraksha }}>No subfolders here.</span>
                 ) : (
                   driveFolders.map((f) => (
                     <button
@@ -769,7 +784,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
             padding: '10px 12px',
             borderRadius: 7,
             background: '#FCECE8',
-            border: '1px solid #D8522B',
+            border: `1px solid ${YANTRA_THEME.agni}`,
             fontSize: 13.5,
             color: '#8E2D1E',
             fontWeight: 500,

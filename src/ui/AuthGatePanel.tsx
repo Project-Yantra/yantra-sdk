@@ -1,11 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { YantraAuth } from '../auth/yantraAuth.js';
 import { AuthProvider } from '../types.js';
+import { YANTRA_THEME, YantraSealMark } from './YantraBrand.js';
 
 export interface AuthGatePanelProps {
   auth: YantraAuth;
   appTitle?: string;
   appSubtitle?: string;
+  /** Optional app-specific mark (defaults to the locked Yantra Celestial Astrolabe Seal) */
+  brandIcon?: React.ReactNode;
   onAuthenticated: () => void;
   onContinueOffline: () => void;
 }
@@ -47,6 +50,7 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
   auth,
   appTitle = 'Saar',
   appSubtitle = 'SHRUTI · SMARAN · MANNAN',
+  brandIcon,
   onAuthenticated,
   onContinueOffline,
 }) => {
@@ -106,13 +110,13 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
     gap: '14px',
     width: '100%',
     padding: '13px 16px',
-    background: '#FAF8F3',
-    border: '1px solid rgba(92, 64, 51, 0.26)',
+    background: YANTRA_THEME.shweta,
+    border: `1px solid ${YANTRA_THEME.border}`,
     borderRadius: '8px',
     cursor: 'pointer',
     textAlign: 'left',
-    color: '#1C1E21',
-    fontFamily: '"EB Garamond", Georgia, serif',
+    color: YANTRA_THEME.masi,
+    fontFamily: YANTRA_THEME.serifFont,
     transition: 'border-color 0.15s ease',
   };
 
@@ -120,24 +124,25 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
     <div
       style={{
         minHeight: '100vh',
-        background: '#EFECE4',
-        color: '#1C1E21',
+        background: YANTRA_THEME.vibhuti,
+        color: YANTRA_THEME.masi,
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
         padding: '20px',
-        fontFamily: '"EB Garamond", Georgia, serif',
+        fontFamily: YANTRA_THEME.serifFont,
       }}
     >
       <div
         style={{
           width: '100%',
-          maxWidth: '460px',
-          background: '#FAF8F3',
-          border: '1px solid rgba(92, 64, 51, 0.24)',
+          maxWidth: '468px',
+          background: YANTRA_THEME.shweta,
+          border: `1px solid ${YANTRA_THEME.border}`,
+          borderTop: `3px solid ${YANTRA_THEME.agni}`,
           borderRadius: '12px',
           padding: '26px 24px',
-          boxShadow: '0 2px 12px rgba(28, 30, 33, 0.05)',
+          boxShadow: '0 4px 18px rgba(28, 30, 33, 0.06)',
         }}
       >
         <div
@@ -145,34 +150,39 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
-            borderBottom: '1px solid rgba(92, 64, 51, 0.18)',
+            borderBottom: `1px solid ${YANTRA_THEME.borderSubtle}`,
             paddingBottom: '14px',
             marginBottom: '20px',
+            gap: '12px',
           }}
         >
-          <div>
-            <h1
-              style={{
-                margin: 0,
-                fontFamily: '"EB Garamond", Georgia, serif',
-                fontSize: '30px',
-                fontWeight: 700,
-                letterSpacing: '0.01em',
-                color: '#1C1E21',
-              }}
-            >
-              {appTitle}
-            </h1>
-            <div
-              style={{
-                fontFamily: '"Space Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
-                fontSize: '10px',
-                letterSpacing: '0.12em',
-                color: '#5C4033',
-                marginTop: '2px',
-              }}
-            >
-              {appSubtitle}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+            {brandIcon ?? <YantraSealMark size={42} />}
+            <div>
+              <h1
+                style={{
+                  margin: 0,
+                  fontFamily: YANTRA_THEME.serifFont,
+                  fontSize: '30px',
+                  fontWeight: 700,
+                  letterSpacing: '0.01em',
+                  color: YANTRA_THEME.masi,
+                  lineHeight: 1.05,
+                }}
+              >
+                {appTitle}
+              </h1>
+              <div
+                style={{
+                  fontFamily: YANTRA_THEME.monoFont,
+                  fontSize: '10px',
+                  letterSpacing: '0.12em',
+                  color: YANTRA_THEME.rudraksha,
+                  marginTop: '3px',
+                }}
+              >
+                {appSubtitle}
+              </div>
             </div>
           </div>
           <div
@@ -180,13 +190,14 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
               display: 'flex',
               alignItems: 'center',
               gap: '6px',
-              fontFamily: '"Space Mono", ui-monospace, monospace',
+              fontFamily: YANTRA_THEME.monoFont,
               fontSize: '10.5px',
-              color: '#5C4033',
+              color: YANTRA_THEME.rudraksha,
+              flexShrink: 0,
             }}
           >
-            <span style={{ width: 8, height: 8, borderRadius: '50%', background: '#D8522B' }} />
-            <span style={{ width: 8, height: 8, borderRadius: '50%', border: '1px solid rgba(92, 64, 51, 0.4)' }} />
+            <span style={{ width: 8, height: 8, borderRadius: '50%', background: YANTRA_THEME.agni }} />
+            <span style={{ width: 8, height: 8, borderRadius: '50%', border: `1px solid ${YANTRA_THEME.chandan}` }} />
             <span>1 / 2</span>
           </div>
         </div>
@@ -194,15 +205,15 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
         <h2
           style={{
             margin: '0 0 6px',
-            fontFamily: '"EB Garamond", Georgia, serif',
+            fontFamily: YANTRA_THEME.serifFont,
             fontSize: '24px',
             fontWeight: 600,
-            color: '#1C1E21',
+            color: YANTRA_THEME.masi,
           }}
         >
           Credentials &amp; Sign In
         </h2>
-        <p style={{ margin: '0 0 18px', fontSize: '15px', color: '#5C4033', lineHeight: 1.5 }}>
+        <p style={{ margin: '0 0 18px', fontSize: '15px', color: YANTRA_THEME.rudraksha, lineHeight: 1.5 }}>
           Authenticate once with your provider&apos;s 2FA to enable single sign-on across your
           storage drives and encrypted key vaults.
         </p>
@@ -211,14 +222,14 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
           <button type="button" style={cardBtnStyle} onClick={() => handleSignIn('google')}>
             <GoogleLogo />
             <div>
-              <div style={{ fontWeight: 600, fontSize: '16px', color: '#1C1E21' }}>
+              <div style={{ fontWeight: 600, fontSize: '16px', color: YANTRA_THEME.masi }}>
                 Continue with Google
               </div>
               <div
                 style={{
-                  fontFamily: '"Space Mono", monospace',
+                  fontFamily: YANTRA_THEME.monoFont,
                   fontSize: '10px',
-                  color: '#5C4033',
+                  color: YANTRA_THEME.rudraksha,
                   marginTop: '2px',
                 }}
               >
@@ -230,14 +241,14 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
           <button type="button" style={cardBtnStyle} onClick={() => handleSignIn('microsoft')}>
             <MicrosoftLogo />
             <div>
-              <div style={{ fontWeight: 600, fontSize: '16px', color: '#1C1E21' }}>
+              <div style={{ fontWeight: 600, fontSize: '16px', color: YANTRA_THEME.masi }}>
                 Continue with Microsoft
               </div>
               <div
                 style={{
-                  fontFamily: '"Space Mono", monospace',
+                  fontFamily: YANTRA_THEME.monoFont,
                   fontSize: '10px',
-                  color: '#5C4033',
+                  color: YANTRA_THEME.rudraksha,
                   marginTop: '2px',
                 }}
               >
@@ -249,14 +260,14 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
           <button type="button" style={cardBtnStyle} onClick={() => handleSignIn('apple')}>
             <AppleLogo />
             <div>
-              <div style={{ fontWeight: 600, fontSize: '16px', color: '#1C1E21' }}>
+              <div style={{ fontWeight: 600, fontSize: '16px', color: YANTRA_THEME.masi }}>
                 Continue with Apple
               </div>
               <div
                 style={{
-                  fontFamily: '"Space Mono", monospace',
+                  fontFamily: YANTRA_THEME.monoFont,
                   fontSize: '10px',
-                  color: '#5C4033',
+                  color: YANTRA_THEME.rudraksha,
                   marginTop: '2px',
                 }}
               >
@@ -273,7 +284,7 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
               padding: '10px 12px',
               borderRadius: '6px',
               background: 'rgba(216, 82, 43, 0.1)',
-              border: '1px solid #D8522B',
+              border: `1px solid ${YANTRA_THEME.agni}`,
               fontSize: '13.5px',
               color: '#8E2D1E',
             }}
@@ -290,9 +301,9 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
               background: 'none',
               border: 'none',
               padding: 0,
-              fontFamily: '"Space Mono", ui-monospace, monospace',
+              fontFamily: YANTRA_THEME.monoFont,
               fontSize: '10.5px',
-              color: '#5C4033',
+              color: YANTRA_THEME.rudraksha,
               cursor: 'pointer',
               letterSpacing: '0.04em',
             }}
@@ -305,8 +316,8 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
               style={{
                 marginTop: '10px',
                 padding: '12px',
-                background: '#EFECE4',
-                border: '1px solid rgba(92, 64, 51, 0.24)',
+                background: YANTRA_THEME.vibhuti,
+                border: `1px solid ${YANTRA_THEME.border}`,
                 borderRadius: '8px',
                 display: 'grid',
                 gap: '10px',
@@ -322,10 +333,10 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
                   style={{
                     padding: '8px 10px',
                     borderRadius: '6px',
-                    border: '1px solid rgba(92, 64, 51, 0.26)',
-                    background: '#FAF8F3',
-                    color: '#1C1E21',
-                    fontFamily: '"Space Mono", monospace',
+                    border: `1px solid ${YANTRA_THEME.border}`,
+                    background: YANTRA_THEME.shweta,
+                    color: YANTRA_THEME.masi,
+                    fontFamily: YANTRA_THEME.monoFont,
                     fontSize: '11.5px',
                   }}
                 />
@@ -341,10 +352,10 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
                   style={{
                     padding: '8px 10px',
                     borderRadius: '6px',
-                    border: '1px solid rgba(92, 64, 51, 0.26)',
-                    background: '#FAF8F3',
-                    color: '#1C1E21',
-                    fontFamily: '"Space Mono", monospace',
+                    border: `1px solid ${YANTRA_THEME.border}`,
+                    background: YANTRA_THEME.shweta,
+                    color: YANTRA_THEME.masi,
+                    fontFamily: YANTRA_THEME.monoFont,
                     fontSize: '11.5px',
                   }}
                 />
@@ -357,9 +368,9 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
           style={{
             marginTop: '20px',
             paddingTop: '16px',
-            borderTop: '1px solid rgba(92, 64, 51, 0.18)',
-            display: 'flex',
-            justifyContent: 'center',
+            borderTop: `1px solid ${YANTRA_THEME.borderSubtle}`,
+            display: 'grid',
+            gap: '12px',
           }}
         >
           <button
@@ -372,10 +383,10 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
               width: '100%',
               padding: '10px 14px',
               background: 'transparent',
-              border: '1px solid rgba(92, 64, 51, 0.26)',
+              border: `1px solid ${YANTRA_THEME.border}`,
               borderRadius: '8px',
-              color: '#5C4033',
-              fontFamily: '"EB Garamond", Georgia, serif',
+              color: YANTRA_THEME.rudraksha,
+              fontFamily: YANTRA_THEME.serifFont,
               fontSize: '15px',
               fontWeight: 600,
               cursor: 'pointer',
@@ -383,6 +394,22 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
           >
             Continue Offline · Local Device Only
           </button>
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '7px',
+              fontFamily: YANTRA_THEME.monoFont,
+              fontSize: '9.5px',
+              letterSpacing: '0.09em',
+              color: YANTRA_THEME.mutedText,
+            }}
+          >
+            <YantraSealMark size={16} />
+            <span>SECURED BY YANTRA · ZERO-SERVER BYOK</span>
+          </div>
         </div>
       </div>
     </div>
