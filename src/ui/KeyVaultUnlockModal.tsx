@@ -130,8 +130,18 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
       vaultManager.getActiveVaultDescriptor();
     const cfg = vaultManager.getKeyVaultStorageConfig(matchedDesc?.id || preferredVaultId);
 
+    const authProv = auth.getSession()?.provider || 'local';
+    const defaultCloudProvider: StorageProvider =
+      authProv === 'google'
+        ? 'google-drive'
+        : authProv === 'microsoft'
+        ? 'onedrive'
+        : cfg.provider;
+    const effectiveProvider: StorageProvider =
+      matchedDesc?.storageProvider || (authProv === 'google' || authProv === 'microsoft' ? defaultCloudProvider : cfg.provider);
+
     setSelectedVaultId(matchedDesc?.id || '');
-    setProvider(cfg.provider);
+    setProvider(effectiveProvider);
     setFolderName(cfg.folderName || 'YantraVault');
     setFolderId(cfg.folderId);
     setFileName(cfg.fileName || 'my-key-vault');
@@ -162,11 +172,39 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
+    let cancelled = false;
     setError('');
     setNotice('');
     setDiscoveredVaults([]);
     setHasScanned(false);
     syncFromManager(true);
+
+    // Auto-locate the Key Vault in the designated YantraVault folder (or legacy folder) on open
+    const authProv = auth.getSession()?.provider || 'local';
+    if (
+      !vaultManager.isVaultUnlocked() &&
+      (authProv === 'google' || authProv === 'microsoft')
+    ) {
+      const cloudProv: StorageProvider = authProv === 'google' ? 'google-drive' : 'onedrive';
+      setScanningCloud(true);
+      void vaultManager
+        .autoDiscoverAndRegisterCloudVault(cloudProv)
+        .then((found) => {
+          if (cancelled) return;
+          if (found) {
+            syncFromManager(true);
+            setMode('unlock');
+            setTick((t) => t + 1);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!cancelled) setScanningCloud(false);
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, preferredVaultId, vaultManager]);
 
   if (!isOpen) return null;
@@ -1083,6 +1121,53 @@ export const KeyVaultUnlockModal: React.FC<KeyVaultUnlockModalProps> = ({
 
             {!isSharedReadOnly && (
               <div style={{ display: 'grid', gap: 8 }}>
+                {provider !== 'local' &&
+                  folderName.trim().toLowerCase() !== 'yantravault' && (
+                    <div
+                      style={{
+                        padding: '9px 11px',
+                        borderRadius: 8,
+                        background: 'rgba(194, 155, 56, 0.14)',
+                        border: `1px solid ${YANTRA_THEME.chandan}`,
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                        fontSize: 13.5,
+                      }}
+                    >
+                      <span>
+                        Move vault into the standard <strong>YantraVault</strong> folder so Saar &amp; Kosh find it automatically?
+                      </span>
+                      <button
+                        type="button"
+                        style={primaryBtnStyle}
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          setError('');
+                          try {
+                            await vaultManager.saveOwnerVault(
+                              provider,
+                              fileName.trim() || 'my-key-vault',
+                              'YantraVault',
+                              undefined
+                            );
+                            syncFromManager(false);
+                            notifyChange();
+                            setNotice('Saved Key Vault into designated YantraVault folder.');
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : 'Move failed.');
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        Save to YantraVault
+                      </button>
+                    </div>
+                  )}
                 <strong style={{ fontSize: 14.5 }}>Save / Move Vault Location</strong>
                 {renderStoragePickerFields(true)}
                 <button
