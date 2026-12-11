@@ -1,5 +1,6 @@
 import {
   ApiProtocol,
+  AuthProvider,
   ContentManifestItem,
   DiscoveredCloudVaultFile,
   EncryptedEnvelope,
@@ -11,6 +12,7 @@ import {
   KeyVaultStatus,
   KeyVaultStorageConfig,
   LabKeyEntry,
+  LastVaultByProviderMap,
   ModelCapability,
   ModelRegistryOverrides,
   ModelSpec,
@@ -190,6 +192,12 @@ const PROVIDER_MAP: Record<string, ProviderEndpointSpec> = {
     authHeader: 'Authorization',
     authPrefix: 'Bearer',
   },
+  openrouter: {
+    baseUrl: 'https://openrouter.ai/api/v1',
+    protocol: 'openai-compatible',
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
 };
 
 const STORAGE_LOCS_CACHE_KEY = 'sutra_storage_locations_v2';
@@ -197,6 +205,7 @@ const VAULT_DESCS_CACHE_KEY = 'sutra_vault_descriptors_v2';
 const WORKSPACES_CACHE_KEY = 'sutra_workspaces_v2';
 const ACTIVE_WORKSPACE_KEY = 'sutra_active_workspace_id_v2';
 const ACTIVE_VAULT_DESC_KEY = 'sutra_active_vault_descriptor_id_v2';
+const LAST_VAULT_BY_PROVIDER_KEY = 'sutra_last_vault_by_auth_provider_v2';
 const LOCAL_SELECTED_MODELS_KEY = 'sutra_selected_models_v2';
 const LOCAL_STAGE_ASSIGNMENTS_KEY = 'sutra_stage_assignments_v2';
 const DEFAULT_CLOUD_CACHE_FOLDER = 'saar_cache';
@@ -207,6 +216,8 @@ export interface CloudWorkspaceCachePayload {
   updatedAt: string;
   activeWorkspaceId: string | null;
   activeVaultDescriptorId?: string | null;
+  /** Per-auth-provider last-used .yantra-vault descriptor ID (Google vs. Microsoft vs. local) */
+  lastVaultByProvider?: LastVaultByProviderMap;
   storageLocations: StorageLocationConfig[];
   vaultDescriptors: KeyVaultDescriptor[];
   workspaces: WorkspaceConfig[];
@@ -227,6 +238,7 @@ export class VaultManager {
   private memWorkspaces: WorkspaceConfig[] | null = null;
   private memActiveWorkspaceId: string | null = null;
   private memActiveVaultDescId: string | null = null;
+  private memLastVaultByProvider: LastVaultByProviderMap | null = null;
 
   constructor(
     private auth?: YantraAuth,
@@ -246,6 +258,33 @@ export class VaultManager {
 
   public setUseLocalCacheForCloud(enabled: boolean): void {
     this.useLocalCacheForCloud = enabled;
+  }
+
+  private getCurrentAuthProvider(): AuthProvider {
+    return this.auth?.getSession()?.provider || 'local';
+  }
+
+  private getStorageProviderForAuth(authProvider: AuthProvider): StorageProvider {
+    if (authProvider === 'google') return 'google-drive';
+    if (authProvider === 'microsoft') return 'onedrive';
+    return 'local';
+  }
+
+  private getAuthProviderForStorage(storageProvider: StorageProvider): AuthProvider {
+    if (storageProvider === 'google-drive') return 'google';
+    if (storageProvider === 'onedrive') return 'microsoft';
+    const cur = this.getCurrentAuthProvider();
+    return cur === 'apple' ? 'apple' : 'local';
+  }
+
+  private isVaultCompatibleWithAuth(
+    desc: KeyVaultDescriptor,
+    authProvider: AuthProvider
+  ): boolean {
+    if (desc.storageProvider === 'local') return true;
+    if (authProvider === 'google') return desc.storageProvider === 'google-drive';
+    if (authProvider === 'microsoft') return desc.storageProvider === 'onedrive';
+    return true;
   }
 
   private getActiveCloudStorageProvider(): StorageProvider | null {
@@ -271,10 +310,10 @@ export class VaultManager {
     return this.activeVault !== null && this.activeRole === 'beneficiary';
   }
 
-  /** Explicit 3-state Key Vault status so the UI never displays a phantom "Locked" vault. */
+  /** Explicit 3-state Key Vault status scoped to the active auth provider (Google vs. Microsoft). */
   public getKeyVaultStatus(): KeyVaultStatus {
     if (this.activeVault !== null) return 'unlocked';
-    if (this.listVaultDescriptors().length > 0) return 'locked';
+    if (this.listVaultDescriptorsForProvider().length > 0) return 'locked';
     return 'unconfigured';
   }
 
@@ -332,6 +371,78 @@ export class VaultManager {
     }
   }
 
+  /**
+   * Lists saved Key Vault descriptors compatible with the given (or active) auth provider:
+   * - Google sign-in → Google Drive + local vaults
+   * - Microsoft sign-in → OneDrive + local vaults
+   * - Local / Apple sign-in → local vaults (or all if none are strictly local)
+   */
+  public listVaultDescriptorsForProvider(provider?: AuthProvider): KeyVaultDescriptor[] {
+    const authProvider = provider || this.getCurrentAuthProvider();
+    const all = this.listVaultDescriptors();
+    if (authProvider === 'google' || authProvider === 'microsoft') {
+      const targetStorage = this.getStorageProviderForAuth(authProvider);
+      const matchingCloud = all.filter((d) => d.storageProvider === targetStorage);
+      const localOnes = all.filter((d) => d.storageProvider === 'local');
+      return [...matchingCloud, ...localOnes];
+    }
+    const localOnes = all.filter((d) => d.storageProvider === 'local');
+    return localOnes.length > 0 ? localOnes : all;
+  }
+
+  public getLastVaultByProviderMap(): LastVaultByProviderMap {
+    if (!this.shouldUseLocalStorage() && this.memLastVaultByProvider) {
+      return { ...this.memLastVaultByProvider };
+    }
+    try {
+      const raw = localStorage.getItem(LAST_VAULT_BY_PROVIDER_KEY);
+      if (!raw) return { ...(this.memLastVaultByProvider || {}) };
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? (parsed as LastVaultByProviderMap) : {};
+    } catch {
+      return { ...(this.memLastVaultByProvider || {}) };
+    }
+  }
+
+  private writeLastVaultByProviderMap(map: LastVaultByProviderMap): void {
+    const cleaned: LastVaultByProviderMap = {};
+    for (const [k, v] of Object.entries(map)) {
+      if (v && typeof v === 'string') {
+        cleaned[k as AuthProvider] = v;
+      }
+    }
+    this.memLastVaultByProvider = cleaned;
+    if (this.shouldUseLocalStorage()) {
+      try {
+        localStorage.setItem(LAST_VAULT_BY_PROVIDER_KEY, JSON.stringify(cleaned));
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }
+
+  /** Returns the persisted last-used .yantra-vault descriptor ID for the specified (or active) auth provider. */
+  public getLastVaultIdForProvider(provider?: AuthProvider): string | null {
+    const authProvider = provider || this.getCurrentAuthProvider();
+    const map = this.getLastVaultByProviderMap();
+    const id = map[authProvider];
+    if (!id) return null;
+    const exists = this.listVaultDescriptors().some((d) => d.id === id);
+    return exists ? id : null;
+  }
+
+  /** Persists the last-used .yantra-vault descriptor ID independently per auth provider (Google vs. Microsoft). */
+  public setLastVaultIdForProvider(vaultId: string | null, provider?: AuthProvider): void {
+    const authProvider = provider || this.getCurrentAuthProvider();
+    const map = this.getLastVaultByProviderMap();
+    if (vaultId) {
+      map[authProvider] = vaultId;
+    } else {
+      delete map[authProvider];
+    }
+    this.writeLastVaultByProviderMap(map);
+  }
+
   public saveVaultDescriptor(
     desc: Omit<KeyVaultDescriptor, 'id' | 'createdAt'> & { id?: string; createdAt?: string }
   ): KeyVaultDescriptor {
@@ -368,24 +479,51 @@ export class VaultManager {
       if (byActive) return byActive;
     }
 
+    const authProvider = this.getCurrentAuthProvider();
+
+    // 1. Workspace-bound preferred vault (only if compatible with the active auth provider)
     const activeWs = this.getActiveWorkspace();
     if (activeWs?.vaultId) {
       const byWs = all.find((d) => d.id === activeWs.vaultId);
-      if (byWs) return byWs;
+      if (byWs && this.isVaultCompatibleWithAuth(byWs, authProvider)) {
+        return byWs;
+      }
     }
 
+    // 2. Per-auth-provider last-used .yantra-vault (Google vs. Microsoft)
+    const lastForProvider = this.getLastVaultIdForProvider(authProvider);
+    if (lastForProvider) {
+      const byProv = all.find((d) => d.id === lastForProvider);
+      if (byProv && this.isVaultCompatibleWithAuth(byProv, authProvider)) {
+        return byProv;
+      }
+    }
+
+    // 3. Most recently used descriptor matching current cloud storage provider
+    if (authProvider === 'google' || authProvider === 'microsoft') {
+      const expectedStorage = this.getStorageProviderForAuth(authProvider);
+      const matchingCloud = all.find((d) => d.storageProvider === expectedStorage);
+      if (matchingCloud) return matchingCloud;
+    }
+
+    // 4. Legacy global fallback (only if compatible with the current auth provider)
     const persistedId = this.shouldUseLocalStorage()
       ? localStorage.getItem(ACTIVE_VAULT_DESC_KEY)
       : this.memActiveVaultDescId;
     if (persistedId) {
       const bySaved = all.find((d) => d.id === persistedId);
-      if (bySaved) return bySaved;
+      if (bySaved && this.isVaultCompatibleWithAuth(bySaved, authProvider)) {
+        return bySaved;
+      }
     }
 
-    return all[0] || null;
+    const compatible = this.listVaultDescriptorsForProvider(authProvider);
+    return compatible[0] || null;
   }
 
-  public setActiveVaultDescriptorId(vaultId: string | null): void {
+  public setActiveVaultDescriptorId(vaultId: string | null, provider?: AuthProvider): void {
+    const targetAuth = provider || this.getCurrentAuthProvider();
+    this.setLastVaultIdForProvider(vaultId, targetAuth);
     this.memActiveVaultDescId = vaultId;
     if (this.shouldUseLocalStorage()) {
       if (vaultId) {
@@ -398,7 +536,7 @@ export class VaultManager {
 
   /**
    * Activity 1 (Safe Unlink): Removes the Key Vault descriptor from Yantra and clears any
-   * Workspace vaultId references, while leaving the .yantra-vault file untouched in Drive/OneDrive.
+   * Workspace vaultId & per-provider pointers, while leaving the .yantra-vault file untouched in storage.
    */
   public async unlinkVaultDescriptor(vaultId: string): Promise<void> {
     const remaining = this.listVaultDescriptors().filter((d) => d.id !== vaultId);
@@ -424,11 +562,34 @@ export class VaultManager {
       }
     }
 
+    // Clean up any per-auth-provider last-used reference to the unlinked vault
+    const map = this.getLastVaultByProviderMap();
+    let mapChanged = false;
+    for (const [authProv, storedId] of Object.entries(map)) {
+      if (storedId === vaultId) {
+        const expectedStorage = this.getStorageProviderForAuth(authProv as AuthProvider);
+        const replacement = remaining.find((d) => d.storageProvider === expectedStorage);
+        if (replacement) map[authProv as AuthProvider] = replacement.id;
+        else delete map[authProv as AuthProvider];
+        mapChanged = true;
+      }
+    }
+    if (mapChanged) {
+      this.writeLastVaultByProviderMap(map);
+    }
+
     const currentSavedDescId = this.shouldUseLocalStorage()
       ? localStorage.getItem(ACTIVE_VAULT_DESC_KEY)
       : this.memActiveVaultDescId;
     if (currentSavedDescId === vaultId) {
-      this.setActiveVaultDescriptorId(remaining[0]?.id || null);
+      this.memActiveVaultDescId = remaining[0]?.id || null;
+      if (this.shouldUseLocalStorage()) {
+        if (this.memActiveVaultDescId) {
+          localStorage.setItem(ACTIVE_VAULT_DESC_KEY, this.memActiveVaultDescId);
+        } else {
+          localStorage.removeItem(ACTIVE_VAULT_DESC_KEY);
+        }
+      }
     }
 
     if (this.activeVaultId === vaultId) {
@@ -574,13 +735,17 @@ export class VaultManager {
     vaultDescriptors: KeyVaultDescriptor[],
     workspaces: WorkspaceConfig[],
     activeWorkspaceId: string | null,
-    activeVaultDescriptorId: string | null
+    activeVaultDescriptorId: string | null,
+    lastVaultByProvider?: LastVaultByProviderMap
   ): void {
     this.memStorageLocations = storageLocations;
     this.memVaultDescriptors = vaultDescriptors;
     this.memWorkspaces = workspaces;
     this.memActiveWorkspaceId = activeWorkspaceId;
     this.memActiveVaultDescId = activeVaultDescriptorId;
+    if (lastVaultByProvider) {
+      this.writeLastVaultByProviderMap(lastVaultByProvider);
+    }
 
     if (this.shouldUseLocalStorage()) {
       try {
@@ -629,10 +794,15 @@ export class VaultManager {
     const localActiveVaultId = this.shouldUseLocalStorage()
       ? localStorage.getItem(ACTIVE_VAULT_DESC_KEY)
       : this.memActiveVaultDescId;
+    const localLastByProv = this.getLastVaultByProviderMap();
 
     const remoteLocs = Array.isArray(remote?.storageLocations) ? remote.storageLocations : [];
     const remoteDescs = Array.isArray(remote?.vaultDescriptors) ? remote.vaultDescriptors : [];
     const remoteWs = Array.isArray(remote?.workspaces) ? remote.workspaces : [];
+    const remoteLastByProv =
+      remote?.lastVaultByProvider && typeof remote.lastVaultByProvider === 'object'
+        ? remote.lastVaultByProvider
+        : {};
 
     // 1. Merge & deduplicate storage locations
     const locById = new Map<string, StorageLocationConfig>();
@@ -714,6 +884,32 @@ export class VaultManager {
     const mergedLocs = Array.from(locById.values());
     const mergedDescs = Array.from(descById.values());
     const mergedWs = Array.from(wsById.values());
+
+    // 4. Merge per-auth-provider last-used vault map cleanly
+    const mergedLastByProv: LastVaultByProviderMap = {};
+    const providersList: AuthProvider[] = ['google', 'microsoft', 'apple', 'local'];
+    for (const p of providersList) {
+      const remId = remoteLastByProv[p];
+      const locId = localLastByProv[p];
+      if (remId && descById.has(remId)) {
+        mergedLastByProv[p] = remId;
+      } else if (locId && descById.has(locId)) {
+        mergedLastByProv[p] = locId;
+      }
+    }
+    // Seed current cloud provider slot from remote.activeVaultDescriptorId if absent
+    const currentAuth = this.getCurrentAuthProvider();
+    if (
+      !mergedLastByProv[currentAuth] &&
+      remote?.activeVaultDescriptorId &&
+      descById.has(remote.activeVaultDescriptorId)
+    ) {
+      const candidate = descById.get(remote.activeVaultDescriptorId)!;
+      if (this.isVaultCompatibleWithAuth(candidate, currentAuth)) {
+        mergedLastByProv[currentAuth] = candidate.id;
+      }
+    }
+
     const mergedActiveId =
       (remote?.activeWorkspaceId && wsById.has(remote.activeWorkspaceId)
         ? remote.activeWorkspaceId
@@ -722,6 +918,7 @@ export class VaultManager {
       mergedWs[0]?.id ||
       null;
     const mergedActiveVaultId =
+      mergedLastByProv[currentAuth] ||
       (remote?.activeVaultDescriptorId && descById.has(remote.activeVaultDescriptorId)
         ? remote.activeVaultDescriptorId
         : null) ||
@@ -734,7 +931,8 @@ export class VaultManager {
       mergedDescs,
       mergedWs,
       mergedActiveId,
-      mergedActiveVaultId
+      mergedActiveVaultId,
+      mergedLastByProv
     );
 
     const payload: CloudWorkspaceCachePayload = {
@@ -742,6 +940,7 @@ export class VaultManager {
       updatedAt: new Date().toISOString(),
       activeWorkspaceId: mergedActiveId,
       activeVaultDescriptorId: mergedActiveVaultId,
+      lastVaultByProvider: mergedLastByProv,
       storageLocations: mergedLocs,
       vaultDescriptors: mergedDescs,
       workspaces: mergedWs,
@@ -751,6 +950,7 @@ export class VaultManager {
       ? JSON.stringify({
           activeWorkspaceId: remote.activeWorkspaceId || null,
           activeVaultDescriptorId: remote.activeVaultDescriptorId || null,
+          lastVaultByProvider: remote.lastVaultByProvider || {},
           storageLocations: remote.storageLocations || [],
           vaultDescriptors: remote.vaultDescriptors || [],
           workspaces: remote.workspaces || [],
@@ -759,6 +959,7 @@ export class VaultManager {
     const mergedSignature = JSON.stringify({
       activeWorkspaceId: mergedActiveId,
       activeVaultDescriptorId: mergedActiveVaultId,
+      lastVaultByProvider: mergedLastByProv,
       storageLocations: mergedLocs,
       vaultDescriptors: mergedDescs,
       workspaces: mergedWs,
@@ -789,6 +990,7 @@ export class VaultManager {
       updatedAt: new Date().toISOString(),
       activeWorkspaceId: this.getActiveWorkspace()?.id || null,
       activeVaultDescriptorId: this.getActiveVaultDescriptor()?.id || null,
+      lastVaultByProvider: this.getLastVaultByProviderMap(),
       storageLocations: this.listStorageLocations(),
       vaultDescriptors: this.listVaultDescriptors(),
       workspaces: this.listWorkspaces(),
@@ -813,7 +1015,7 @@ export class VaultManager {
 
   /**
    * Resolves the Key Vault's independent storage location strictly from the unlocked vault
-   * or saved KeyVaultDescriptor — never borrowing the active Workspace's folderId.
+   * or saved per-provider KeyVaultDescriptor — never borrowing the active Workspace's folderId.
    */
   public getKeyVaultStorageConfig(preferredVaultId?: string): KeyVaultStorageConfig {
     if (preferredVaultId) {
@@ -850,8 +1052,14 @@ export class VaultManager {
       };
     }
 
+    const authProv = this.getCurrentAuthProvider();
     return {
-      provider: this.auth?.getDefaultStorageProvider() || 'local',
+      provider:
+        authProv === 'google'
+          ? 'google-drive'
+          : authProv === 'microsoft'
+          ? 'onedrive'
+          : this.auth?.getDefaultStorageProvider() || 'local',
       folderName: 'YantraVault',
       fileName: 'my-key-vault',
     };
@@ -1559,6 +1767,7 @@ export class VaultManager {
     if (lower === 'sarvam-ai') return 'sarvam';
     if (lower === 'subq-ai') return 'subq';
     if (lower === 'z.ai' || lower === 'zhipu') return 'zai';
+    if (lower === 'open-router' || lower === 'openrouter-ai') return 'openrouter';
     return lower;
   }
 
@@ -1719,7 +1928,15 @@ export class VaultManager {
       shareUrl: saved.shareUrl || this.activeVaultUrl || undefined,
     });
     this.activeVaultId = desc.id;
-    this.setActiveVaultDescriptorId(desc.id);
+
+    // Persist last-used vault separately for the storage's auth provider (Google vs. Microsoft)
+    const storageAuthProv = this.getAuthProviderForStorage(resolvedProvider);
+    this.setActiveVaultDescriptorId(desc.id, storageAuthProv);
+    const currentAuthProv = this.getCurrentAuthProvider();
+    if (currentAuthProv !== storageAuthProv && resolvedProvider === 'local') {
+      this.setLastVaultIdForProvider(desc.id, currentAuthProv);
+    }
+
     void this.pushWorkspacesToCloud().catch(() => {});
 
     return saved.shareUrl;
@@ -1793,7 +2010,14 @@ export class VaultManager {
       shareUrl: picked.shareUrl || existingDesc?.shareUrl,
     });
     this.activeVaultId = desc.id;
-    this.setActiveVaultDescriptorId(desc.id);
+
+    // Persist last-used vault separately for the storage's auth provider (Google vs. Microsoft)
+    const storageAuthProv = this.getAuthProviderForStorage(resolvedProvider);
+    this.setActiveVaultDescriptorId(desc.id, storageAuthProv);
+    const currentAuthProv = this.getCurrentAuthProvider();
+    if (currentAuthProv !== storageAuthProv && resolvedProvider === 'local') {
+      this.setLastVaultIdForProvider(desc.id, currentAuthProv);
+    }
 
     this.pruneRedundantCustomModels();
     this.migrateLegacyVaultConfigToWorkspaceIfNeeded();
