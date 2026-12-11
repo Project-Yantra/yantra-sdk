@@ -6,6 +6,30 @@ export type ModelTier = 'high' | 'medium' | 'low' | 'standard' | (string & {});
 export type ApiProtocol = 'openai-compatible' | 'google-gemini' | 'anthropic' | 'sarvam' | 'local' | 'custom';
 export type ModelCapability = 'chat' | 'audio' | 'transcription' | 'vision' | 'reasoning' | 'translation';
 
+export type LastVaultByProviderMap = Partial<Record<AuthProvider, string>>;
+
+export interface ModelExecutionMeta {
+  /** Model ID requested by the caller / catalog */
+  requestedModelId: string;
+  /** Actual resolved model ID reported by provider response.model or streaming chunk.model */
+  resolvedModel?: string;
+  /** Canonical provider / lab ID */
+  providerId: string;
+  /** True when routed via OpenRouter */
+  isOpenRouter: boolean;
+  /** Formatted pill/LCD display string (e.g. "<resolved-model> (OR)" on OpenRouter calls) */
+  displayLabel: string;
+}
+
+export interface ModelTextResult {
+  text: string;
+  meta: ModelExecutionMeta;
+  /** Convenience top-level alias for meta.resolvedModel */
+  resolvedModel?: string;
+  /** Convenience top-level alias for meta.isOpenRouter */
+  isOpenRouter: boolean;
+}
+
 export type ExportFormat =
   | 'm4a' | 'webm' | 'wav'
   | 'md' | 'pdf' | 'docx' | 'txt'
