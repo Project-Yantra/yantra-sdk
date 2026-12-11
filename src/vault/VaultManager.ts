@@ -331,7 +331,8 @@ export class VaultManager {
     const activeDesc = vaultId
       ? this.listVaultDescriptors().find((d) => d.id === vaultId)
       : this.getActiveVaultDescriptor();
-    const effectiveDesc = activeDesc || (vaultId ? { id: vaultId, fileName: fileName || '' } : null);
+    const effectiveDesc: Partial<KeyVaultDescriptor> | null =
+      activeDesc || (vaultId ? { id: vaultId, fileName: fileName || '' } : null);
     if (effectiveDesc?.id) {
       keys.push(`vault:${effectiveDesc.id}`);
       if (effectiveDesc.fileId) keys.push(`file:${effectiveDesc.fileId}`);
