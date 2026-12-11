@@ -13,6 +13,8 @@ import {
   KeyVaultStorageConfig,
   LabKeyEntry,
   LastVaultByProviderMap,
+  PasskeyWrappedSecret,
+  PassphrasePersistenceMode,
   ModelCapability,
   ModelRegistryOverrides,
   ModelSpec,
@@ -206,6 +208,10 @@ const WORKSPACES_CACHE_KEY = 'sutra_workspaces_v2';
 const ACTIVE_WORKSPACE_KEY = 'sutra_active_workspace_id_v2';
 const ACTIVE_VAULT_DESC_KEY = 'sutra_active_vault_descriptor_id_v2';
 const LAST_VAULT_BY_PROVIDER_KEY = 'sutra_last_vault_by_auth_provider_v2';
+
+const SAVED_VAULT_PASSPHRASES_KEY = 'sutra_saved_vault_passphrases_v2';
+const PASSKEY_VAULT_SECRETS_KEY = 'sutra_passkey_vault_secrets_v1';
+
 const LOCAL_SELECTED_MODELS_KEY = 'sutra_selected_models_v2';
 const LOCAL_STAGE_ASSIGNMENTS_KEY = 'sutra_stage_assignments_v2';
 const DEFAULT_CLOUD_CACHE_FOLDER = 'saar_cache';
@@ -315,6 +321,413 @@ export class VaultManager {
     if (this.activeVault !== null) return 'unlocked';
     if (this.listVaultDescriptorsForProvider().length > 0) return 'locked';
     return 'unconfigured';
+  }
+
+
+  // --- 2B. CROSS-APP SAVED KEY VAULT PASSPHRASE EASE ---
+
+  private buildPassphraseLookupKeys(vaultId?: string, fileName?: string): string[] {
+    const keys: string[] = [];
+    const activeDesc = vaultId
+      ? this.listVaultDescriptors().find((d) => d.id === vaultId)
+      : this.getActiveVaultDescriptor();
+    const effectiveDesc = activeDesc || (vaultId ? { id: vaultId, fileName: fileName || '' } : null);
+    if (effectiveDesc?.id) {
+      keys.push(`vault:${effectiveDesc.id}`);
+      if (effectiveDesc.fileId) keys.push(`file:${effectiveDesc.fileId}`);
+      if (effectiveDesc.fileName) keys.push(`name:${effectiveDesc.fileName.trim().toLowerCase()}`);
+    }
+    if (fileName && fileName.trim()) {
+      const cleanName = fileName.trim().toLowerCase().replace(/\.yantra-vault$/i, '');
+      keys.push(`name:${cleanName}`);
+    }
+    const authProv = this.getCurrentAuthProvider();
+    const ownerEmail = (this.auth?.getSession()?.email || this.activeVault?.ownerEmail || '').trim().toLowerCase();
+    if (ownerEmail) {
+      keys.push(`owner:${ownerEmail}`);
+    }
+    keys.push(`provider:${authProv}`);
+    keys.push('default');
+    return Array.from(new Set(keys));
+  }
+
+  private readPassphraseStore(mode: 'session' | 'device'): Record<string, string> {
+    try {
+      const store = mode === 'session' ? sessionStorage : localStorage;
+      const raw = store.getItem(SAVED_VAULT_PASSPHRASES_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private writePassphraseStore(mode: 'session' | 'device', map: Record<string, string>): void {
+    try {
+      const store = mode === 'session' ? sessionStorage : localStorage;
+      if (Object.keys(map).length === 0) {
+        store.removeItem(SAVED_VAULT_PASSPHRASES_KEY);
+      } else {
+        store.setItem(SAVED_VAULT_PASSPHRASES_KEY, JSON.stringify(map));
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  /** Returns the remembered Key Vault passphrase if saved in session or device storage, or empty string. */
+  public getSavedVaultPassphrase(vaultId?: string, fileName?: string): string {
+    const candidates = this.buildPassphraseLookupKeys(vaultId, fileName);
+    const devMap = this.readPassphraseStore('device');
+    const sesMap = this.readPassphraseStore('session');
+    for (const k of candidates) {
+      if (typeof sesMap[k] === 'string' && sesMap[k].length > 0) return sesMap[k];
+      if (typeof devMap[k] === 'string' && devMap[k].length > 0) return devMap[k];
+    }
+    return '';
+  }
+
+  /** Returns how the currently remembered passphrase (if any) is stored. */
+  public getSavedVaultPassphraseMode(vaultId?: string, fileName?: string): PassphrasePersistenceMode {
+    if (this.hasPasskeyForVault(vaultId, fileName)) return 'passkey';
+    const candidates = this.buildPassphraseLookupKeys(vaultId, fileName);
+    const devMap = this.readPassphraseStore('device');
+    const sesMap = this.readPassphraseStore('session');
+    for (const k of candidates) {
+      if (typeof sesMap[k] === 'string' && sesMap[k].length > 0) return 'session';
+      if (typeof devMap[k] === 'string' && devMap[k].length > 0) return 'device';
+    }
+    return 'none';
+  }
+
+  /** Saves or clears the Key Vault passphrase across session ('session'), this device ('device'), or neither ('none'). */
+  public setSavedVaultPassphrase(
+    passphrase: string,
+    persistence: PassphrasePersistenceMode = 'session',
+    vaultId?: string,
+    fileName?: string
+  ): void {
+    const candidates = this.buildPassphraseLookupKeys(vaultId, fileName);
+    const primaryKey = candidates[0] || 'default';
+    const devMap = this.readPassphraseStore('device');
+    const sesMap = this.readPassphraseStore('session');
+
+    // Clear existing entries for these vault/provider keys first
+    for (const k of candidates) {
+      delete devMap[k];
+      delete sesMap[k];
+    }
+
+    const clean = (passphrase || '').trim();
+    if (clean && persistence === 'device') {
+      devMap[primaryKey] = clean;
+      if (fileName?.trim()) {
+        devMap[`name:${fileName.trim().toLowerCase().replace(/\.yantra-vault$/i, '')}`] = clean;
+      }
+    } else if (clean && persistence === 'session') {
+      sesMap[primaryKey] = clean;
+      if (fileName?.trim()) {
+        sesMap[`name:${fileName.trim().toLowerCase().replace(/\.yantra-vault$/i, '')}`] = clean;
+      }
+    }
+
+    this.writePassphraseStore('device', devMap);
+    this.writePassphraseStore('session', sesMap);
+  }
+
+  public clearSavedVaultPassphrase(vaultId?: string, fileName?: string): void {
+    this.setSavedVaultPassphrase('', 'none', vaultId, fileName);
+  }
+
+
+  // --- 2C. SYSTEM PASSKEY (WEBAUTHN PRF) BIOMETRIC PASSPHRASE VAULT ---
+
+  private bytesToB64(bytes: Uint8Array): string {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  private b64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+    const bin = atob(b64);
+    const out = new Uint8Array(new ArrayBuffer(bin.length));
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  private readPasskeyStore(): Record<string, PasskeyWrappedSecret> {
+    try {
+      const raw = localStorage.getItem(PASSKEY_VAULT_SECRETS_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object'
+        ? (parsed as Record<string, PasskeyWrappedSecret>)
+        : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private writePasskeyStore(map: Record<string, PasskeyWrappedSecret>): void {
+    try {
+      if (Object.keys(map).length === 0) {
+        localStorage.removeItem(PASSKEY_VAULT_SECRETS_KEY);
+      } else {
+        localStorage.setItem(PASSKEY_VAULT_SECRETS_KEY, JSON.stringify(map));
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  /**
+   * Checks whether this runtime supports WebAuthn Passkeys (HTTPS PWAs / browsers).
+   * Capacitor local WebView origins fall back gracefully to OS Password Manager autofill.
+   */
+  public isPasskeySupported(): boolean {
+    if (typeof window === 'undefined' || !window.isSecureContext) return false;
+    const proto = window.location?.protocol || '';
+    const host = window.location?.hostname || '';
+    if (proto !== 'https:' && host !== 'localhost' && host !== '127.0.0.1') return false;
+    return Boolean(
+      typeof PublicKeyCredential !== 'undefined' &&
+        navigator.credentials &&
+        typeof navigator.credentials.create === 'function' &&
+        typeof navigator.credentials.get === 'function' &&
+        window.crypto?.subtle
+    );
+  }
+
+  public hasPasskeyForVault(vaultId?: string, fileName?: string): boolean {
+    const map = this.readPasskeyStore();
+    const candidates = this.buildPassphraseLookupKeys(vaultId, fileName);
+    return candidates.some((k) => Boolean(map[k]?.credentialIdB64 && map[k]?.ciphertextB64));
+  }
+
+  private findPasskeyRecord(
+    vaultId?: string,
+    fileName?: string
+  ): { key: string; record: PasskeyWrappedSecret } | null {
+    const map = this.readPasskeyStore();
+    const candidates = this.buildPassphraseLookupKeys(vaultId, fileName);
+    for (const k of candidates) {
+      if (map[k]?.credentialIdB64 && map[k]?.ciphertextB64) {
+        return { key: k, record: map[k] };
+      }
+    }
+    return null;
+  }
+
+  private async deriveAesKeyFromPrf(prfBytes: ArrayBuffer): Promise<CryptoKey> {
+    const hkdfKey = await crypto.subtle.importKey('raw', prfBytes, 'HKDF', false, ['deriveKey']);
+    const salt = new TextEncoder().encode('yantra-passkey-vault-prf-v1');
+    const info = new TextEncoder().encode('aes-gcm-passphrase-wrap');
+    return crypto.subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt, info },
+      hkdfKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+  }
+
+  /**
+   * Enrolls a platform biometric Passkey (WebAuthn PRF) and encrypts the Key Vault passphrase
+   * locally under the Passkey-derived hardware key so Log Out never forgets it.
+   */
+  public async saveVaultPassphraseWithPasskey(
+    passphrase: string,
+    vaultId?: string,
+    fileName?: string
+  ): Promise<{ ok: boolean; message: string }> {
+    const clean = (passphrase || '').trim();
+    if (!clean) return { ok: false, message: 'Enter a Key Vault passphrase first.' };
+    if (!this.isPasskeySupported()) {
+      return {
+        ok: false,
+        message: 'WebAuthn Passkey requires an HTTPS web origin. Use OS Password Manager autofill instead.',
+      };
+    }
+
+    const rpId = window.location.hostname;
+    const challenge = crypto.getRandomValues(new Uint8Array(32));
+    const userId = crypto.getRandomValues(new Uint8Array(16));
+    const prfSalt = crypto.getRandomValues(new Uint8Array(32));
+    const label = (fileName || this.getActiveVaultDescriptor()?.fileName || 'my-key-vault')
+      .trim()
+      .replace(/\.yantra-vault$/i, '');
+    const email = this.auth?.getSession()?.email || 'owner@yantra';
+
+    try {
+      const createOpts = {
+        publicKey: {
+          challenge,
+          rp: { name: 'Yantra Key Vault', id: rpId },
+          user: {
+            id: userId,
+            name: `${email} (${label})`,
+            displayName: `Yantra Vault · ${label}`,
+          },
+          pubKeyCredParams: [
+            { type: 'public-key', alg: -7 },
+            { type: 'public-key', alg: -257 },
+          ],
+          authenticatorSelection: {
+            authenticatorAttachment: 'platform',
+            residentKey: 'preferred',
+            userVerification: 'required',
+          },
+          timeout: 60000,
+          extensions: {
+            prf: { eval: { first: prfSalt } },
+          },
+        },
+      } as CredentialCreationOptions;
+
+      const cred = (await navigator.credentials.create(createOpts)) as PublicKeyCredential | null;
+      if (!cred) {
+        return { ok: false, message: 'Passkey creation was cancelled.' };
+      }
+
+      const extResults = (cred.getClientExtensionResults?.() || {}) as {
+        prf?: { enabled?: boolean; results?: { first?: ArrayBuffer } };
+      };
+
+      let prfOutput: ArrayBuffer | undefined = extResults.prf?.results?.first;
+
+      // Some authenticators report prf.enabled=true on create() and return prf.results.first on get()
+      if (!prfOutput && extResults.prf?.enabled) {
+        const getOpts = {
+          publicKey: {
+            challenge: crypto.getRandomValues(new Uint8Array(32)),
+            rpId,
+            allowCredentials: [{ type: 'public-key', id: new Uint8Array(cred.rawId) }],
+            userVerification: 'required',
+            timeout: 60000,
+            extensions: {
+              prf: { eval: { first: prfSalt } },
+            },
+          },
+        } as CredentialRequestOptions;
+        const assertion = (await navigator.credentials.get(getOpts)) as PublicKeyCredential | null;
+        const getExt = (assertion?.getClientExtensionResults?.() || {}) as {
+          prf?: { results?: { first?: ArrayBuffer } };
+        };
+        prfOutput = getExt.prf?.results?.first;
+      }
+
+      if (!prfOutput) {
+        return {
+          ok: false,
+          message:
+            'This device/browser passkey does not expose WebAuthn PRF encryption. Your OS Password Manager autofill can still store the passphrase securely.',
+        };
+      }
+
+      const aesKey = await this.deriveAesKeyFromPrf(prfOutput);
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv },
+        aesKey,
+        new TextEncoder().encode(clean)
+      );
+
+      const record: PasskeyWrappedSecret = {
+        credentialIdB64: this.bytesToB64(new Uint8Array(cred.rawId)),
+        prfSaltB64: this.bytesToB64(prfSalt),
+        ivB64: this.bytesToB64(iv),
+        ciphertextB64: this.bytesToB64(new Uint8Array(ct)),
+        updatedAt: new Date().toISOString(),
+      };
+
+      const candidates = this.buildPassphraseLookupKeys(vaultId, fileName);
+      const store = this.readPasskeyStore();
+      store[candidates[0] || 'default'] = record;
+      if (fileName?.trim()) {
+        store[`name:${fileName.trim().toLowerCase().replace(/\.yantra-vault$/i, '')}`] = record;
+      }
+      this.writePasskeyStore(store);
+
+      // Remove any plaintext fallback copies so the passphrase stays Passkey-protected
+      this.setSavedVaultPassphrase('', 'none', vaultId, fileName);
+
+      return { ok: true, message: 'Passphrase sealed with your system Passkey (biometric unlock ready).' };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : 'Passkey setup cancelled or failed.',
+      };
+    }
+  }
+
+  /** Prompts biometric Passkey verification and returns the decrypted Key Vault passphrase. */
+  public async unlockVaultPassphraseWithPasskey(
+    vaultId?: string,
+    fileName?: string
+  ): Promise<string> {
+    if (!this.isPasskeySupported()) {
+      throw new Error('Passkey unlock is only available on HTTPS web origins.');
+    }
+    const found = this.findPasskeyRecord(vaultId, fileName);
+    if (!found) {
+      throw new Error('No system Passkey is linked to this Key Vault on this device yet.');
+    }
+    const { record } = found;
+    const prfSalt = this.b64ToBytes(record.prfSaltB64);
+    const credId = this.b64ToBytes(record.credentialIdB64);
+
+    const getOpts = {
+      publicKey: {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        rpId: window.location.hostname,
+        allowCredentials: [{ type: 'public-key', id: credId }],
+        userVerification: 'required',
+        timeout: 60000,
+        extensions: {
+          prf: { eval: { first: prfSalt } },
+        },
+      },
+    } as CredentialRequestOptions;
+
+    const assertion = (await navigator.credentials.get(getOpts)) as PublicKeyCredential | null;
+    if (!assertion) throw new Error('Passkey verification cancelled.');
+
+    const ext = (assertion.getClientExtensionResults?.() || {}) as {
+      prf?: { results?: { first?: ArrayBuffer } };
+    };
+    const prfOutput = ext.prf?.results?.first;
+    if (!prfOutput) {
+      throw new Error('Passkey did not return PRF decryption material.');
+    }
+
+    const aesKey = await this.deriveAesKeyFromPrf(prfOutput);
+    const pt = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: this.b64ToBytes(record.ivB64) },
+      aesKey,
+      this.b64ToBytes(record.ciphertextB64)
+    );
+    return new TextDecoder().decode(pt);
+  }
+
+  /** Explicitly forgets the Passkey-wrapped passphrase (only called by explicit user Forget action, never on Log Out). */
+  public forgetPasskeyForVault(vaultId?: string, fileName?: string): void {
+    const candidates = this.buildPassphraseLookupKeys(vaultId, fileName);
+    const store = this.readPasskeyStore();
+    let changed = false;
+    for (const k of candidates) {
+      if (store[k]) {
+        delete store[k];
+        changed = true;
+      }
+    }
+    if (changed) this.writePasskeyStore(store);
+  }
+
+  /** Explicitly forgets ALL saved passphrase & passkey records for this vault. Never invoked by lockVault() or Log Out. */
+  public forgetAllSavedPassphrases(vaultId?: string, fileName?: string): void {
+    this.clearSavedVaultPassphrase(vaultId, fileName);
+    this.forgetPasskeyForVault(vaultId, fileName);
   }
 
   public lockVault(): void {
