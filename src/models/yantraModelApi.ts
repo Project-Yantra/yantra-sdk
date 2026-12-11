@@ -1,4 +1,11 @@
-import { ApiProtocol, RegistryModel } from '../types.js';
+import {
+  ApiProtocol,
+  ModelExecutionMeta,
+  ModelTextResult,
+  RegistryModel,
+} from '../types.js';
+
+export type { ModelExecutionMeta, ModelTextResult } from '../types.js';
 
 export interface GenerateRequest {
   modelCatalogId: string;
@@ -7,6 +14,12 @@ export interface GenerateRequest {
   temperature?: number;
   maxTokens?: number;
   signal?: AbortSignal;
+  /** Enable SSE streaming when supported (OpenAI-compatible / OpenRouter) */
+  stream?: boolean;
+  /** Streaming text delta callback */
+  onToken?: (delta: string, meta: ModelExecutionMeta) => void;
+  /** Fires as soon as provider response.model or streaming chunk.model is captured */
+  onModelResolved?: (meta: ModelExecutionMeta) => void;
 }
 
 export interface TranslateRequest {
@@ -15,6 +28,9 @@ export interface TranslateRequest {
   targetLanguage: string;
   sourceLanguage?: string;
   signal?: AbortSignal;
+  stream?: boolean;
+  onToken?: (delta: string, meta: ModelExecutionMeta) => void;
+  onModelResolved?: (meta: ModelExecutionMeta) => void;
 }
 
 export interface TranscribeRequest {
@@ -23,6 +39,7 @@ export interface TranscribeRequest {
   fileName?: string;
   languageCode?: string;
   signal?: AbortSignal;
+  onModelResolved?: (meta: ModelExecutionMeta) => void;
 }
 
 export interface KeyValidationResult {
@@ -146,7 +163,65 @@ const FALLBACK_PROVIDER_ENDPOINTS: Record<string, ProviderEndpointSpec> = {
     authHeader: 'Authorization',
     authPrefix: 'Bearer',
   },
+  openrouter: {
+    baseUrl: 'https://openrouter.ai/api/v1',
+    protocol: 'openai-compatible' as ApiProtocol,
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer',
+  },
 };
+
+export function isOpenRouterProvider(
+  providerId?: string,
+  baseUrl?: string,
+  modelId?: string
+): boolean {
+  const p = (providerId || '').toLowerCase();
+  const u = (baseUrl || '').toLowerCase();
+  const m = (modelId || '').toLowerCase();
+  return p.includes('openrouter') || u.includes('openrouter.ai') || m.startsWith('openrouter/');
+}
+
+/**
+ * Formats a folio pill / LCD readout string.
+ * On OpenRouter calls, always displays "<resolved-model> (OR)".
+ */
+export function formatResolvedModelLabel(
+  meta: Pick<ModelExecutionMeta, 'requestedModelId' | 'resolvedModel' | 'isOpenRouter'>
+): string {
+  const effective = (meta.resolvedModel || meta.requestedModelId || '').trim();
+  if (!effective) return '';
+  if (meta.isOpenRouter) {
+    return effective.endsWith('(OR)') ? effective : `${effective} (OR)`;
+  }
+  return effective;
+}
+
+function buildExecutionMeta(params: {
+  requestedModelId: string;
+  resolvedModel?: string;
+  providerId: string;
+  baseUrl?: string;
+}): ModelExecutionMeta {
+  const cleanResolved =
+    typeof params.resolvedModel === 'string' && params.resolvedModel.trim()
+      ? params.resolvedModel.trim()
+      : undefined;
+  const openRouter = isOpenRouterProvider(
+    params.providerId,
+    params.baseUrl,
+    params.requestedModelId
+  );
+  const base: ModelExecutionMeta = {
+    requestedModelId: params.requestedModelId,
+    resolvedModel: cleanResolved,
+    providerId: params.providerId,
+    isOpenRouter: openRouter,
+    displayLabel: '',
+  };
+  base.displayLabel = formatResolvedModelLabel(base);
+  return base;
+}
 
 async function blobToBase64(blob: Blob): Promise<string> {
   const buf = await blob.arrayBuffer();
@@ -266,9 +341,29 @@ function throwIfAborted(signal?: AbortSignal): void {
 
 export class YantraModelAPI {
   private registry: RegistryLike;
+  private lastExecutionMeta: ModelExecutionMeta | null = null;
 
   constructor(registry: RegistryLike) {
     this.registry = registry;
+  }
+
+  /** Returns metadata (including OpenRouter resolvedModel & displayLabel) from the most recent call. */
+  public getLastExecutionMeta(): ModelExecutionMeta | null {
+    return this.lastExecutionMeta;
+  }
+
+  /** Returns the resolved model string captured from the most recent provider response or stream chunk. */
+  public getLastResolvedModel(): string | undefined {
+    return this.lastExecutionMeta?.resolvedModel;
+  }
+
+  private recordExecutionMeta(
+    meta: ModelExecutionMeta,
+    onModelResolved?: (m: ModelExecutionMeta) => void
+  ): ModelExecutionMeta {
+    this.lastExecutionMeta = meta;
+    onModelResolved?.(meta);
+    return meta;
   }
 
   private resolve(modelCatalogId: string): {
@@ -509,6 +604,15 @@ export class YantraModelAPI {
         return { ok: false, message: extractApiError(json, `Anthropic model "${modelId}" not found (HTTP ${res.status}).`) };
       }
 
+      if (isOpenRouterProvider(labId, baseUrl, modelId) && (modelId === 'openrouter/free' || modelId === 'openrouter/auto')) {
+        const res = await fetch(`${baseUrl}/models`, {
+          headers: this.buildAuthHeaders(params.protocol, apiKey, authSpec),
+        });
+        if (res.ok) return { ok: true, message: `Verified OpenRouter meta-router "${modelId}".` };
+        const json = await res.json().catch(() => ({}));
+        return { ok: false, message: extractApiError(json, `OpenRouter rejected key (HTTP ${res.status}).`) };
+      }
+
       const res = await fetch(`${baseUrl}/models`, {
         headers: this.buildAuthHeaders(params.protocol, apiKey, authSpec),
       });
@@ -532,7 +636,156 @@ export class YantraModelAPI {
     }
   }
 
-  async generate(req: GenerateRequest): Promise<string> {
+  /**
+   * Reads an OpenAI-compatible / OpenRouter SSE stream, capturing streaming chunk.model
+   * as resolvedModel and emitting text deltas progressively.
+   */
+  private async readOpenAiCompatibleStream(
+    res: Response,
+    params: {
+      requestedModelId: string;
+      providerId: string;
+      baseUrl: string;
+      signal?: AbortSignal;
+      onToken?: (delta: string, meta: ModelExecutionMeta) => void;
+      onModelResolved?: (meta: ModelExecutionMeta) => void;
+    }
+  ): Promise<ModelTextResult> {
+    let resolvedModel: string | undefined;
+    let notifiedResolved = false;
+    let currentMeta = buildExecutionMeta({
+      requestedModelId: params.requestedModelId,
+      resolvedModel: undefined,
+      providerId: params.providerId,
+      baseUrl: params.baseUrl,
+    });
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.body || !contentType.includes('text/event-stream')) {
+      const json = (await res.json().catch(() => ({}))) as {
+        model?: string;
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      if (typeof json.model === 'string' && json.model.trim()) {
+        resolvedModel = json.model.trim();
+      }
+      currentMeta = this.recordExecutionMeta(
+        buildExecutionMeta({
+          requestedModelId: params.requestedModelId,
+          resolvedModel,
+          providerId: params.providerId,
+          baseUrl: params.baseUrl,
+        }),
+        params.onModelResolved
+      );
+      const text = json.choices?.[0]?.message?.content ?? '';
+      if (text) params.onToken?.(text, currentMeta);
+      return {
+        text,
+        meta: currentMeta,
+        resolvedModel: currentMeta.resolvedModel,
+        isOpenRouter: currentMeta.isOpenRouter,
+      };
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let fullText = '';
+
+    const processLine = (rawLine: string): boolean => {
+      const line = rawLine.trim();
+      if (!line || line.startsWith(':')) return false;
+      if (!line.startsWith('data:')) return false;
+      const payload = line.slice(5).trim();
+      if (!payload) return false;
+      if (payload === '[DONE]') return true;
+
+      try {
+        const chunk = JSON.parse(payload) as {
+          model?: string;
+          choices?: Array<{
+            delta?: { content?: string };
+            message?: { content?: string };
+          }>;
+        };
+
+        if (typeof chunk.model === 'string' && chunk.model.trim()) {
+          const nextModel = chunk.model.trim();
+          if (nextModel !== resolvedModel) {
+            resolvedModel = nextModel;
+            currentMeta = buildExecutionMeta({
+              requestedModelId: params.requestedModelId,
+              resolvedModel,
+              providerId: params.providerId,
+              baseUrl: params.baseUrl,
+            });
+            this.lastExecutionMeta = currentMeta;
+            params.onModelResolved?.(currentMeta);
+            notifiedResolved = true;
+          }
+        }
+
+        const delta =
+          chunk.choices?.[0]?.delta?.content ??
+          chunk.choices?.[0]?.message?.content ??
+          '';
+        if (delta) {
+          fullText += delta;
+          params.onToken?.(delta, currentMeta);
+        }
+      } catch {
+        // ignore non-JSON SSE keepalive comments/fragments
+      }
+      return false;
+    };
+
+    try {
+      let doneReading = false;
+      while (!doneReading) {
+        throwIfAborted(params.signal);
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          if (processLine(line)) {
+            doneReading = true;
+            break;
+          }
+        }
+      }
+      if (buffer.trim()) {
+        processLine(buffer);
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+    }
+
+    if (!notifiedResolved) {
+      currentMeta = this.recordExecutionMeta(currentMeta, params.onModelResolved);
+    } else {
+      this.lastExecutionMeta = currentMeta;
+    }
+
+    return {
+      text: fullText,
+      meta: currentMeta,
+      resolvedModel: currentMeta.resolvedModel,
+      isOpenRouter: currentMeta.isOpenRouter,
+    };
+  }
+
+  /**
+   * Executes a text generation call and returns both text and execution metadata
+   * (including resolvedModel from response.model or streaming chunk.model).
+   */
+  async generateWithMeta(req: GenerateRequest): Promise<ModelTextResult> {
     throwIfAborted(req.signal);
     if (!req.userPrompt || !req.userPrompt.trim()) {
       throw new Error('Cannot run model: input text is empty.');
@@ -569,7 +822,18 @@ export class YantraModelAPI {
       );
       const json = await res.json();
       if (!res.ok) throw new Error(extractApiError(json, `Gemini HTTP ${res.status}`));
-      return json.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+      const meta = this.recordExecutionMeta(
+        buildExecutionMeta({
+          requestedModelId: modelId,
+          resolvedModel: typeof json.modelVersion === 'string' ? json.modelVersion : modelId,
+          providerId: labId,
+          baseUrl,
+        }),
+        req.onModelResolved
+      );
+      const text = json.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+      if (text) req.onToken?.(text, meta);
+      return { text, meta, resolvedModel: meta.resolvedModel, isOpenRouter: meta.isOpenRouter };
     }
 
     if (protocol === 'anthropic') {
@@ -590,16 +854,29 @@ export class YantraModelAPI {
       });
       const json = await res.json();
       if (!res.ok) throw new Error(extractApiError(json, `Anthropic HTTP ${res.status}`));
-      return json.content?.[0]?.text ?? '';
+      const meta = this.recordExecutionMeta(
+        buildExecutionMeta({
+          requestedModelId: modelId,
+          resolvedModel: typeof json.model === 'string' ? json.model : modelId,
+          providerId: labId,
+          baseUrl,
+        }),
+        req.onModelResolved
+      );
+      const text = json.content?.[0]?.text ?? '';
+      if (text) req.onToken?.(text, meta);
+      return { text, meta, resolvedModel: meta.resolvedModel, isOpenRouter: meta.isOpenRouter };
     }
 
     const messages = [
       ...(req.systemPrompt ? [{ role: 'system', content: req.systemPrompt }] : []),
       { role: 'user', content: req.userPrompt },
     ];
+    const shouldStream = Boolean(req.stream || typeof req.onToken === 'function');
     const body: Record<string, unknown> = {
       model: modelId,
       messages,
+      ...(shouldStream ? { stream: true } : {}),
     };
     if (!shouldOmitTemperature(labId, modelId)) {
       body.temperature = req.temperature ?? guardrails?.temperature ?? 0.4;
@@ -625,19 +902,77 @@ export class YantraModelAPI {
       },
       body: JSON.stringify(body),
     });
-    const json = await res.json();
+
     if (!res.ok) {
-      throw new Error(extractApiError(json, `${labId} HTTP ${res.status}`));
+      const errJson = await res.json().catch(() => ({}));
+      throw new Error(extractApiError(errJson, `${labId} HTTP ${res.status}`));
     }
-    return json.choices?.[0]?.message?.content ?? '';
+
+    if (shouldStream) {
+      return this.readOpenAiCompatibleStream(res, {
+        requestedModelId: modelId,
+        providerId: labId,
+        baseUrl,
+        signal: req.signal,
+        onToken: req.onToken,
+        onModelResolved: req.onModelResolved,
+      });
+    }
+
+    const json = (await res.json()) as {
+      model?: string;
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const resolvedModel =
+      typeof json.model === 'string' && json.model.trim() ? json.model.trim() : undefined;
+    const meta = this.recordExecutionMeta(
+      buildExecutionMeta({
+        requestedModelId: modelId,
+        resolvedModel,
+        providerId: labId,
+        baseUrl,
+      }),
+      req.onModelResolved
+    );
+    const text = json.choices?.[0]?.message?.content ?? '';
+    return {
+      text,
+      meta,
+      resolvedModel: meta.resolvedModel,
+      isOpenRouter: meta.isOpenRouter,
+    };
   }
 
-  async translate(req: TranslateRequest): Promise<string> {
+  /** Convenience streaming entry point returning full text + captured chunk.model metadata. */
+  async generateStream(
+    req: GenerateRequest,
+    onChunk?: (delta: string, meta: ModelExecutionMeta) => void
+  ): Promise<ModelTextResult> {
+    return this.generateWithMeta({
+      ...req,
+      stream: true,
+      onToken: (delta, meta) => {
+        req.onToken?.(delta, meta);
+        onChunk?.(delta, meta);
+      },
+    });
+  }
+
+  async generate(req: GenerateRequest): Promise<string> {
+    const result = await this.generateWithMeta(req);
+    return result.text;
+  }
+
+  /**
+   * Executes translation and returns both translated text and execution metadata
+   * (capturing OpenRouter response.model / chunk.model when routed through OpenRouter).
+   */
+  async translateWithMeta(req: TranslateRequest): Promise<ModelTextResult> {
     throwIfAborted(req.signal);
     if (!req.text || !req.text.trim()) {
       throw new Error('Cannot translate: input text is empty.');
     }
-    const { modelId, protocol, baseUrl, apiKey, authSpec } = this.resolve(req.modelCatalogId);
+    const { labId, modelId, protocol, baseUrl, apiKey, authSpec } = this.resolve(req.modelCatalogId);
 
     if (protocol === 'sarvam' && (modelId.toLowerCase().includes('translate') || modelId.toLowerCase().includes('mayura'))) {
       const isSarvamTranslate = modelId.toLowerCase().includes('sarvam-translate');
@@ -685,26 +1020,48 @@ export class YantraModelAPI {
         if (!res.ok) throw new Error(extractApiError(json, `Sarvam Translate HTTP ${res.status}`));
         translatedParts.push((json.translated_text ?? '').trim());
       }
-      return translatedParts.filter(Boolean).join('\n\n');
+
+      const meta = this.recordExecutionMeta(
+        buildExecutionMeta({
+          requestedModelId: modelId,
+          resolvedModel: effectiveModel,
+          providerId: labId,
+          baseUrl,
+        }),
+        req.onModelResolved
+      );
+      const text = translatedParts.filter(Boolean).join('\n\n');
+      return { text, meta, resolvedModel: meta.resolvedModel, isOpenRouter: meta.isOpenRouter };
     }
 
-    return this.generate({
+    return this.generateWithMeta({
       modelCatalogId: req.modelCatalogId,
       systemPrompt: `Translate the following text into language code ${req.targetLanguage}. Preserve Markdown headings, bullet lists, speaker labels, and tone. Return only the translated text.`,
       userPrompt: req.text,
       temperature: 0.2,
       signal: req.signal,
+      stream: req.stream,
+      onToken: req.onToken,
+      onModelResolved: req.onModelResolved,
     });
   }
 
-  async transcribe(req: TranscribeRequest): Promise<string> {
+  async translate(req: TranslateRequest): Promise<string> {
+    const result = await this.translateWithMeta(req);
+    return result.text;
+  }
+
+  /**
+   * Executes audio transcription and returns both transcript text and execution metadata
+   * (including resolvedModel if returned by OpenRouter or direct STT endpoints).
+   */
+  async transcribeWithMeta(req: TranscribeRequest): Promise<ModelTextResult> {
     throwIfAborted(req.signal);
     const { labId, modelId, protocol, baseUrl, apiKey, authSpec } = this.resolve(req.modelCatalogId);
 
     if (protocol === 'sarvam') {
       const form = new FormData();
       form.append('file', req.audioBlob, req.fileName || 'audio.wav');
-      // Normalize legacy display names if still present in an older vault
       const resolvedSarvamModel =
         modelId.toLowerCase() === 'saaras' || modelId.toLowerCase() === 'saarika'
           ? 'saaras:v4'
@@ -726,7 +1083,21 @@ export class YantraModelAPI {
       if (!res.ok) {
         throw new Error(extractApiError(json, `Sarvam STT HTTP ${res.status}`));
       }
-      return json.transcript ?? '';
+      const meta = this.recordExecutionMeta(
+        buildExecutionMeta({
+          requestedModelId: modelId,
+          resolvedModel: resolvedSarvamModel,
+          providerId: labId,
+          baseUrl,
+        }),
+        req.onModelResolved
+      );
+      return {
+        text: json.transcript ?? '',
+        meta,
+        resolvedModel: meta.resolvedModel,
+        isOpenRouter: meta.isOpenRouter,
+      };
     }
 
     if (isGeminiProtocol(protocol)) {
@@ -758,7 +1129,21 @@ export class YantraModelAPI {
       if (!res.ok) {
         throw new Error(extractApiError(json, `Gemini Audio HTTP ${res.status}`));
       }
-      return json.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+      const meta = this.recordExecutionMeta(
+        buildExecutionMeta({
+          requestedModelId: modelId,
+          resolvedModel: typeof json.modelVersion === 'string' ? json.modelVersion : modelId,
+          providerId: labId,
+          baseUrl,
+        }),
+        req.onModelResolved
+      );
+      return {
+        text: json.candidates?.[0]?.content?.parts?.[0]?.text ?? '',
+        meta,
+        resolvedModel: meta.resolvedModel,
+        isOpenRouter: meta.isOpenRouter,
+      };
     }
 
     const form = new FormData();
@@ -780,6 +1165,27 @@ export class YantraModelAPI {
     if (!res.ok) {
       throw new Error(extractApiError(json, `${labId} STT HTTP ${res.status}`));
     }
-    return json.text ?? json.transcript ?? '';
+    const resolvedModel =
+      typeof json.model === 'string' && json.model.trim() ? json.model.trim() : undefined;
+    const meta = this.recordExecutionMeta(
+      buildExecutionMeta({
+        requestedModelId: modelId,
+        resolvedModel,
+        providerId: labId,
+        baseUrl,
+      }),
+      req.onModelResolved
+    );
+    return {
+      text: json.text ?? json.transcript ?? '',
+      meta,
+      resolvedModel: meta.resolvedModel,
+      isOpenRouter: meta.isOpenRouter,
+    };
+  }
+
+  async transcribe(req: TranscribeRequest): Promise<string> {
+    const result = await this.transcribeWithMeta(req);
+    return result.text;
   }
 }
