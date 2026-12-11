@@ -206,6 +206,7 @@ const STORAGE_LOCS_CACHE_KEY = 'sutra_storage_locations_v2';
 const VAULT_DESCS_CACHE_KEY = 'sutra_vault_descriptors_v2';
 const WORKSPACES_CACHE_KEY = 'sutra_workspaces_v2';
 const ACTIVE_WORKSPACE_KEY = 'sutra_active_workspace_id_v2';
+const ACTIVE_WORKSPACE_BY_PROVIDER_KEY = 'sutra_active_workspace_by_provider_v2';
 const ACTIVE_VAULT_DESC_KEY = 'sutra_active_vault_descriptor_id_v2';
 const LAST_VAULT_BY_PROVIDER_KEY = 'sutra_last_vault_by_auth_provider_v2';
 
@@ -246,6 +247,7 @@ export class VaultManager {
   private memActiveWorkspaceId: string | null = null;
   private memActiveVaultDescId: string | null = null;
   private memLastVaultByProvider: LastVaultByProviderMap | null = null;
+  private memActiveWorkspaceByProvider: Partial<Record<AuthProvider, string>> | null = null;
 
   constructor(
     private auth?: YantraAuth,
@@ -443,7 +445,62 @@ export class VaultManager {
   }
 
 
-  // --- 2C. SYSTEM PASSKEY (WEBAUTHN PRF) BIOMETRIC PASSPHRASE VAULT ---
+  // --- 2C. UNIFIED BIOMETRIC & SYSTEM PASSKEY VAULT (NATIVE KEYSTORE + WEBAUTHN PRF) ---
+
+  private getNativeBiometricPlugin(): {
+    isAvailable: () => Promise<{ isAvailable?: boolean; biometryType?: number }>;
+    verifyIdentity: (opts: {
+      reason?: string;
+      title?: string;
+      subtitle?: string;
+      description?: string;
+      useFallback?: boolean;
+    }) => Promise<void>;
+    setCredentials: (opts: {
+      username: string;
+      password: string;
+      server: string;
+    }) => Promise<void>;
+    getCredentials: (opts: { server: string }) => Promise<{ username?: string; password?: string }>;
+    deleteCredentials: (opts: { server: string }) => Promise<void>;
+  } | null {
+    if (typeof window === 'undefined') return null;
+    const cap = (window as unknown as {
+      Capacitor?: {
+        isNativePlatform?: () => boolean;
+        Plugins?: Record<string, unknown>;
+      };
+    }).Capacitor;
+    if (!cap?.isNativePlatform?.()) return null;
+    const plugin = cap.Plugins?.NativeBiometric as Record<string, unknown> | undefined;
+    if (
+      plugin &&
+      typeof plugin.isAvailable === 'function' &&
+      typeof plugin.verifyIdentity === 'function' &&
+      typeof plugin.setCredentials === 'function' &&
+      typeof plugin.getCredentials === 'function'
+    ) {
+      return plugin as ReturnType<VaultManager['getNativeBiometricPlugin']>;
+    }
+    return null;
+  }
+
+  public isNativeBiometricRuntime(): boolean {
+    return Boolean(this.getNativeBiometricPlugin());
+  }
+
+  private getNativeBiometricServerKey(vaultId?: string, fileName?: string): string {
+    const cleanName = (
+      fileName ||
+      this.getActiveVaultDescriptor()?.fileName ||
+      'my-key-vault'
+    )
+      .trim()
+      .toLowerCase()
+      .replace(/\.yantra-vault$/i, '');
+    const authProv = this.getCurrentAuthProvider();
+    return `yantra.keyvault.${authProv}.${cleanName || vaultId || 'default'}`;
+  }
 
   private bytesToB64(bytes: Uint8Array): string {
     let bin = '';
@@ -484,10 +541,11 @@ export class VaultManager {
   }
 
   /**
-   * Checks whether this runtime supports WebAuthn Passkeys (HTTPS PWAs / browsers).
-   * Capacitor local WebView origins fall back gracefully to OS Password Manager autofill.
+   * True when EITHER native Android/iOS hardware biometrics (Capacitor Keystore/Keychain)
+   * OR WebAuthn Passkey (HTTPS PWA) is available on this device.
    */
   public isPasskeySupported(): boolean {
+    if (this.isNativeBiometricRuntime()) return true;
     if (typeof window === 'undefined' || !window.isSecureContext) return false;
     const proto = window.location?.protocol || '';
     const host = window.location?.hostname || '';
@@ -535,8 +593,8 @@ export class VaultManager {
   }
 
   /**
-   * Enrolls a platform biometric Passkey (WebAuthn PRF) and encrypts the Key Vault passphrase
-   * locally under the Passkey-derived hardware key so Log Out never forgets it.
+   * Seals the Key Vault passphrase using Android/iOS hardware Keystore/Keychain on native apps,
+   * or WebAuthn Passkey PRF on HTTPS PWAs. Preserved safely across Lock & Log Out.
    */
   public async saveVaultPassphraseWithPasskey(
     passphrase: string,
@@ -545,10 +603,57 @@ export class VaultManager {
   ): Promise<{ ok: boolean; message: string }> {
     const clean = (passphrase || '').trim();
     if (!clean) return { ok: false, message: 'Enter a Key Vault passphrase first.' };
+
+    const nativeBio = this.getNativeBiometricPlugin();
+    if (nativeBio) {
+      try {
+        const avail = await nativeBio.isAvailable();
+        if (!avail?.isAvailable) {
+          return {
+            ok: false,
+            message: 'Enable fingerprint or face lock in device settings to use 1-tap biometric unlock.',
+          };
+        }
+        const serverKey = this.getNativeBiometricServerKey(vaultId, fileName);
+        const email = this.auth?.getSession()?.email || 'owner@yantra';
+        await nativeBio.setCredentials({
+          server: serverKey,
+          username: email,
+          password: clean,
+        });
+
+        // Store only a metadata pointer (never the passphrase) in localStorage
+        const record: PasskeyWrappedSecret = {
+          credentialIdB64: 'native-biometric',
+          prfSaltB64: serverKey,
+          ivB64: '',
+          ciphertextB64: 'native-keystore',
+          updatedAt: new Date().toISOString(),
+        };
+        const candidates = this.buildPassphraseLookupKeys(vaultId, fileName);
+        const store = this.readPasskeyStore();
+        store[candidates[0] || 'default'] = record;
+        if (fileName?.trim()) {
+          store[`name:${fileName.trim().toLowerCase().replace(/\.yantra-vault$/i, '')}`] = record;
+        }
+        this.writePasskeyStore(store);
+        this.setSavedVaultPassphrase('', 'none', vaultId, fileName);
+        return {
+          ok: true,
+          message: 'Passphrase sealed in hardware Keystore (1-tap biometric unlock ready).',
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : 'Biometric Keystore enrollment failed.',
+        };
+      }
+    }
+
     if (!this.isPasskeySupported()) {
       return {
         ok: false,
-        message: 'WebAuthn Passkey requires an HTTPS web origin. Use OS Password Manager autofill instead.',
+        message: 'Biometric Passkey unavailable on this runtime; OS Password Manager autofill is active.',
       };
     }
 
@@ -598,7 +703,6 @@ export class VaultManager {
 
       let prfOutput: ArrayBuffer | undefined = extResults.prf?.results?.first;
 
-      // Some authenticators report prf.enabled=true on create() and return prf.results.first on get()
       if (!prfOutput && extResults.prf?.enabled) {
         const getOpts = {
           publicKey: {
@@ -623,7 +727,7 @@ export class VaultManager {
         return {
           ok: false,
           message:
-            'This device/browser passkey does not expose WebAuthn PRF encryption. Your OS Password Manager autofill can still store the passphrase securely.',
+            'This browser passkey does not support PRF encryption. Your OS Password Manager autofill will still store the passphrase securely.',
         };
       }
 
@@ -650,11 +754,9 @@ export class VaultManager {
         store[`name:${fileName.trim().toLowerCase().replace(/\.yantra-vault$/i, '')}`] = record;
       }
       this.writePasskeyStore(store);
-
-      // Remove any plaintext fallback copies so the passphrase stays Passkey-protected
       this.setSavedVaultPassphrase('', 'none', vaultId, fileName);
 
-      return { ok: true, message: 'Passphrase sealed with your system Passkey (biometric unlock ready).' };
+      return { ok: true, message: 'Passphrase sealed with your system Passkey (1-tap biometric unlock ready).' };
     } catch (err) {
       return {
         ok: false,
@@ -663,19 +765,38 @@ export class VaultManager {
     }
   }
 
-  /** Prompts biometric Passkey verification and returns the decrypted Key Vault passphrase. */
+  /** Prompts hardware biometric / Passkey verification and returns the decrypted Key Vault passphrase. */
   public async unlockVaultPassphraseWithPasskey(
     vaultId?: string,
     fileName?: string
   ): Promise<string> {
+    const found = this.findPasskeyRecord(vaultId, fileName);
+    if (!found) {
+      throw new Error('No biometric / Passkey unlock is set up for this vault on this device yet.');
+    }
+    const { record } = found;
+
+    if (record.credentialIdB64 === 'native-biometric') {
+      const nativeBio = this.getNativeBiometricPlugin();
+      if (!nativeBio) {
+        throw new Error('Native biometric plugin is unavailable on this runtime.');
+      }
+      await nativeBio.verifyIdentity({
+        title: 'Unlock Yantra Key Vault',
+        subtitle: 'Verify with fingerprint or face',
+        reason: 'Unlock your encrypted Ecosystem Key Vault',
+        useFallback: true,
+      });
+      const creds = await nativeBio.getCredentials({ server: record.prfSaltB64 });
+      if (!creds?.password) {
+        throw new Error('Saved Key Vault passphrase not found in device Keystore.');
+      }
+      return creds.password;
+    }
+
     if (!this.isPasskeySupported()) {
       throw new Error('Passkey unlock is only available on HTTPS web origins.');
     }
-    const found = this.findPasskeyRecord(vaultId, fileName);
-    if (!found) {
-      throw new Error('No system Passkey is linked to this Key Vault on this device yet.');
-    }
-    const { record } = found;
     const prfSalt = this.b64ToBytes(record.prfSaltB64);
     const credId = this.b64ToBytes(record.credentialIdB64);
 
@@ -712,13 +833,17 @@ export class VaultManager {
     return new TextDecoder().decode(pt);
   }
 
-  /** Explicitly forgets the Passkey-wrapped passphrase (only called by explicit user Forget action, never on Log Out). */
+  /** Explicitly forgets the Passkey / hardware Keystore secret (never called by lockVault or Log Out). */
   public forgetPasskeyForVault(vaultId?: string, fileName?: string): void {
     const candidates = this.buildPassphraseLookupKeys(vaultId, fileName);
     const store = this.readPasskeyStore();
+    const nativeBio = this.getNativeBiometricPlugin();
     let changed = false;
     for (const k of candidates) {
       if (store[k]) {
+        if (store[k].credentialIdB64 === 'native-biometric' && nativeBio && store[k].prfSaltB64) {
+          void nativeBio.deleteCredentials({ server: store[k].prfSaltB64 }).catch(() => {});
+        }
         delete store[k];
         changed = true;
       }
@@ -726,7 +851,7 @@ export class VaultManager {
     if (changed) this.writePasskeyStore(store);
   }
 
-  /** Explicitly forgets ALL saved passphrase & passkey records for this vault. Never invoked by lockVault() or Log Out. */
+  /** Explicitly forgets ALL saved passphrase & biometric/passkey records for this vault. Never invoked by lockVault() or Log Out. */
   public forgetAllSavedPassphrases(vaultId?: string, fileName?: string): void {
     this.clearSavedVaultPassphrase(vaultId, fileName);
     this.forgetPasskeyForVault(vaultId, fileName);
@@ -961,7 +1086,7 @@ export class VaultManager {
     }
 
     // Clear workspace vaultId pointers referencing this vault
-    const workspaces = this.listWorkspaces();
+    const workspaces = this.listAllWorkspacesRaw();
     let wsChanged = false;
     const updatedWorkspaces = workspaces.map((w) => {
       if (w.vaultId === vaultId) {
@@ -1173,7 +1298,7 @@ export class VaultManager {
     return savedDesc;
   }
 
-  public listWorkspaces(): WorkspaceConfig[] {
+  private listAllWorkspacesRaw(): WorkspaceConfig[] {
     if (!this.shouldUseLocalStorage() && this.memWorkspaces) {
       return this.memWorkspaces;
     }
@@ -1185,10 +1310,76 @@ export class VaultManager {
     }
   }
 
+  private getStorageProviderForWorkspace(
+    ws: WorkspaceConfig,
+    locations: StorageLocationConfig[]
+  ): StorageProvider | null {
+    const loc = locations.find((s) => s.id === ws.storageId);
+    return loc?.provider || null;
+  }
+
+  private isStorageCompatibleWithAuth(
+    storageProvider: StorageProvider | null,
+    authProvider: AuthProvider
+  ): boolean {
+    if (!storageProvider) return false;
+    if (storageProvider === 'local') return true;
+    if (authProvider === 'google') return storageProvider === 'google-drive';
+    if (authProvider === 'microsoft') return storageProvider === 'onedrive';
+    return false;
+  }
+
+  private getActiveWorkspaceByProviderMap(): Partial<Record<AuthProvider, string>> {
+    if (!this.shouldUseLocalStorage() && this.memActiveWorkspaceByProvider) {
+      return { ...this.memActiveWorkspaceByProvider };
+    }
+    try {
+      const raw = localStorage.getItem(ACTIVE_WORKSPACE_BY_PROVIDER_KEY);
+      if (!raw) return { ...(this.memActiveWorkspaceByProvider || {}) };
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object'
+        ? (parsed as Partial<Record<AuthProvider, string>>)
+        : {};
+    } catch {
+      return { ...(this.memActiveWorkspaceByProvider || {}) };
+    }
+  }
+
+  private writeActiveWorkspaceByProviderMap(map: Partial<Record<AuthProvider, string>>): void {
+    const cleaned: Partial<Record<AuthProvider, string>> = {};
+    for (const [k, v] of Object.entries(map)) {
+      if (v && typeof v === 'string') cleaned[k as AuthProvider] = v;
+    }
+    this.memActiveWorkspaceByProvider = cleaned;
+    if (this.shouldUseLocalStorage()) {
+      try {
+        localStorage.setItem(ACTIVE_WORKSPACE_BY_PROVIDER_KEY, JSON.stringify(cleaned));
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }
+
+  /**
+   * Lists workspaces strictly compatible with the active auth provider:
+   * - Google sign-in -> Google Drive + local workspaces
+   * - Microsoft sign-in -> OneDrive + local workspaces
+   * - Offline / Apple -> local workspaces
+   */
+  public listWorkspaces(provider?: AuthProvider): WorkspaceConfig[] {
+    const authProvider = provider || this.getCurrentAuthProvider();
+    const all = this.listAllWorkspacesRaw();
+    const locs = this.listStorageLocations();
+    return all.filter((ws) => {
+      const sp = this.getStorageProviderForWorkspace(ws, locs);
+      return this.isStorageCompatibleWithAuth(sp, authProvider);
+    });
+  }
+
   public saveWorkspace(
     ws: Omit<WorkspaceConfig, 'id' | 'updatedAt'> & { id?: string }
   ): WorkspaceConfig {
-    const existing = this.listWorkspaces();
+    const existing = this.listAllWorkspacesRaw();
     const prev = ws.id ? existing.find((x) => x.id === ws.id) : undefined;
     const record: WorkspaceConfig = {
       id: ws.id || `ws_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1212,7 +1403,7 @@ export class VaultManager {
   }
 
   public setWorkspaceVaultId(workspaceId: string, vaultId?: string): WorkspaceConfig | null {
-    const existing = this.listWorkspaces();
+    const existing = this.listAllWorkspacesRaw();
     const match = existing.find((w) => w.id === workspaceId);
     if (!match) return null;
     return this.saveWorkspace({
@@ -1222,7 +1413,7 @@ export class VaultManager {
   }
 
   public deleteWorkspace(workspaceId: string): void {
-    const next = this.listWorkspaces().filter((w) => w.id !== workspaceId);
+    const next = this.listAllWorkspacesRaw().filter((w) => w.id !== workspaceId);
     this.memWorkspaces = next;
     if (this.shouldUseLocalStorage()) {
       localStorage.setItem(WORKSPACES_CACHE_KEY, JSON.stringify(next));
@@ -1230,31 +1421,77 @@ export class VaultManager {
         localStorage.removeItem(ACTIVE_WORKSPACE_KEY);
       }
     }
+    const wsMap = this.getActiveWorkspaceByProviderMap();
+    let changed = false;
+    for (const [k, v] of Object.entries(wsMap)) {
+      if (v === workspaceId) {
+        delete wsMap[k as AuthProvider];
+        changed = true;
+      }
+    }
+    if (changed) this.writeActiveWorkspaceByProviderMap(wsMap);
     if (this.memActiveWorkspaceId === workspaceId) {
       this.memActiveWorkspaceId = null;
     }
   }
 
+  /**
+   * Returns the active workspace strictly for the current auth provider (Google vs. Microsoft vs. local).
+   * Returns null if this account has no compatible workspace yet (triggering clean workspace setup).
+   */
   public getActiveWorkspace(): WorkspaceConfig | null {
+    const authProvider = this.getCurrentAuthProvider();
+    const compatible = this.listWorkspaces(authProvider);
+    if (compatible.length === 0) return null;
+
+    // 1. Per-auth-provider active workspace pointer
+    const byProvId = this.getActiveWorkspaceByProviderMap()[authProvider];
+    if (byProvId) {
+      const match = compatible.find((w) => w.id === byProvId);
+      if (match) return match;
+    }
+
+    // 2. Legacy global active workspace pointer (ONLY if compatible with active auth provider)
     const activeId = this.shouldUseLocalStorage()
       ? localStorage.getItem(ACTIVE_WORKSPACE_KEY)
       : this.memActiveWorkspaceId;
-    const all = this.listWorkspaces();
     if (activeId) {
-      const match = all.find((w) => w.id === activeId);
+      const match = compatible.find((w) => w.id === activeId);
       if (match) return match;
     }
-    return all[0] || null;
+
+    // 3. Prefer cloud workspace matching the signed-in provider before falling back to local
+    if (authProvider === 'google' || authProvider === 'microsoft') {
+      const expectedStorage = this.getStorageProviderForAuth(authProvider);
+      const locs = this.listStorageLocations();
+      const cloudMatch = compatible.find(
+        (w) => this.getStorageProviderForWorkspace(w, locs) === expectedStorage
+      );
+      if (cloudMatch) return cloudMatch;
+    }
+
+    return compatible[0] || null;
   }
 
   public setActiveWorkspace(workspaceId: string): WorkspaceConfig | null {
-    const match = this.listWorkspaces().find((w) => w.id === workspaceId) || null;
+    const match = this.listAllWorkspacesRaw().find((w) => w.id === workspaceId) || null;
     if (match) {
+      const storageLoc = this.listStorageLocations().find((s) => s.id === match.storageId);
+      const targetAuth = storageLoc
+        ? this.getAuthProviderForStorage(storageLoc.provider)
+        : this.getCurrentAuthProvider();
+
+      const wsMap = this.getActiveWorkspaceByProviderMap();
+      wsMap[targetAuth] = match.id;
+      if (storageLoc?.provider === 'local') {
+        wsMap[this.getCurrentAuthProvider()] = match.id;
+      }
+      this.writeActiveWorkspaceByProviderMap(wsMap);
+
       this.memActiveWorkspaceId = match.id;
       if (this.shouldUseLocalStorage()) {
         localStorage.setItem(ACTIVE_WORKSPACE_KEY, match.id);
       }
-      const storageLoc = this.listStorageLocations().find((s) => s.id === match.storageId);
       if (storageLoc && this.auth) {
         this.auth.setDefaultStorageProvider(storageLoc.provider);
       }
@@ -1300,6 +1537,12 @@ export class VaultManager {
     }
   }
 
+  /**
+   * Syncs ONLY workspaces, storage locations, and key vault descriptors belonging to the
+   * currently signed-in cloud provider (Google Drive OR OneDrive). Automatically cleans up
+   * any foreign-provider entries that previously leaked into saar_cache/workspaces.json,
+   * while keeping other providers' entries safely partitioned in local device cache.
+   */
   public async syncWorkspacesWithCloud(): Promise<{
     workspaces: WorkspaceConfig[];
     synced: boolean;
@@ -1309,6 +1552,7 @@ export class VaultManager {
     if (!cloudProvider || !this.storage) {
       return { workspaces: this.listWorkspaces(), synced: false };
     }
+    const currentAuth = this.getCurrentAuthProvider();
 
     await this.storage.ensureRootCloudFolder(this.cacheFolderName, cloudProvider);
     const remote = await this.storage.readJsonFromRootFolder<CloudWorkspaceCachePayload>(
@@ -1317,26 +1561,38 @@ export class VaultManager {
       cloudProvider
     );
 
-    const localLocs = this.listStorageLocations();
-    const localDescs = this.listVaultDescriptors();
-    const localWs = this.listWorkspaces();
-    const localActiveId = this.shouldUseLocalStorage()
-      ? localStorage.getItem(ACTIVE_WORKSPACE_KEY)
-      : this.memActiveWorkspaceId;
-    const localActiveVaultId = this.shouldUseLocalStorage()
-      ? localStorage.getItem(ACTIVE_VAULT_DESC_KEY)
-      : this.memActiveVaultDescId;
-    const localLastByProv = this.getLastVaultByProviderMap();
+    const allLocalLocs = this.listStorageLocations();
+    const allLocalDescs = this.listVaultDescriptors();
+    const allLocalWs = this.listAllWorkspacesRaw();
 
-    const remoteLocs = Array.isArray(remote?.storageLocations) ? remote.storageLocations : [];
-    const remoteDescs = Array.isArray(remote?.vaultDescriptors) ? remote.vaultDescriptors : [];
-    const remoteWs = Array.isArray(remote?.workspaces) ? remote.workspaces : [];
+    // Partition local entries: current cloud provider vs. other providers (preserved locally, never pushed cross-cloud)
+    const otherLocs = allLocalLocs.filter((l) => l.provider !== cloudProvider);
+    const otherLocIds = new Set(otherLocs.map((l) => l.id));
+    const localCloudLocs = allLocalLocs.filter((l) => l.provider === cloudProvider);
+
+    const otherDescs = allLocalDescs.filter((d) => d.storageProvider !== cloudProvider);
+    const localCloudDescs = allLocalDescs.filter((d) => d.storageProvider === cloudProvider);
+
+    const otherWs = allLocalWs.filter((w) => otherLocIds.has(w.storageId));
+    const localCloudWs = allLocalWs.filter((w) => !otherLocIds.has(w.storageId));
+
+    // Filter remote payload strictly to this cloudProvider (auto-prunes any prior cross-cloud bleed)
+    const remoteLocs = (Array.isArray(remote?.storageLocations) ? remote.storageLocations : []).filter(
+      (l) => l && l.provider === cloudProvider
+    );
+    const remoteLocIds = new Set(remoteLocs.map((l) => l.id));
+    const remoteDescs = (Array.isArray(remote?.vaultDescriptors) ? remote.vaultDescriptors : []).filter(
+      (d) => d && d.storageProvider === cloudProvider
+    );
+    const remoteWs = (Array.isArray(remote?.workspaces) ? remote.workspaces : []).filter(
+      (w) => w && remoteLocIds.has(w.storageId)
+    );
     const remoteLastByProv =
       remote?.lastVaultByProvider && typeof remote.lastVaultByProvider === 'object'
         ? remote.lastVaultByProvider
         : {};
 
-    // 1. Merge & deduplicate storage locations
+    // 1. Merge & deduplicate storage locations for this cloudProvider
     const locById = new Map<string, StorageLocationConfig>();
     const locKeyToId = new Map<string, string>();
     const locIdRemap = new Map<string, string>();
@@ -1366,11 +1622,11 @@ export class VaultManager {
     };
 
     remoteLocs.forEach(addLoc);
-    localLocs.forEach(addLoc);
+    localCloudLocs.forEach(addLoc);
 
-    // 2. Merge & deduplicate vault descriptors
+    // 2. Merge & deduplicate vault descriptors for this cloudProvider
     const descById = new Map<string, KeyVaultDescriptor>();
-    [...remoteDescs, ...localDescs].forEach((d) => {
+    [...remoteDescs, ...localCloudDescs].forEach((d) => {
       if (!d?.id) return;
       const existing = descById.get(d.id);
       if (!existing) {
@@ -1384,13 +1640,14 @@ export class VaultManager {
       }
     });
 
-    // 3. Merge & deduplicate workspaces
+    // 3. Merge & deduplicate workspaces for this cloudProvider
     const wsById = new Map<string, WorkspaceConfig>();
     const wsKeyToId = new Map<string, string>();
 
     const addWs = (ws: WorkspaceConfig) => {
       if (!ws?.id) return;
       const mappedStorageId = locIdRemap.get(ws.storageId) || ws.storageId;
+      if (!locById.has(mappedStorageId)) return;
       const normalized: WorkspaceConfig = { ...ws, storageId: mappedStorageId };
       const semanticKey = `${mappedStorageId}::${(ws.name || '').trim().toLowerCase()}`;
 
@@ -1411,71 +1668,71 @@ export class VaultManager {
     };
 
     remoteWs.forEach(addWs);
-    localWs.forEach(addWs);
+    localCloudWs.forEach(addWs);
 
-    const mergedLocs = Array.from(locById.values());
-    const mergedDescs = Array.from(descById.values());
-    const mergedWs = Array.from(wsById.values());
+    const cloudLocs = Array.from(locById.values());
+    const cloudDescs = Array.from(descById.values());
+    const cloudWs = Array.from(wsById.values());
 
-    // 4. Merge per-auth-provider last-used vault map cleanly
-    const mergedLastByProv: LastVaultByProviderMap = {};
-    const providersList: AuthProvider[] = ['google', 'microsoft', 'apple', 'local'];
-    for (const p of providersList) {
-      const remId = remoteLastByProv[p];
-      const locId = localLastByProv[p];
-      if (remId && descById.has(remId)) {
-        mergedLastByProv[p] = remId;
-      } else if (locId && descById.has(locId)) {
-        mergedLastByProv[p] = locId;
-      }
-    }
-    // Seed current cloud provider slot from remote.activeVaultDescriptorId if absent
-    const currentAuth = this.getCurrentAuthProvider();
-    if (
-      !mergedLastByProv[currentAuth] &&
-      remote?.activeVaultDescriptorId &&
-      descById.has(remote.activeVaultDescriptorId)
-    ) {
-      const candidate = descById.get(remote.activeVaultDescriptorId)!;
-      if (this.isVaultCompatibleWithAuth(candidate, currentAuth)) {
-        mergedLastByProv[currentAuth] = candidate.id;
-      }
+    // 4. Update per-auth-provider pointers strictly for currentAuth
+    const localLastByProv = this.getLastVaultByProviderMap();
+    const mergedLastByProv: LastVaultByProviderMap = { ...localLastByProv };
+    const remVaultId =
+      (remoteLastByProv[currentAuth] && descById.has(remoteLastByProv[currentAuth]!)
+        ? remoteLastByProv[currentAuth]
+        : null) ||
+      (remote?.activeVaultDescriptorId && descById.has(remote.activeVaultDescriptorId)
+        ? remote.activeVaultDescriptorId
+        : null);
+    if (remVaultId) {
+      mergedLastByProv[currentAuth] = remVaultId;
+    } else if (localLastByProv[currentAuth] && descById.has(localLastByProv[currentAuth]!)) {
+      mergedLastByProv[currentAuth] = localLastByProv[currentAuth];
+    } else if (cloudDescs[0]?.id) {
+      mergedLastByProv[currentAuth] = cloudDescs[0].id;
+    } else {
+      delete mergedLastByProv[currentAuth];
     }
 
-    const mergedActiveId =
+    const wsByProvMap = this.getActiveWorkspaceByProviderMap();
+    const localProvActiveWsId = wsByProvMap[currentAuth] || null;
+    const mergedActiveCloudWsId =
       (remote?.activeWorkspaceId && wsById.has(remote.activeWorkspaceId)
         ? remote.activeWorkspaceId
         : null) ||
-      (localActiveId && wsById.has(localActiveId) ? localActiveId : null) ||
-      mergedWs[0]?.id ||
-      null;
-    const mergedActiveVaultId =
-      mergedLastByProv[currentAuth] ||
-      (remote?.activeVaultDescriptorId && descById.has(remote.activeVaultDescriptorId)
-        ? remote.activeVaultDescriptorId
-        : null) ||
-      (localActiveVaultId && descById.has(localActiveVaultId) ? localActiveVaultId : null) ||
-      mergedDescs[0]?.id ||
+      (localProvActiveWsId && wsById.has(localProvActiveWsId) ? localProvActiveWsId : null) ||
+      cloudWs[0]?.id ||
       null;
 
+    if (mergedActiveCloudWsId) {
+      wsByProvMap[currentAuth] = mergedActiveCloudWsId;
+    } else {
+      delete wsByProvMap[currentAuth];
+    }
+    this.writeActiveWorkspaceByProviderMap(wsByProvMap);
+
+    const mergedActiveVaultId = mergedLastByProv[currentAuth] || null;
+
+    // Persist combined local cache (preserving other providers locally)
     this.writeMetadataCache(
-      mergedLocs,
-      mergedDescs,
-      mergedWs,
-      mergedActiveId,
+      [...cloudLocs, ...otherLocs],
+      [...cloudDescs, ...otherDescs],
+      [...cloudWs, ...otherWs],
+      mergedActiveCloudWsId,
       mergedActiveVaultId,
       mergedLastByProv
     );
 
-    const payload: CloudWorkspaceCachePayload = {
+    // Push ONLY this cloudProvider's clean, isolated data to this cloudProvider's saar_cache/workspaces.json
+    const cloudPayload: CloudWorkspaceCachePayload = {
       version: '2.0',
       updatedAt: new Date().toISOString(),
-      activeWorkspaceId: mergedActiveId,
+      activeWorkspaceId: mergedActiveCloudWsId,
       activeVaultDescriptorId: mergedActiveVaultId,
-      lastVaultByProvider: mergedLastByProv,
-      storageLocations: mergedLocs,
-      vaultDescriptors: mergedDescs,
-      workspaces: mergedWs,
+      lastVaultByProvider: mergedActiveVaultId ? { [currentAuth]: mergedActiveVaultId } : {},
+      storageLocations: cloudLocs,
+      vaultDescriptors: cloudDescs,
+      workspaces: cloudWs,
     };
 
     const remoteSignature = remote
@@ -1488,21 +1745,21 @@ export class VaultManager {
           workspaces: remote.workspaces || [],
         })
       : '';
-    const mergedSignature = JSON.stringify({
-      activeWorkspaceId: mergedActiveId,
-      activeVaultDescriptorId: mergedActiveVaultId,
-      lastVaultByProvider: mergedLastByProv,
-      storageLocations: mergedLocs,
-      vaultDescriptors: mergedDescs,
-      workspaces: mergedWs,
+    const cleanSignature = JSON.stringify({
+      activeWorkspaceId: cloudPayload.activeWorkspaceId,
+      activeVaultDescriptorId: cloudPayload.activeVaultDescriptorId,
+      lastVaultByProvider: cloudPayload.lastVaultByProvider,
+      storageLocations: cloudPayload.storageLocations,
+      vaultDescriptors: cloudPayload.vaultDescriptors,
+      workspaces: cloudPayload.workspaces,
     });
 
-    if (!remote || remoteSignature !== mergedSignature) {
+    if (!remote || remoteSignature !== cleanSignature) {
       try {
         await this.storage.writeJsonToRootFolder(
           this.cacheFolderName,
           CLOUD_CACHE_FILENAME,
-          payload,
+          cloudPayload,
           cloudProvider
         );
       } catch {
@@ -1510,22 +1767,35 @@ export class VaultManager {
       }
     }
 
-    return { workspaces: mergedWs, synced: true, provider: cloudProvider };
+    return { workspaces: this.listWorkspaces(currentAuth), synced: true, provider: cloudProvider };
   }
 
   public async pushWorkspacesToCloud(): Promise<boolean> {
     const cloudProvider = this.getActiveCloudStorageProvider();
     if (!cloudProvider || !this.storage) return false;
+    const currentAuth = this.getCurrentAuthProvider();
+
+    const cloudLocs = this.listStorageLocations().filter((l) => l.provider === cloudProvider);
+    const cloudLocIds = new Set(cloudLocs.map((l) => l.id));
+    const cloudDescs = this.listVaultDescriptors().filter((d) => d.storageProvider === cloudProvider);
+    const cloudWs = this.listAllWorkspacesRaw().filter((w) => cloudLocIds.has(w.storageId));
+    const activeWs = this.getActiveWorkspace();
+    const activeCloudWsId = activeWs && cloudLocIds.has(activeWs.storageId) ? activeWs.id : cloudWs[0]?.id || null;
+    const activeVault = this.getActiveVaultDescriptor();
+    const activeCloudVaultId =
+      activeVault && activeVault.storageProvider === cloudProvider
+        ? activeVault.id
+        : cloudDescs[0]?.id || null;
 
     const payload: CloudWorkspaceCachePayload = {
       version: '2.0',
       updatedAt: new Date().toISOString(),
-      activeWorkspaceId: this.getActiveWorkspace()?.id || null,
-      activeVaultDescriptorId: this.getActiveVaultDescriptor()?.id || null,
-      lastVaultByProvider: this.getLastVaultByProviderMap(),
-      storageLocations: this.listStorageLocations(),
-      vaultDescriptors: this.listVaultDescriptors(),
-      workspaces: this.listWorkspaces(),
+      activeWorkspaceId: activeCloudWsId,
+      activeVaultDescriptorId: activeCloudVaultId,
+      lastVaultByProvider: activeCloudVaultId ? { [currentAuth]: activeCloudVaultId } : {},
+      storageLocations: cloudLocs,
+      vaultDescriptors: cloudDescs,
+      workspaces: cloudWs,
     };
 
     try {
