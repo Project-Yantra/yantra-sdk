@@ -55,3 +55,4 @@ export function createYantraEnvelope<T>(
     payload: isWrapped ? (input as { payload: T }).payload : (input as T),
   };
 }
+export * from './slice-b.exports';
