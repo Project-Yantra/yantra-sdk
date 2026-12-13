@@ -6,6 +6,7 @@ export type { EncryptedPayload } from '../types.js';
 export interface YantraAuthConfig {
   googleClientId?: string;
   microsoftClientId?: string;
+  remoteConfigUrl?: string;
   redirectUri?: string;
   /** Live HTTPS PWA URL used as the OAuth redirect bridge when running inside a Capacitor APK */
   apkBridgeRedirectUri?: string;
@@ -47,6 +48,7 @@ const OAUTH_CONFIG_KEY = 'sutra_oauth_client_config_v2';
 const DEFAULT_STORAGE_KEY = 'sutra_default_storage_v2';
 const DEFAULT_APK_BRIDGE_URI = 'https://project-vayga.github.io/Ekam/';
 const DEFAULT_APK_SCHEME = 'saar';
+const DEFAULT_REMOTE_OAUTH_URL = 'https://project-yantra.github.io/yantra-sdk/oauth-config.json';
 const MS_TOKEN_ENDPOINT = 'https://login.microsoftonline.com/common/oauth2/v2.0/token';
 const MS_SCOPES = ['openid', 'profile', 'email', 'offline_access', 'User.Read', 'Files.ReadWrite'];
 
@@ -219,6 +221,7 @@ export class YantraAuth {
         config.apkBridgeRedirectUri ||
         readViteEnv('VITE_APK_OAUTH_REDIRECT_URI') ||
         DEFAULT_APK_BRIDGE_URI,
+      remoteConfigUrl: config.remoteConfigUrl || DEFAULT_REMOTE_OAUTH_URL,
       apkCustomScheme: config.apkCustomScheme || DEFAULT_APK_SCHEME,
       adminEmails: config.adminEmails || [],
     };
@@ -768,9 +771,12 @@ export class YantraAuth {
         (typeof window !== 'undefined' ? window.location.origin + window.location.pathname : '');
 
     if (provider === 'google') {
+      if (!this.config.googleClientId && this.config.remoteConfigUrl) {
+        await loadRemoteOAuthConfig(this.config.remoteConfigUrl, this);
+      }
       if (!this.config.googleClientId) {
         throw new Error(
-          'Google Client ID is not configured. Open Advanced OAuth Settings below to enter your Google Client ID.'
+          'Google Client ID is not configured. Ensure docs/oauth-config.json has your googleClientId and is live on GitHub Pages.'
         );
       }
       const scopes = [
@@ -794,9 +800,12 @@ export class YantraAuth {
     }
 
     if (provider === 'microsoft') {
+      if (!this.config.microsoftClientId && this.config.remoteConfigUrl) {
+        await loadRemoteOAuthConfig(this.config.remoteConfigUrl, this);
+      }
       if (!this.config.microsoftClientId) {
         throw new Error(
-          'Microsoft Client ID is not configured. Open Advanced OAuth Settings below to enter your Microsoft Client ID.'
+          'Microsoft Client ID is not configured. Ensure docs/oauth-config.json has your microsoftClientId and is live on GitHub Pages.'
         );
       }
       const { verifier, challenge } = await generatePkcePair();
