@@ -56,3 +56,5 @@ export function createYantraEnvelope<T>(
   };
 }
 export * from './slice-b.exports';
+export * from './sketch/index.js';
+export * from './sticky/index.js';
