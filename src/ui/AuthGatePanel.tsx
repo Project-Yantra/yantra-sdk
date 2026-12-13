@@ -61,7 +61,6 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
   const [microsoftClientId, setMicrosoftClientId] = useState(
     oauthCfg.microsoftClientId || getEnvVar('VITE_MICROSOFT_CLIENT_ID')
   );
-  const [showAdvanced, setShowAdvanced] = useState(false);
   const [error, setError] = useState('');
 
   // Automatically advance to Workspace screen when deep-link OAuth completes
@@ -79,11 +78,18 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
       const msg = (evt as CustomEvent<string>).detail;
       if (msg) setError(msg);
     };
+    const handleRemoteCfg = () => {
+      const latest = auth.getOAuthConfig();
+      if (latest.googleClientId) setGoogleClientId(latest.googleClientId);
+      if (latest.microsoftClientId) setMicrosoftClientId(latest.microsoftClientId);
+    };
     window.addEventListener('yantra:auth-updated', handleAuthUpdated);
     window.addEventListener('yantra:auth-error', handleAuthError);
+    window.addEventListener('yantra:oauth-config-updated', handleRemoteCfg);
     return () => {
       window.removeEventListener('yantra:auth-updated', handleAuthUpdated);
       window.removeEventListener('yantra:auth-error', handleAuthError);
+      window.removeEventListener('yantra:oauth-config-updated', handleRemoteCfg);
     };
   }, [auth, onAuthenticated]);
 
@@ -99,7 +105,6 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
     } catch (err) {
       setError((err as Error).message);
       if (provider === 'google' || provider === 'microsoft') {
-        setShowAdvanced(true);
       }
     }
   };
@@ -293,76 +298,7 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
           </div>
         )}
 
-        <div style={{ marginTop: '16px' }}>
-          <button
-            type="button"
-            onClick={() => setShowAdvanced((s) => !s)}
-            style={{
-              background: 'none',
-              border: 'none',
-              padding: 0,
-              fontFamily: YANTRA_THEME.monoFont,
-              fontSize: '10.5px',
-              color: YANTRA_THEME.rudraksha,
-              cursor: 'pointer',
-              letterSpacing: '0.04em',
-            }}
-          >
-            {showAdvanced ? '▾' : '▸'} ADVANCED: OAUTH CLIENT IDS
-          </button>
-
-          {showAdvanced && (
-            <div
-              style={{
-                marginTop: '10px',
-                padding: '12px',
-                background: YANTRA_THEME.vibhuti,
-                border: `1px solid ${YANTRA_THEME.border}`,
-                borderRadius: '8px',
-                display: 'grid',
-                gap: '10px',
-              }}
-            >
-              <label style={{ display: 'grid', gap: '4px', fontSize: '13.5px', fontWeight: 600 }}>
-                <span>Google OAuth Client ID</span>
-                <input
-                  type="text"
-                  value={googleClientId}
-                  onChange={(e) => setGoogleClientId(e.target.value)}
-                  placeholder="xxxx.apps.googleusercontent.com"
-                  style={{
-                    padding: '8px 10px',
-                    borderRadius: '6px',
-                    border: `1px solid ${YANTRA_THEME.border}`,
-                    background: YANTRA_THEME.shweta,
-                    color: YANTRA_THEME.masi,
-                    fontFamily: YANTRA_THEME.monoFont,
-                    fontSize: '11.5px',
-                  }}
-                />
-              </label>
-
-              <label style={{ display: 'grid', gap: '4px', fontSize: '13.5px', fontWeight: 600 }}>
-                <span>Microsoft OAuth Client ID</span>
-                <input
-                  type="text"
-                  value={microsoftClientId}
-                  onChange={(e) => setMicrosoftClientId(e.target.value)}
-                  placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-                  style={{
-                    padding: '8px 10px',
-                    borderRadius: '6px',
-                    border: `1px solid ${YANTRA_THEME.border}`,
-                    background: YANTRA_THEME.shweta,
-                    color: YANTRA_THEME.masi,
-                    fontFamily: YANTRA_THEME.monoFont,
-                    fontSize: '11.5px',
-                  }}
-                />
-              </label>
-            </div>
-          )}
-        </div>
+        
 
         <div
           style={{
@@ -407,8 +343,7 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
               color: YANTRA_THEME.mutedText,
             }}
           >
-            <YantraSealMark size={16} />
-            <span>SECURED BY YANTRA · ZERO-SERVER BYOK</span>
+            <span>PRIVATE · LOCAL-FIRST · YOUR CLOUD STORAGE</span>
           </div>
         </div>
       </div>
