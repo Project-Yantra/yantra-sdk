@@ -96,16 +96,16 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
   const handleSignIn = async (provider: AuthProvider) => {
     setError('');
     try {
-      auth.setOAuthConfig({
-        googleClientId: googleClientId.trim(),
-        microsoftClientId: microsoftClientId.trim(),
-      });
+      if (googleClientId.trim() || microsoftClientId.trim()) {
+        auth.setOAuthConfig({
+          ...(googleClientId.trim() ? { googleClientId: googleClientId.trim() } : {}),
+          ...(microsoftClientId.trim() ? { microsoftClientId: microsoftClientId.trim() } : {}),
+        });
+      }
       await auth.signIn(provider);
       onAuthenticated();
     } catch (err) {
       setError((err as Error).message);
-      if (provider === 'google' || provider === 'microsoft') {
-      }
     }
   };
 
