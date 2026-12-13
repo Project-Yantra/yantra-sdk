@@ -143,6 +143,60 @@ function mountApkReturnOverlay(deepLink: string): void {
   }
 }
 
+
+export interface RemoteOAuthConfigResponse {
+  googleClientId?: string;
+  microsoftClientId?: string;
+  redirectUri?: string;
+  apkBridgeRedirectUri?: string;
+  apkCustomScheme?: string;
+}
+
+const REMOTE_OAUTH_CACHE_KEY = 'yantra_remote_oauth_config_v1';
+
+export async function loadRemoteOAuthConfig(
+  configUrl: string,
+  authInstance?: YantraAuth
+): Promise<RemoteOAuthConfigResponse | null> {
+  if (!configUrl || typeof fetch === 'undefined') return null;
+  try {
+    const res = await fetch(configUrl, { cache: 'no-store' });
+    if (!res.ok) return null;
+    const data = (await res.json()) as RemoteOAuthConfigResponse;
+    if (data && typeof data === 'object') {
+      try {
+        localStorage.setItem(REMOTE_OAUTH_CACHE_KEY, JSON.stringify(data));
+      } catch {
+        // ignore storage quota
+      }
+      if (authInstance && (data.googleClientId || data.microsoftClientId)) {
+        authInstance.setOAuthConfig({
+          googleClientId: data.googleClientId,
+          microsoftClientId: data.microsoftClientId,
+        });
+      }
+      return data;
+    }
+  } catch {
+    try {
+      const cached = localStorage.getItem(REMOTE_OAUTH_CACHE_KEY);
+      if (cached) {
+        const parsed = JSON.parse(cached) as RemoteOAuthConfigResponse;
+        if (authInstance && (parsed.googleClientId || parsed.microsoftClientId)) {
+          authInstance.setOAuthConfig({
+            googleClientId: parsed.googleClientId,
+            microsoftClientId: parsed.microsoftClientId,
+          });
+        }
+        return parsed;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
 export class YantraAuth {
   private session: SessionWithPicture | null = null;
   private config: YantraAuthConfig;
@@ -168,6 +222,20 @@ export class YantraAuth {
       apkCustomScheme: config.apkCustomScheme || DEFAULT_APK_SCHEME,
       adminEmails: config.adminEmails || [],
     };
+    try {
+      const cachedRemote = localStorage.getItem(REMOTE_OAUTH_CACHE_KEY);
+      if (cachedRemote) {
+        const parsed = JSON.parse(cachedRemote) as RemoteOAuthConfigResponse;
+        if (!this.config.googleClientId && parsed.googleClientId) {
+          this.config.googleClientId = parsed.googleClientId.trim();
+        }
+        if (!this.config.microsoftClientId && parsed.microsoftClientId) {
+          this.config.microsoftClientId = parsed.microsoftClientId.trim();
+        }
+      }
+    } catch {
+      // ignore
+    }
     this.restoreSession();
     void this.handleBrowserOAuthCallback();
     this.registerCapacitorDeepLinkListener();
