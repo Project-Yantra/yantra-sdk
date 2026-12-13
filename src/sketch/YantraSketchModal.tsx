@@ -94,7 +94,7 @@ export const YantraSketchModal: React.FC<YantraSketchModalProps> = ({
         }}
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <strong style={{ fontSize: 16 }}>Yantra Sketch (Apple Pencil / Touch)</strong>
+          <strong style={{ fontSize: 16 }}>Freehand Sketch (Apple Pencil / Touch)</strong>
           <button type="button" onClick={onCancel} style={{ padding: '4px 10px', cursor: 'pointer' }}>
             ✕
           </button>
