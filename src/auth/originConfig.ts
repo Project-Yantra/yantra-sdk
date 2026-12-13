@@ -44,7 +44,7 @@ export function resolveOAuthEndpoints(
 
   const origin =
     config.webOriginOverride ||
-    (typeof window !== 'undefined' ? window.location.origin : 'https://project-sutra.github.io');
+    (typeof window !== 'undefined' ? window.location.origin : 'https://project-vayga.github.io');
 
   // GitHub Pages SPA-safe redirect: land on the app root with basePath preserved
   const appRoot = `${origin.replace(/\/$/, '')}${basePath}`;
