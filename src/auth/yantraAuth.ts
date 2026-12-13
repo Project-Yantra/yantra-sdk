@@ -45,7 +45,7 @@ interface CapGlobal {
 const SESSION_STORAGE_KEY = 'sutra_auth_session_v2';
 const OAUTH_CONFIG_KEY = 'sutra_oauth_client_config_v2';
 const DEFAULT_STORAGE_KEY = 'sutra_default_storage_v2';
-const DEFAULT_APK_BRIDGE_URI = 'https://project-sutra.github.io/Ekam/';
+const DEFAULT_APK_BRIDGE_URI = 'https://project-vayga.github.io/Ekam/';
 const DEFAULT_APK_SCHEME = 'saar';
 const MS_TOKEN_ENDPOINT = 'https://login.microsoftonline.com/common/oauth2/v2.0/token';
 const MS_SCOPES = ['openid', 'profile', 'email', 'offline_access', 'User.Read', 'Files.ReadWrite'];
