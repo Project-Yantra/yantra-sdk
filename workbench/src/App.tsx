@@ -837,6 +837,7 @@ export const App: React.FC = () => {
         </div>
 
         {/* 4-Tab Navigation mirroring Saar's Keys Architecture */}
+        {session && (
         <nav style={{ display: 'flex', gap: 6, flexWrap: 'wrap', borderTop: '1px solid #353940', paddingTop: 10 }}>
           {(
             [
@@ -869,10 +870,11 @@ export const App: React.FC = () => {
             );
           })}
         </nav>
+        )}
       </header>
 
-      {/* Account Sign-In Gate (shown when signed out) */}
-      {!session && (
+      {/* Account Sign-In Gate (blocks all tabs until signed in or offline mode selected) */}
+      {!session ? (
         <AuthGatePanel
           auth={workbenchAuth}
           appTitle="Yantra SDK Workbench"
@@ -881,8 +883,8 @@ export const App: React.FC = () => {
             void workbenchAuth.signIn('local').then(bump);
           }}
         />
-      )}
-
+      ) : (
+        <>
       {/* TAB 1: Live Yantra Kosh Model Registry (SDK Component) */}
       {activeTab === 'registry' && (
         <ModelRegistryPanel
@@ -1432,6 +1434,9 @@ export const App: React.FC = () => {
             <TraceTable trace={testTrace} />
           </section>
         </div>
+      )}
+
+        </>
       )}
 
       {/* SDK Key Vault Unlock / Create / Scan Modal */}
