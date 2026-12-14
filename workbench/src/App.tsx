@@ -9,17 +9,33 @@ import {
   YantraMediaDescriptor
 } from '@yantra-runtime';
 import {
-  AuthGatePanel,
+  AuthGatePanel as _AuthGatePanel,
   ByodStorage,
-  KeyVaultUnlockModal,
-  ModelRegistryPanel,
+  KeyVaultUnlockModal as _KeyVaultUnlockModal,
+  ModelRegistryPanel as _ModelRegistryPanel,
   RegistryModel,
   VaultManager,
-  VaultPanel,
+  VaultPanel as _VaultPanel,
   YANTRA_THEME,
   YantraAuth,
-  YantraSealMark
+  YantraSealMark as _YantraSealMark
 } from '@yantra-sdk';
+
+const AuthGatePanel = _AuthGatePanel as unknown as React.ComponentType<
+  React.ComponentProps<typeof _AuthGatePanel>
+>;
+const ModelRegistryPanel = _ModelRegistryPanel as unknown as React.ComponentType<
+  React.ComponentProps<typeof _ModelRegistryPanel>
+>;
+const VaultPanel = _VaultPanel as unknown as React.ComponentType<
+  React.ComponentProps<typeof _VaultPanel>
+>;
+const KeyVaultUnlockModal = _KeyVaultUnlockModal as unknown as React.ComponentType<
+  React.ComponentProps<typeof _KeyVaultUnlockModal>
+>;
+const YantraSealMark = _YantraSealMark as unknown as React.ComponentType<
+  React.ComponentProps<typeof _YantraSealMark>
+>;
 
 registerLocalOnnxLoader(async () => {
   const mod = await import('@huggingface/transformers');
@@ -837,6 +853,9 @@ export const App: React.FC = () => {
           auth={workbenchAuth}
           appTitle="Yantra SDK Workbench"
           onAuthenticated={bump}
+          onContinueOffline={() => {
+            void workbenchAuth.signIn('local').then(bump);
+          }}
         />
       )}
 
