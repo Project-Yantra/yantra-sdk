@@ -836,7 +836,6 @@ export const App: React.FC = () => {
         <AuthGatePanel
           auth={workbenchAuth}
           appTitle="Yantra SDK Workbench"
-          subtitle="Sign in with Google or Microsoft to connect your cloud Key Vault and live Kosh roster."
           onAuthenticated={bump}
         />
       )}
