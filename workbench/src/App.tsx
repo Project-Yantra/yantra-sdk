@@ -21,21 +21,11 @@ import {
   YantraSealMark as _YantraSealMark
 } from '@yantra-sdk';
 
-const AuthGatePanel = _AuthGatePanel as unknown as React.ComponentType<
-  React.ComponentProps<typeof _AuthGatePanel>
->;
-const ModelRegistryPanel = _ModelRegistryPanel as unknown as React.ComponentType<
-  React.ComponentProps<typeof _ModelRegistryPanel>
->;
-const VaultPanel = _VaultPanel as unknown as React.ComponentType<
-  React.ComponentProps<typeof _VaultPanel>
->;
-const KeyVaultUnlockModal = _KeyVaultUnlockModal as unknown as React.ComponentType<
-  React.ComponentProps<typeof _KeyVaultUnlockModal>
->;
-const YantraSealMark = _YantraSealMark as unknown as React.ComponentType<
-  React.ComponentProps<typeof _YantraSealMark>
->;
+const AuthGatePanel = _AuthGatePanel as unknown as React.FC<Record<string, unknown>>;
+const ModelRegistryPanel = _ModelRegistryPanel as unknown as React.FC<Record<string, unknown>>;
+const VaultPanel = _VaultPanel as unknown as React.FC<Record<string, unknown>>;
+const KeyVaultUnlockModal = _KeyVaultUnlockModal as unknown as React.FC<Record<string, unknown>>;
+const YantraSealMark = _YantraSealMark as unknown as React.FC<Record<string, unknown>>;
 
 registerLocalOnnxLoader(async () => {
   const mod = await import('@huggingface/transformers');
@@ -874,7 +864,7 @@ export const App: React.FC = () => {
           auth={workbenchAuth}
           vaultManager={workbenchVault}
           onVaultStateChange={bump}
-          onOpenKeyVaultModal={(reason) => {
+          onOpenKeyVaultModal={(reason?: string) => {
             setVaultModalReason(reason || '');
             setVaultModalOpen(true);
           }}
