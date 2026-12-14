@@ -8,7 +8,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@yantra-runtime': path.resolve(__dirname, '../src/runtime'),
-      '@yantra-sdk': path.resolve(__dirname, '../dist/index.js')
+      '@yantra-sdk': path.resolve(__dirname, '../src/index.ts')
     }
   },
   server: {
