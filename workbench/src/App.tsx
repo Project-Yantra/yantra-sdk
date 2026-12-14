@@ -5,9 +5,19 @@ import {
   KoshCatalog,
   KoshModelSpec,
   preloadLocalOnnxModel,
+  registerLocalOnnxLoader,
   TaskAttemptTrace,
   YantraMediaDescriptor
 } from '@yantra-runtime';
+
+registerLocalOnnxLoader(async () => {
+  const mod = await import('@huggingface/transformers');
+  return {
+    pipeline: mod.pipeline as unknown as NonNullable<
+      Awaited<ReturnType<Parameters<typeof registerLocalOnnxLoader>[0]>>['pipeline']
+    >
+  };
+});
 
 const STAGING_CATALOG_URL =
   'https://raw.githubusercontent.com/Project-Yantra/kosh/main/catalog-staging.json';
