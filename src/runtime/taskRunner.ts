@@ -1651,11 +1651,7 @@ export function createYantraTaskRunner(
             out = await runOpenAiChatAdapter(
               target,
               input.systemPrompt,
-              `${input.userPrompt ? input.userPrompt + '
-
-' : ''}File: ${input.media.title}
-
-${docText}`,
+              `${input.userPrompt ? `${input.userPrompt}\n\n` : ''}File: ${input.media.title}\n\n${docText}`,
               input.signal
             );
           } else if (
