@@ -7,7 +7,8 @@ export default defineConfig({
   plugins: [react()],
   resolve: {
     alias: {
-      '@yantra-runtime': path.resolve(__dirname, '../src/runtime')
+      '@yantra-runtime': path.resolve(__dirname, '../src/runtime'),
+      '@yantra-sdk': path.resolve(__dirname, '../dist/index.js')
     }
   },
   server: {

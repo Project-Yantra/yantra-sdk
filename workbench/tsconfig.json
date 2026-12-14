@@ -23,6 +23,9 @@
       ],
       "@yantra-runtime/*": [
         "../src/runtime/*"
+      ],
+      "@yantra-sdk": [
+        "../dist/index.d.ts"
       ]
     }
   },
