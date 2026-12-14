@@ -776,6 +776,21 @@ export const App: React.FC = () => {
           </div>
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            {session && (
+              <span
+                style={{
+                  fontFamily: YANTRA_THEME.monoFont,
+                  fontSize: 11,
+                  padding: '4px 9px',
+                  borderRadius: 6,
+                  background: '#2C3035',
+                  color: '#E8E2D5'
+                }}
+              >
+                {session.email} ({session.provider})
+              </span>
+            )}
+
             <span
               style={{
                 fontFamily: YANTRA_THEME.monoFont,
@@ -786,7 +801,7 @@ export const App: React.FC = () => {
                 color: '#FFFFFF'
               }}
             >
-              VAULT: {vaultStatus.toUpperCase()} · {runnableModels.length} RUNNABLE MODELS
+              VAULT: {vaultStatus.toUpperCase()} · {runnableModels.length} RUNNABLE
             </span>
 
             <button
@@ -799,6 +814,25 @@ export const App: React.FC = () => {
             >
               {vaultStatus === 'unlocked' ? 'Manage Key Vault' : 'Unlock Key Vault'}
             </button>
+
+            {session && (
+              <button
+                type="button"
+                style={{
+                  ...btnStyle,
+                  background: '#2C3035',
+                  color: '#FFFFFF',
+                  borderColor: '#484D54'
+                }}
+                onClick={() => {
+                  workbenchVault.lockVault();
+                  workbenchAuth.signOut();
+                  bump();
+                }}
+              >
+                Sign Out
+              </button>
+            )}
           </div>
         </div>
 
