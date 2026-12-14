@@ -277,31 +277,45 @@ export function verifyUnicodeScript(
 // On-Device ONNX Runtime Cache (local_onnx wire protocol)
 // ============================================================================
 
+export type OnnxTransformersLoader = () => Promise<{
+  pipeline?: (
+    task: string,
+    model: string,
+    opts?: Record<string, unknown>
+  ) => Promise<(audio: Float32Array, opts?: Record<string, unknown>) => Promise<{ text?: string }>>;
+}>;
+
+let registeredOnnxLoader: OnnxTransformersLoader | null = null;
 let cachedOnnxModelId = '';
 let cachedOnnxPipeline:
   | ((audio: Float32Array, opts?: Record<string, unknown>) => Promise<{ text?: string }>)
   | null = null;
 
+/**
+ * Registers the host app's bundled `@huggingface/transformers` module so Vite/Rollup
+ * can bundle ONNX Whisper cleanly without forcing a hard dependency on the core SDK.
+ */
+export function registerLocalOnnxLoader(loader: OnnxTransformersLoader): void {
+  registeredOnnxLoader = loader;
+}
+
 export async function preloadLocalOnnxModel(
   modelId: string,
   onProgress?: (msg: string) => void
 ): Promise<string> {
-  const dynamicImport = new Function('m', 'return import(m)') as (
-    mod: string
-  ) => Promise<{
-    pipeline?: (
-      task: string,
-      model: string,
-      opts?: Record<string, unknown>
-    ) => Promise<(audio: Float32Array, opts?: Record<string, unknown>) => Promise<{ text?: string }>>;
-  }>;
-
   let transformers;
   try {
-    transformers = await dynamicImport('@huggingface/transformers');
+    if (registeredOnnxLoader) {
+      transformers = await registeredOnnxLoader();
+    } else {
+      const dynamicImport = new Function('m', 'return import(m)') as (
+        mod: string
+      ) => ReturnType<OnnxTransformersLoader>;
+      transformers = await dynamicImport('@huggingface/transformers');
+    }
   } catch {
     throw new Error(
-      'On-device ONNX runtime (@huggingface/transformers) is not bundled in this build.'
+      'On-device ONNX runtime (@huggingface/transformers) is not registered or bundled in this app.'
     );
   }
   if (!transformers?.pipeline) {
