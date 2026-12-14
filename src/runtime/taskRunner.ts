@@ -2,7 +2,9 @@ import {
   decodeBlobTo16kMonoFloat32,
   sliceAudioToWavChunks
 } from './mediaStore';
+import type { VaultManager } from '../vault/VaultManager.js';
 import {
+  AnalyzeMediaTaskInput,
   KoshCatalog,
   KoshModelSpec,
   KoshProviderSpec,
@@ -19,16 +21,139 @@ import {
 } from './taskTypes';
 
 export interface YantraTaskRunnerOptions {
-  /** Supplies the active Kosh catalog (supports switching live vs. staging in Workbench) */
-  getCatalog: () => KoshCatalog | Promise<KoshCatalog>;
-  /** Resolves the decrypted BYOK API key for a provider ID */
-  getProviderKey: (providerId: string) => string | undefined;
+  /** Preferred: bind directly to VaultManager (live Kosh catalog + selected roster + Vault keys) */
+  vaultManager?: VaultManager;
+  /** Optional override catalog supplier (used only if vaultManager is not passed) */
+  getCatalog?: () => KoshCatalog | Promise<KoshCatalog>;
+  /** Optional override key lookup (used only if vaultManager is not passed) */
+  getProviderKey?: (providerId: string) => string | undefined;
   /** Optional roster filter: when provided, only models toggled ON in ModelRegistryPanel are considered */
   isModelSelected?: (modelId: string) => boolean;
-  /** Canonical media store for resolving audio blobs */
+  /** Canonical media store for resolving audio/document/image/video blobs */
   mediaStore: YantraMediaStore;
   /** Optional offline override check */
   isOffline?: () => boolean;
+}
+
+async function catalogFromVaultManager(vault: VaultManager): Promise<KoshCatalog> {
+  const globalCat = await vault.fetchGlobalCatalog(false);
+  const providers: KoshProviderSpec[] = [];
+
+  for (const lab of globalCat.labs || []) {
+    const ep = vault.getProviderEndpointConfig(lab.id);
+    const defaultWireProtocol =
+      lab.protocol === 'local'
+        ? 'local_onnx'
+        : lab.protocol === 'sarvam'
+        ? 'multipart_stt'
+        : lab.protocol === 'google-gemini'
+        ? 'gemini_generate'
+        : 'openai_chat';
+
+    const models: KoshModelSpec[] = (lab.models || [])
+      .filter((m) => m.enabled)
+      .map((m) => {
+        const idLow = m.id.toLowerCase();
+        const caps = new Set<RuntimeModelCapability>();
+        for (const c of m.capabilities || []) {
+          if (c === 'transcription') caps.add('stt');
+          if (c === 'audio') caps.add('multimodal_audio');
+          if (c === 'vision') {
+            caps.add('vision');
+            caps.add('document');
+            caps.add('video');
+          }
+          if (c === 'chat' || c === 'reasoning') {
+            caps.add('text');
+            caps.add('polish');
+            if (lab.protocol === 'google-gemini') {
+              caps.add('vision');
+              caps.add('document');
+              caps.add('video');
+            }
+          }
+          if (c === 'translation') caps.add('translate');
+          if (c === 'offline') caps.add('offline');
+        }
+        if (lab.protocol === 'local') {
+          caps.add('stt');
+          caps.add('offline');
+        }
+
+        let wireProtocol = defaultWireProtocol;
+        let endpointPath: string | undefined;
+        let requestDefaults: Record<string, unknown> | undefined;
+        let chunking: { chunkSec: number; overlapSec: number; concurrency: number } | undefined;
+
+        if (idLow.includes('transcribe')) {
+          wireProtocol = 'gemini_interactions';
+          caps.add('stt');
+          caps.add('diarize');
+          requestDefaults = {
+            mode: { type: 'verbatim', timestamp_granularities: ['word'] },
+            diarizationField: 'diarization_mode',
+            diarizationValue: 'speaker'
+          };
+        } else if (lab.protocol === 'sarvam') {
+          if (idLow.includes('dictate')) {
+            wireProtocol = 'multipart_stt';
+            endpointPath = '/v2/dictate';
+            caps.add('stt');
+            caps.add('polish_dual_output');
+            chunking = { chunkSec: 25, overlapSec: 1.5, concurrency: 3 };
+            requestDefaults = { mode: 'codemix', languageFallback: 'auto' };
+          } else if (idLow.includes('saaras') || idLow.includes('saarika') || caps.has('stt')) {
+            wireProtocol = 'multipart_stt';
+            endpointPath = '/speech-to-text';
+            caps.add('stt');
+            caps.add('diarize');
+            chunking = { chunkSec: 25, overlapSec: 1.5, concurrency: 3 };
+            requestDefaults = {
+              mode: 'codemix',
+              languageFallback: 'unknown',
+              diarizationField: 'with_diarization'
+            };
+          } else {
+            wireProtocol = 'openai_chat';
+            endpointPath = '/v1/chat/completions';
+            caps.add('text');
+            caps.add('polish');
+          }
+        }
+
+        return {
+          id: m.id,
+          label: m.label,
+          providerId: lab.id,
+          wireProtocol,
+          endpointPath,
+          capabilities: Array.from(caps),
+          chunking,
+          requestDefaults
+        };
+      });
+
+    providers.push({
+      id: lab.id,
+      label: lab.name,
+      baseUrl: ep?.baseUrl || lab.baseUrl || '',
+      authHeader: ep?.authHeader || '',
+      authPrefix: ep?.authPrefix || '',
+      defaultWireProtocol,
+      filesApi:
+        lab.protocol === 'google-gemini'
+          ? { enabled: true, inlineMaxBytes: 12582912, chunkBytes: 8388608 }
+          : undefined,
+      timeoutMs: lab.id.includes('openrouter') ? 25000 : undefined,
+      models
+    });
+  }
+
+  return {
+    version: globalCat.version || '2.0.0',
+    updatedAt: globalCat.updatedAt,
+    providers
+  };
 }
 
 interface ResolvedModelTarget {
@@ -939,22 +1064,47 @@ async function runLocalOnnxAdapter(
 export function createYantraTaskRunner(
   options: YantraTaskRunnerOptions
 ): YantraTaskRunner {
+  async function resolveActiveCatalog(): Promise<KoshCatalog> {
+    if (options.getCatalog) return options.getCatalog();
+    if (options.vaultManager) return catalogFromVaultManager(options.vaultManager);
+    throw new Error('YantraTaskRunner requires either vaultManager or getCatalog.');
+  }
+
+  function resolveKey(providerId: string): string {
+    if (options.getProviderKey) return (options.getProviderKey(providerId) || '').trim();
+    if (options.vaultManager) {
+      return options.vaultManager.isVaultUnlocked()
+        ? (options.vaultManager.getProviderKey(providerId) || '').trim()
+        : '';
+    }
+    return '';
+  }
+
+  function isSelectedInRoster(modelId: string): boolean {
+    if (options.isModelSelected) return options.isModelSelected(modelId);
+    if (options.vaultManager) {
+      const selected = options.vaultManager.getSelectedModelIds();
+      return selected.includes(modelId);
+    }
+    return true;
+  }
+
   async function listKeyedCandidates(
     capabilities: RuntimeModelCapability[],
     preferredModelId?: string,
     allowLocal = false
   ): Promise<ResolvedModelTarget[]> {
-    const catalog = await options.getCatalog();
+    const catalog = await resolveActiveCatalog();
     const all: ResolvedModelTarget[] = [];
 
     for (const provider of catalog.providers) {
-      const key = (options.getProviderKey(provider.id) || '').trim();
+      const key = resolveKey(provider.id);
       const isLocal = provider.defaultWireProtocol === 'local_onnx';
       if (isLocal && !allowLocal) continue;
       if (!isLocal && !key) continue;
 
       for (const model of provider.models) {
-        if (options.isModelSelected && !options.isModelSelected(model.id)) continue;
+        if (!isSelectedInRoster(model.id)) continue;
         const matches = capabilities.some((cap) => model.capabilities.includes(cap));
         if (!matches) continue;
         all.push({
@@ -1443,6 +1593,177 @@ export function createYantraTaskRunner(
       }
 
       throw lastErr || new Error('Synthesis failed across all available models.');
+    },
+
+    async analyzeMedia(
+      input: AnalyzeMediaTaskInput
+    ): Promise<YantraTaskResult<{ markdownText: string }>> {
+      const { blob } = await options.mediaStore.resolveBlob(input.media, {
+        allowCloudFetch: true,
+        onProgress: input.onProgress
+      });
+
+      const desiredCaps: RuntimeModelCapability[] =
+        input.modality === 'video'
+          ? ['video', 'vision']
+          : input.modality === 'image'
+          ? ['vision']
+          : input.modality === 'document'
+          ? ['document', 'vision', 'text']
+          : ['multimodal_audio', 'stt'];
+
+      const candidates = await listKeyedCandidates(desiredCaps, input.preferredModelId, false);
+      if (candidates.length === 0) {
+        throw new Error(
+          `No keyed ${input.modality} model is toggled ON in Model Registry. Select a ${input.modality}-capable model in Tab 1 and unlock its key in Tab 2.`
+        );
+      }
+
+      const trace: TaskAttemptTrace[] = [];
+      let lastErr: Error | null = null;
+      const isPlainTextDoc =
+        input.modality === 'document' &&
+        (input.media.mimeType.startsWith('text/') ||
+          input.media.mimeType.includes('json') ||
+          input.media.mimeType.includes('csv') ||
+          /\.(txt|md|csv|json|xml|yaml|yml)$/i.test(input.media.title));
+
+      for (let i = 0; i < candidates.length; i++) {
+        const target = candidates[i];
+        const reason: TaskAttemptTrace['reason'] = i === 0 ? 'primary' : 'capability_escalation';
+        const t0 = Date.now();
+
+        try {
+          let out: AdapterExecutionOutput;
+
+          if (target.model.wireProtocol === 'gemini_generate') {
+            out = await runGeminiGenerateAdapter(target, {
+              systemPrompt: input.systemPrompt,
+              userText: input.userPrompt || `Analyze this ${input.modality} asset ("${input.media.title}").`,
+              audioBlob: blob,
+              audioTitle: input.media.title,
+              durationSec: input.media.durationSec,
+              signal: input.signal,
+              onProgress: input.onProgress
+            });
+          } else if (isPlainTextDoc) {
+            const docText = await blob.text();
+            out = await runOpenAiChatAdapter(
+              target,
+              input.systemPrompt,
+              `${input.userPrompt ? input.userPrompt + '
+
+' : ''}File: ${input.media.title}
+
+${docText}`,
+              input.signal
+            );
+          } else if (
+            target.model.wireProtocol === 'openai_chat' &&
+            input.modality === 'image'
+          ) {
+            const cleanBase = target.provider.baseUrl.replace(/\/+$/, '');
+            const endpointPath = target.model.endpointPath || '/chat/completions';
+            const endpoint = endpointPath.startsWith('http')
+              ? endpointPath
+              : cleanBase.endsWith('/v1') && endpointPath.startsWith('/v1/')
+              ? `${cleanBase}${endpointPath.slice(3)}`
+              : `${cleanBase}${endpointPath.startsWith('/') ? '' : '/'}${endpointPath}`;
+            const b64 = arrayBufferToBase64(await blob.arrayBuffer());
+            const mime = input.media.mimeType || 'image/png';
+            const res = await fetch(endpoint, {
+              method: 'POST',
+              signal: input.signal,
+              headers: {
+                'Content-Type': 'application/json',
+                ...buildAuthHeaders(target.provider, target.apiKey)
+              },
+              body: JSON.stringify({
+                model: target.model.id,
+                messages: [
+                  { role: 'system', content: input.systemPrompt },
+                  {
+                    role: 'user',
+                    content: [
+                      {
+                        type: 'text',
+                        text: input.userPrompt || `Analyze this image ("${input.media.title}").`
+                      },
+                      {
+                        type: 'image_url',
+                        image_url: { url: `data:${mime};base64,${b64}` }
+                      }
+                    ]
+                  }
+                ]
+              })
+            });
+            if (!res.ok) {
+              const errText = await res.text().catch(() => '');
+              throw new Error(`${target.provider.label} HTTP ${res.status}: ${errText.slice(0, 180)}`);
+            }
+            const json = (await res.json()) as {
+              model?: string;
+              choices?: Array<{ message?: { content?: string } }>;
+            };
+            out = {
+              text: (json.choices?.[0]?.message?.content || unpackCanonicalText(json)).trim(),
+              resolvedModelId: json.model?.trim() || target.model.id
+            };
+          } else {
+            throw new Error(
+              `Model "${target.model.id}" (${target.model.wireProtocol}) does not support binary ${input.modality} files.`
+            );
+          }
+
+          const durationMs = Date.now() - t0;
+          if (!out.text) {
+            trace.push({
+              providerId: target.provider.id,
+              modelId: target.model.id,
+              wireProtocol: target.model.wireProtocol,
+              reason,
+              durationMs,
+              outcome: 'empty_output'
+            });
+            continue;
+          }
+
+          const resolvedModelId = out.resolvedModelId || target.model.id;
+          trace.push({
+            providerId: target.provider.id,
+            modelId: resolvedModelId,
+            wireProtocol: target.model.wireProtocol,
+            reason,
+            durationMs,
+            outcome: 'success'
+          });
+
+          return {
+            data: { markdownText: out.text },
+            resolvedModelId,
+            resolvedProviderId: target.provider.id,
+            wireProtocol: target.model.wireProtocol,
+            isAggregator: isAggregatorProvider(target.provider),
+            displayLabel: formatDisplayLabel(resolvedModelId, target.provider),
+            trace
+          };
+        } catch (err) {
+          if (isAbortError(err) || input.signal?.aborted) throw err;
+          lastErr = err instanceof Error ? err : new Error(String(err));
+          trace.push({
+            providerId: target.provider.id,
+            modelId: target.model.id,
+            wireProtocol: target.model.wireProtocol,
+            reason,
+            durationMs: Date.now() - t0,
+            outcome: 'error',
+            detail: lastErr.message
+          });
+        }
+      }
+
+      throw lastErr || new Error(`All keyed ${input.modality} models failed.`);
     }
   };
 }
