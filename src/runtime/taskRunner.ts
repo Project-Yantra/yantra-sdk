@@ -1143,12 +1143,34 @@ export function createYantraTaskRunner(
             : 'Xenova/whisper-base'
           : input.preferredModelId;
 
-      const candidates = await listKeyedCandidates(desiredCaps, preferredOfflineId, isOffline);
+      let candidates = await listKeyedCandidates(desiredCaps, preferredOfflineId, isOffline);
+      if (candidates.length === 0 && isOffline) {
+        const offlineModelId = preferredOfflineId || 'Xenova/whisper-base';
+        candidates = [
+          {
+            provider: {
+              id: 'local',
+              label: 'On-Device Offline Runtime',
+              baseUrl: 'local://onnx',
+              authHeader: '',
+              authPrefix: '',
+              defaultWireProtocol: 'local_onnx',
+              models: []
+            },
+            model: {
+              id: offlineModelId,
+              label: offlineModelId,
+              providerId: 'local',
+              wireProtocol: 'local_onnx',
+              capabilities: ['stt', 'offline']
+            },
+            apiKey: ''
+          }
+        ];
+      }
       if (candidates.length === 0) {
         throw new Error(
-          isOffline
-            ? 'No offline ONNX transcription model available in Kosh catalog.'
-            : 'No keyed STT or multimodal audio model available. Unlock Key Vault or add a provider key.'
+          'No keyed STT or multimodal audio model available. Unlock Key Vault or add a provider key.'
         );
       }
 
