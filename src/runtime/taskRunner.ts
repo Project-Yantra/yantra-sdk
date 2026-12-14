@@ -15,6 +15,7 @@ import {
   TranscribeTaskInput,
   TranscribeTaskOutput,
   TranslateTaskInput,
+  WireProtocol,
   YantraMediaStore,
   YantraTaskResult,
   YantraTaskRunner
@@ -41,7 +42,7 @@ async function catalogFromVaultManager(vault: VaultManager): Promise<KoshCatalog
 
   for (const lab of globalCat.labs || []) {
     const ep = vault.getProviderEndpointConfig(lab.id);
-    const defaultWireProtocol =
+    const defaultWireProtocol: WireProtocol =
       lab.protocol === 'local'
         ? 'local_onnx'
         : lab.protocol === 'sarvam'
@@ -55,7 +56,7 @@ async function catalogFromVaultManager(vault: VaultManager): Promise<KoshCatalog
       .map((m) => {
         const idLow = m.id.toLowerCase();
         const caps = new Set<RuntimeModelCapability>();
-        for (const c of m.capabilities || []) {
+        for (const c of (m.capabilities || []) as string[]) {
           if (c === 'transcription') caps.add('stt');
           if (c === 'audio') caps.add('multimodal_audio');
           if (c === 'vision') {
@@ -80,7 +81,7 @@ async function catalogFromVaultManager(vault: VaultManager): Promise<KoshCatalog
           caps.add('offline');
         }
 
-        let wireProtocol = defaultWireProtocol;
+        let wireProtocol: WireProtocol = defaultWireProtocol;
         let endpointPath: string | undefined;
         let requestDefaults: Record<string, unknown> | undefined;
         let chunking: { chunkSec: number; overlapSec: number; concurrency: number } | undefined;
