@@ -939,7 +939,8 @@ export function createYantraTaskRunner(
 ): YantraTaskRunner {
   async function listKeyedCandidates(
     capabilities: RuntimeModelCapability[],
-    preferredModelId?: string
+    preferredModelId?: string,
+    allowLocal = false
   ): Promise<ResolvedModelTarget[]> {
     const catalog = await options.getCatalog();
     const all: ResolvedModelTarget[] = [];
@@ -947,6 +948,7 @@ export function createYantraTaskRunner(
     for (const provider of catalog.providers) {
       const key = (options.getProviderKey(provider.id) || '').trim();
       const isLocal = provider.defaultWireProtocol === 'local_onnx';
+      if (isLocal && !allowLocal) continue;
       if (!isLocal && !key) continue;
 
       for (const model of provider.models) {
@@ -987,7 +989,7 @@ export function createYantraTaskRunner(
             : 'Xenova/whisper-base'
           : input.preferredModelId;
 
-      const candidates = await listKeyedCandidates(desiredCaps, preferredOfflineId);
+      const candidates = await listKeyedCandidates(desiredCaps, preferredOfflineId, isOffline);
       if (candidates.length === 0) {
         throw new Error(
           isOffline
