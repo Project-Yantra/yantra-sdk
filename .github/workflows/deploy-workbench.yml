@@ -38,6 +38,12 @@ jobs:
           npm install
           npm run build
 
+      - name: Preserve docs/oauth-config.json on GitHub Pages
+        run: |
+          if [ -f docs/oauth-config.json ]; then
+            cp docs/oauth-config.json workbench/dist/oauth-config.json
+          fi
+
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
 
