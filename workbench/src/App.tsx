@@ -2,12 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   createYantraMediaStore,
   createYantraTaskRunner,
-  KoshCatalog,
-  KoshModelSpec,
-  KoshProviderSpec,
+  MediaModality,
   preloadLocalOnnxModel,
   registerLocalOnnxLoader,
-  RuntimeModelCapability,
   TaskAttemptTrace,
   YantraMediaDescriptor
 } from '@yantra-runtime';
@@ -38,21 +35,23 @@ const workbenchAuth = new YantraAuth();
 const workbenchStorage = new ByodStorage(workbenchAuth);
 const workbenchVault = new VaultManager(workbenchAuth, workbenchStorage);
 
-const DESCRIPTORS_STORAGE_KEY = 'yantra_workbench_media_descriptors_v1';
-const CUSTOM_STAGES_STORAGE_KEY = 'yantra_workbench_process_stages_v1';
+const DESCRIPTORS_STORAGE_KEY = 'yantra_workbench_media_descriptors_v2';
+const CUSTOM_STAGES_STORAGE_KEY = 'yantra_workbench_process_stages_v2';
 
-export type ProcessTaskKind =
+export type ProcessContractKind =
   | 'transcribe'
   | 'polish'
   | 'translate'
   | 'synthesize'
+  | 'analyze_media'
   | 'offline_whisper';
 
 export interface ProcessStageDefinition {
   id: string;
   label: string;
+  modality: MediaModality;
+  contractKind: ProcessContractKind;
   description: string;
-  taskKind: ProcessTaskKind;
   defaultPrompt?: string;
   builtIn?: boolean;
 }
@@ -61,29 +60,41 @@ const DEFAULT_PROCESS_STAGES: ProcessStageDefinition[] = [
   {
     id: 'transcription',
     label: 'Transcription (Shruti)',
+    modality: 'audio',
+    contractKind: 'transcribe',
     description: 'Speech-to-text across Gemini Interactions, Sarvam Saaras/Dictate, or multimodal audio.',
-    taskKind: 'transcribe',
     builtIn: true
   },
   {
     id: 'ramble_polish',
     label: 'Ramble / Polish',
+    modality: 'text',
+    contractKind: 'polish',
     description: 'Removes filler words & executes inline spoken edits (or 1-pass zero-token dual output).',
-    taskKind: 'polish',
+    builtIn: true
+  },
+  {
+    id: 'offline_whisper',
+    label: 'Offline Whisper (On-Device ONNX)',
+    modality: 'audio',
+    contractKind: 'offline_whisper',
+    description: 'Air-gapped browser transcription via local ONNX Whisper weights (zero network).',
     builtIn: true
   },
   {
     id: 'translation',
     label: 'Translation (Script-Guarded)',
+    modality: 'text',
+    contractKind: 'translate',
     description: 'Multilingual translation with Unicode script verification & automatic retry/escalation.',
-    taskKind: 'translate',
     builtIn: true
   },
   {
     id: 'summarisation',
     label: 'Summarisation (Smaran)',
-    description: 'Distills raw or polished transcripts into structured executive highlights & action items.',
-    taskKind: 'synthesize',
+    modality: 'text',
+    contractKind: 'synthesize',
+    description: 'Distills raw or polished text into structured executive highlights & action items.',
     defaultPrompt:
       'Summarize the input into crisp executive highlights, key decisions, and numbered action items. Output clean Markdown with zero preamble.',
     builtIn: true
@@ -91,17 +102,41 @@ const DEFAULT_PROCESS_STAGES: ProcessStageDefinition[] = [
   {
     id: 'distillation',
     label: 'Distillation (Manan / Manthan)',
-    description: 'Deep synthesis extracting core insights, open questions, and structured takeaways.',
-    taskKind: 'synthesize',
+    modality: 'text',
+    contractKind: 'synthesize',
+    description: 'Deep synthesis extracting core thesis, open questions, and structured takeaways.',
     defaultPrompt:
       'Perform deep structural distillation: extract core thesis, key arguments, tensions/risks, and next-step recommendations in clean Markdown.',
     builtIn: true
   },
   {
-    id: 'offline_whisper',
-    label: 'Offline Whisper (On-Device ONNX)',
-    description: '100% air-gapped browser transcription via local ONNX Whisper weights (zero network).',
-    taskKind: 'offline_whisper',
+    id: 'document_extraction',
+    label: 'Document Extraction & Synthesis',
+    modality: 'document',
+    contractKind: 'analyze_media',
+    description: 'Extracts structured facts, tables, and summaries from PDF, Markdown, CSV, or text files.',
+    defaultPrompt:
+      'Analyze this document thoroughly. Extract key facts, structured sections, and an executive summary in clean Markdown.',
+    builtIn: true
+  },
+  {
+    id: 'image_understanding',
+    label: 'Image Vision Analysis',
+    modality: 'image',
+    contractKind: 'analyze_media',
+    description: 'Inspects screenshots, diagrams, whiteboards, or photos using multimodal vision models.',
+    defaultPrompt:
+      'Describe and analyze this image in detail, extracting all visible text, structure, and key insights in clean Markdown.',
+    builtIn: true
+  },
+  {
+    id: 'video_analysis',
+    label: 'Video Summary & Breakdown',
+    modality: 'video',
+    contractKind: 'analyze_media',
+    description: 'Uploads video clips via resumable Files API for multimodal timeline summary & Q&A.',
+    defaultPrompt:
+      'Watch and listen to this video. Provide a chronological breakdown, key spoken points, and visual takeaways in clean Markdown.',
     builtIn: true
   }
 ];
@@ -149,136 +184,23 @@ function loadProcessStages(): ProcessStageDefinition[] {
   }
 }
 
-/**
- * Bridges VaultManager's live Kosh catalog (fetched from yantra-kosh/catalog.json)
- * into the runtime KoshCatalog adapter schema without any hardcoded models.
- */
-async function buildLiveKoshRuntimeCatalog(vault: VaultManager): Promise<KoshCatalog> {
-  const globalCat = await vault.fetchGlobalCatalog(false);
-  const providers: KoshProviderSpec[] = [];
-
-  for (const lab of globalCat.labs || []) {
-    const ep = vault.getProviderEndpointConfig(lab.id);
-    const defaultWireProtocol =
-      lab.protocol === 'local'
-        ? 'local_onnx'
-        : lab.protocol === 'sarvam'
-        ? 'multipart_stt'
-        : lab.protocol === 'google-gemini'
-        ? 'gemini_generate'
-        : 'openai_chat';
-
-    const models: KoshModelSpec[] = (lab.models || [])
-      .filter((m) => m.enabled)
-      .map((m) => {
-        const idLow = m.id.toLowerCase();
-        const caps = new Set<RuntimeModelCapability>();
-        for (const c of m.capabilities || []) {
-          if (c === 'transcription') caps.add('stt');
-          if (c === 'audio') caps.add('multimodal_audio');
-          if (c === 'chat' || c === 'reasoning') {
-            caps.add('text');
-            caps.add('polish');
-          }
-          if (c === 'translation') caps.add('translate');
-          if (c === 'offline') caps.add('offline');
-        }
-        if (lab.protocol === 'local') {
-          caps.add('stt');
-          caps.add('offline');
-        }
-
-        let wireProtocol = defaultWireProtocol;
-        let endpointPath: string | undefined;
-        let requestDefaults: Record<string, unknown> | undefined;
-        let chunking: { chunkSec: number; overlapSec: number; concurrency: number } | undefined;
-
-        if (idLow.includes('transcribe')) {
-          wireProtocol = 'gemini_interactions';
-          caps.add('stt');
-          caps.add('diarize');
-          requestDefaults = {
-            mode: { type: 'verbatim', timestamp_granularities: ['word'] },
-            diarizationField: 'diarization_mode',
-            diarizationValue: 'speaker'
-          };
-        } else if (lab.protocol === 'sarvam') {
-          if (idLow.includes('dictate')) {
-            wireProtocol = 'multipart_stt';
-            endpointPath = '/v2/dictate';
-            caps.add('stt');
-            caps.add('polish_dual_output');
-            chunking = { chunkSec: 25, overlapSec: 1.5, concurrency: 3 };
-            requestDefaults = { mode: 'codemix', languageFallback: 'auto' };
-          } else if (idLow.includes('saaras') || idLow.includes('saarika') || caps.has('stt')) {
-            wireProtocol = 'multipart_stt';
-            endpointPath = '/speech-to-text';
-            caps.add('stt');
-            caps.add('diarize');
-            chunking = { chunkSec: 25, overlapSec: 1.5, concurrency: 3 };
-            requestDefaults = {
-              mode: 'codemix',
-              languageFallback: 'unknown',
-              diarizationField: 'with_diarization'
-            };
-          } else {
-            wireProtocol = 'openai_chat';
-            endpointPath = '/v1/chat/completions';
-            caps.add('text');
-            caps.add('polish');
-          }
-        }
-
-        return {
-          id: m.id,
-          label: m.label,
-          providerId: lab.id,
-          wireProtocol,
-          endpointPath,
-          capabilities: Array.from(caps),
-          chunking,
-          requestDefaults
-        };
-      });
-
-    providers.push({
-      id: lab.id,
-      label: lab.name,
-      baseUrl: ep?.baseUrl || lab.baseUrl || '',
-      authHeader: ep?.authHeader || '',
-      authPrefix: ep?.authPrefix || '',
-      defaultWireProtocol,
-      filesApi:
-        lab.protocol === 'google-gemini'
-          ? { enabled: true, inlineMaxBytes: 12582912, chunkBytes: 8388608 }
-          : undefined,
-      timeoutMs: lab.id.includes('openrouter') ? 25000 : undefined,
-      models
-    });
-  }
-
-  return {
-    version: globalCat.version || '2.0.0',
-    updatedAt: globalCat.updatedAt,
-    providers
-  };
-}
-
-function isModelEligibleForStage(m: RegistryModel, kind: ProcessTaskKind): boolean {
+function isModelEligibleForStage(m: RegistryModel, stage: ProcessStageDefinition): boolean {
   const caps = m.capabilities as string[];
-  if (kind === 'offline_whisper') {
-    return m.protocol === 'local' || caps.includes('offline');
+  if (stage.contractKind === 'offline_whisper') {
+    return m.protocol === 'local';
   }
-  if (kind === 'transcribe') {
-    return m.protocol !== 'local' && (caps.includes('transcription') || caps.includes('audio'));
+  if (m.protocol === 'local') return false;
+
+  if (stage.contractKind === 'transcribe') {
+    return caps.includes('transcription') || caps.includes('audio');
   }
-  if (kind === 'translate') {
-    return (
-      m.protocol !== 'local' &&
-      (caps.includes('translation') || caps.includes('chat') || caps.includes('reasoning'))
-    );
+  if (stage.contractKind === 'translate') {
+    return caps.includes('translation') || caps.includes('chat') || caps.includes('reasoning');
   }
-  return m.protocol !== 'local' && (caps.includes('chat') || caps.includes('reasoning'));
+  if (stage.modality === 'image' || stage.modality === 'video') {
+    return caps.includes('vision') || caps.includes('chat') || caps.includes('reasoning');
+  }
+  return caps.includes('chat') || caps.includes('reasoning') || caps.includes('vision');
 }
 
 function TraceTable({ trace }: { trace: TaskAttemptTrace[] }) {
@@ -348,32 +270,43 @@ export const App: React.FC = () => {
   const [vaultModalOpen, setVaultModalOpen] = useState<boolean>(false);
   const [vaultModalReason, setVaultModalReason] = useState<string>('');
 
-  // Extensible Process Stages (pre-seeded + user-defined on the fly)
+  // Tab 3: Extensible Multimodal Process Stages
   const [stages, setStages] = useState<ProcessStageDefinition[]>(() => loadProcessStages());
+  const [modalityFilter, setModalityFilter] = useState<'all' | MediaModality>('all');
   const [newStageLabel, setNewStageLabel] = useState<string>('');
-  const [newStageKind, setNewStageKind] = useState<ProcessTaskKind>('synthesize');
+  const [newStageModality, setNewStageModality] = useState<MediaModality>('text');
+  const [newStageContract, setNewStageContract] = useState<ProcessContractKind>('synthesize');
   const [newStagePrompt, setNewStagePrompt] = useState<string>('');
   const [processStatus, setProcessStatus] = useState<string>('');
 
-  // Media Store state for Test Lab
+  // Media Store state (Audio, Document, Image, Video fixtures)
   const mediaStore = useMemo(() => createYantraMediaStore(), []);
   const [descriptors, setDescriptors] = useState<YantraMediaDescriptor[]>(() =>
     loadSavedDescriptors()
   );
-  const [selectedMediaId, setSelectedMediaId] = useState<string>(
-    () => loadSavedDescriptors()[0]?.id || ''
-  );
+  const [selectedAssetByModality, setSelectedAssetByModality] = useState<
+    Partial<Record<MediaModality, string>>
+  >(() => {
+    const initial = loadSavedDescriptors();
+    const map: Partial<Record<MediaModality, string>> = {};
+    for (const d of initial) {
+      const mod = d.modality || 'audio';
+      if (!map[mod]) map[mod] = d.id;
+    }
+    return map;
+  });
   const [normalizeOnIngress, setNormalizeOnIngress] = useState<boolean>(true);
   const [isRecording, setIsRecording] = useState<boolean>(false);
-  const [mediaLog, setMediaLog] = useState<string>('Ready to record or import audio.');
-  const [playbackUrl, setPlaybackUrl] = useState<string>('');
-  const [playbackTier, setPlaybackTier] = useState<string>('');
+  const [assetLog, setAssetLog] = useState<string>('Ready.');
+  const [previewUrl, setPreviewUrl] = useState<string>('');
+  const [previewTier, setPreviewTier] = useState<string>('');
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
 
-  // Test Lab Execution state
+  // Tab 4: Polymorphic Test Lab Execution state
   const [activeTestStageId, setActiveTestStageId] = useState<string>('transcription');
   const [testTextInput, setTestTextInput] = useState<string>('');
+  const [testCustomPrompt, setTestCustomPrompt] = useState<string>('');
   const [testDualPolishedCache, setTestDualPolishedCache] = useState<string>('');
   const [usePrecomputed1Pass, setUsePrecomputed1Pass] = useState<boolean>(true);
   const [testLangCode, setTestLangCode] = useState<string>('auto');
@@ -423,22 +356,17 @@ export const App: React.FC = () => {
     }
   }, [stages]);
 
-  // Generic YantraTaskRunner wired directly to VaultManager (live Kosh + selected roster + Vault keys)
+  // Generic YantraTaskRunner bound directly to VaultManager (zero hardcoded catalog or keys)
   const taskRunner = useMemo(
     () =>
       createYantraTaskRunner({
-        getCatalog: () => buildLiveKoshRuntimeCatalog(workbenchVault),
-        getProviderKey: (providerId) => workbenchVault.getProviderKey(providerId),
-        isModelSelected: (modelId) => {
-          const selected = workbenchVault.getSelectedModelIds();
-          return selected.length === 0 ? true : selected.includes(modelId);
-        },
+        vaultManager: workbenchVault,
         mediaStore
       }),
-    [mediaStore, stateTick]
+    [mediaStore]
   );
 
-  // Selected + Keyed runnable models from VaultManager (Tab 1 ∩ Tab 2)
+  // Strict intersection: (Toggled ON in Tab 1) ∩ (Keyed in Tab 2, or Local ONNX)
   const runnableModels = useMemo(() => {
     void stateTick;
     return workbenchVault
@@ -455,9 +383,20 @@ export const App: React.FC = () => {
     return workbenchVault.getStageAssignments();
   }, [stateTick]);
 
-  const selectedMedia = descriptors.find((d) => d.id === selectedMediaId) || descriptors[0];
   const session = workbenchAuth.getSession();
   const vaultStatus = workbenchVault.getKeyVaultStatus();
+
+  const activeTestStage =
+    stages.find((s) => s.id === activeTestStageId) || stages[0];
+
+  useEffect(() => {
+    setTestCustomPrompt(activeTestStage.defaultPrompt || '');
+    setPreviewUrl('');
+    setPreviewTier('');
+    if (activeTestStage.contractKind === 'translate' && testLangCode === 'auto') {
+      setTestLangCode('hi-IN');
+    }
+  }, [activeTestStage.id]);
 
   // --- Tab 3: Process Map Handlers ---
   function handleAssignStageModel(stageId: string, modelId: string) {
@@ -491,18 +430,18 @@ export const App: React.FC = () => {
     const created: ProcessStageDefinition = {
       id,
       label,
+      modality: newStageModality,
+      contractKind: newStageContract,
       description:
-        newStageKind === 'synthesize'
-          ? newStagePrompt.trim() || 'Custom LLM synthesis stage'
-          : `Custom ${newStageKind} process stage`,
-      taskKind: newStageKind,
+        newStagePrompt.trim() ||
+        `Custom ${newStageModality} stage (${newStageContract})`,
       defaultPrompt: newStagePrompt.trim() || undefined,
       builtIn: false
     };
     setStages((prev) => [...prev, created]);
     setNewStageLabel('');
     setNewStagePrompt('');
-    setProcessStatus(`Added process stage "${label}" (${id}) — zero code changes required.`);
+    setProcessStatus(`Added "${label}" (${newStageModality} · ${newStageContract}) — zero code changes required.`);
   }
 
   function handleRemoveCustomStage(stageId: string) {
@@ -513,7 +452,14 @@ export const App: React.FC = () => {
     bump();
   }
 
-  // --- Tab 4: Media Ingress & Execution ---
+  // --- Tab 4: Polymorphic Media Fixture Handlers ---
+  const currentModalityAssets = descriptors.filter(
+    (d) => (d.modality || 'audio') === activeTestStage.modality
+  );
+  const selectedAsset =
+    currentModalityAssets.find((d) => d.id === selectedAssetByModality[activeTestStage.modality]) ||
+    currentModalityAssets[0];
+
   async function startRecording() {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -541,23 +487,24 @@ export const App: React.FC = () => {
           second: '2-digit'
         });
         const desc = await mediaStore.ingestAudio(rawBlob, {
-          title: `LabClip_${stamp}`,
+          title: `AudioClip_${stamp}`,
           normalizeToWav: normalizeOnIngress
         });
-        setDescriptors((prev) => [desc, ...prev]);
-        setSelectedMediaId(desc.id);
-        setPlaybackUrl('');
-        setMediaLog(
-          `Ingested "${desc.title}" (${desc.mimeType}, ${(desc.sizeBytes / 1024).toFixed(1)} KB)`
+        const tagged: YantraMediaDescriptor = { ...desc, modality: 'audio' };
+        setDescriptors((prev) => [tagged, ...prev]);
+        setSelectedAssetByModality((prev) => ({ ...prev, audio: tagged.id }));
+        setPreviewUrl('');
+        setAssetLog(
+          `Ingested "${tagged.title}" (${tagged.mimeType}, ${(tagged.sizeBytes / 1024).toFixed(1)} KB)`
         );
       };
 
       mediaRecorderRef.current = rec;
       rec.start();
       setIsRecording(true);
-      setMediaLog('Recording live...');
+      setAssetLog('Recording live audio...');
     } catch (err) {
-      setMediaLog(`Mic error: ${err instanceof Error ? err.message : String(err)}`);
+      setAssetLog(`Mic error: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -568,34 +515,47 @@ export const App: React.FC = () => {
     setIsRecording(false);
   }
 
-  async function handleFileImport(e: React.ChangeEvent<HTMLInputElement>) {
+  async function handleAssetImport(
+    e: React.ChangeEvent<HTMLInputElement>,
+    modality: MediaModality
+  ) {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
     try {
-      const desc = await mediaStore.ingestAudio(file, {
-        title: file.name,
-        normalizeToWav: normalizeOnIngress
-      });
+      const desc =
+        modality === 'audio'
+          ? {
+              ...(await mediaStore.ingestAudio(file, {
+                title: file.name,
+                normalizeToWav: normalizeOnIngress
+              })),
+              modality: 'audio' as MediaModality
+            }
+          : await mediaStore.ingestAsset(file, {
+              title: file.name,
+              modality
+            });
+
       setDescriptors((prev) => [desc, ...prev]);
-      setSelectedMediaId(desc.id);
-      setPlaybackUrl('');
-      setMediaLog(
-        `Imported "${desc.title}" (${desc.mimeType}, ${(desc.sizeBytes / 1024).toFixed(1)} KB)`
+      setSelectedAssetByModality((prev) => ({ ...prev, [modality]: desc.id }));
+      setPreviewUrl('');
+      setAssetLog(
+        `Ingested ${modality} "${desc.title}" (${desc.mimeType}, ${(desc.sizeBytes / 1024).toFixed(1)} KB)`
       );
     } catch (err) {
-      setMediaLog(`Import error: ${err instanceof Error ? err.message : String(err)}`);
+      setAssetLog(`Import error: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
-  async function handleListen() {
-    if (!selectedMedia) return;
+  async function handlePreviewAsset() {
+    if (!selectedAsset) return;
     try {
-      const { url, sourceTier } = await mediaStore.resolvePlaybackUrl(selectedMedia);
-      setPlaybackUrl(url);
-      setPlaybackTier(sourceTier);
+      const { blob, sourceTier } = await mediaStore.resolveBlob(selectedAsset);
+      setPreviewUrl(URL.createObjectURL(blob));
+      setPreviewTier(sourceTier);
     } catch (err) {
-      setMediaLog(`Playback error: ${err instanceof Error ? err.message : String(err)}`);
+      setAssetLog(`Hydration error: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -603,18 +563,18 @@ export const App: React.FC = () => {
     if (testBusy) return;
     const mappedModelId = stageAssignments[stage.id]?.modelId || undefined;
     setTestBusy(true);
-    setTestProgress(`Executing "${stage.label}" via YantraTaskRunner...`);
+    setTestProgress(`Executing "${stage.label}" via generic YantraTaskRunner...`);
     setTestTrace([]);
     setTestMeta('');
 
     try {
-      if (stage.taskKind === 'transcribe' || stage.taskKind === 'offline_whisper') {
-        if (!selectedMedia) {
+      if (stage.contractKind === 'transcribe' || stage.contractKind === 'offline_whisper') {
+        if (!selectedAsset) {
           throw new Error('Record or import an audio clip first.');
         }
-        const isOffline = stage.taskKind === 'offline_whisper';
+        const isOffline = stage.contractKind === 'offline_whisper';
         const res = await taskRunner.transcribe({
-          media: selectedMedia,
+          media: selectedAsset,
           preferredModelId: mappedModelId,
           languageHint: testLangCode,
           diarize: testDiarize,
@@ -631,7 +591,7 @@ export const App: React.FC = () => {
         );
         setTestTrace(res.trace);
         setTestProgress('Completed.');
-      } else if (stage.taskKind === 'polish') {
+      } else if (stage.contractKind === 'polish') {
         if (!testTextInput.trim() && !(usePrecomputed1Pass && testDualPolishedCache)) {
           throw new Error('Provide raw text (or run Transcription first).');
         }
@@ -650,7 +610,7 @@ export const App: React.FC = () => {
         );
         setTestTrace(res.trace);
         setTestProgress('Completed.');
-      } else if (stage.taskKind === 'translate') {
+      } else if (stage.contractKind === 'translate') {
         if (!testTextInput.trim()) {
           throw new Error('Provide text to translate.');
         }
@@ -671,14 +631,34 @@ export const App: React.FC = () => {
         );
         setTestTrace(res.trace);
         setTestProgress('Completed.');
+      } else if (stage.contractKind === 'analyze_media') {
+        if (!selectedAsset || stage.modality === 'text') {
+          throw new Error(`Import a ${stage.modality} file first.`);
+        }
+        const res = await taskRunner.analyzeMedia({
+          media: selectedAsset,
+          modality: stage.modality,
+          systemPrompt:
+            testCustomPrompt.trim() ||
+            stage.defaultPrompt ||
+            `Analyze this ${stage.modality} asset and return structured Markdown.`,
+          preferredModelId: mappedModelId,
+          onProgress: setTestProgress
+        });
+        setTestOutput(res.data.markdownText);
+        setTestTextInput(res.data.markdownText);
+        setTestMeta(`${stage.label} → ${res.displayLabel} [${res.wireProtocol}]`);
+        setTestTrace(res.trace);
+        setTestProgress('Completed.');
       } else {
         if (!testTextInput.trim()) {
-          throw new Error('Provide text to synthesize/summarize.');
+          throw new Error('Provide input text for synthesis.');
         }
         const res = await taskRunner.synthesize({
           systemPrompt:
+            testCustomPrompt.trim() ||
             stage.defaultPrompt ||
-            `You are executing the "${stage.label}" process stage. Output clean, structured Markdown with zero preamble.`,
+            `You are executing the "${stage.label}" process stage. Output clean Markdown with zero preamble.`,
           userContent: testTextInput,
           preferredModelId: mappedModelId
         });
@@ -725,13 +705,23 @@ export const App: React.FC = () => {
     boxSizing: 'border-box'
   };
 
-  const activeTestStage =
-    stages.find((s) => s.id === activeTestStageId) || stages[0];
+  const visibleStages =
+    modalityFilter === 'all'
+      ? stages
+      : stages.filter((s) => s.modality === modalityFilter);
+
+  const acceptAttrForModality = (mod: MediaModality): string => {
+    if (mod === 'audio') return 'audio/*';
+    if (mod === 'document') return '.pdf,.txt,.md,.csv,.json,.xml,application/pdf,text/*';
+    if (mod === 'image') return 'image/*';
+    if (mod === 'video') return 'video/*';
+    return '*/*';
+  };
 
   return (
     <div
       style={{
-        maxWidth: 1020,
+        maxWidth: 1040,
         margin: '0 auto',
         padding: '16px 14px 56px',
         display: 'grid',
@@ -771,7 +761,7 @@ export const App: React.FC = () => {
                   color: YANTRA_THEME.chandan
                 }}
               >
-                PROJECT YANTRA · GENERIC SDK VERIFICATION HARNESS
+                PROJECT YANTRA · MULTIMODAL SDK VERIFICATION HARNESS
               </div>
               <h1 style={{ margin: 0, fontSize: 21, fontWeight: 700 }}>
                 Yantra SDK Workbench
@@ -812,8 +802,8 @@ export const App: React.FC = () => {
             [
               { id: 'registry', label: '1. Model Registry (Kosh)' },
               { id: 'vault', label: '2. Key Vault & API Keys' },
-              { id: 'process', label: '3. Process Map (Extensible)' },
-              { id: 'testlab', label: '4. Live Contract Test Lab' }
+              { id: 'process', label: '3. Process Map (Multimodal)' },
+              { id: 'testlab', label: '4. Live Test Lab' }
             ] as Array<{ id: WorkbenchTab; label: string }>
           ).map((tab) => {
             const active = activeTab === tab.id;
@@ -841,7 +831,7 @@ export const App: React.FC = () => {
         </nav>
       </header>
 
-      {/* Account Sign-In Gate (only shown when signed out) */}
+      {/* Account Sign-In Gate (shown when signed out) */}
       {!session && (
         <AuthGatePanel
           auth={workbenchAuth}
@@ -873,7 +863,7 @@ export const App: React.FC = () => {
         />
       )}
 
-      {/* TAB 3: Extensible Generic Process Map (Pre-seeded + Add on the fly) */}
+      {/* TAB 3: Multimodal Extensible Process Map */}
       {activeTab === 'process' && (
         <section
           style={{
@@ -886,7 +876,7 @@ export const App: React.FC = () => {
             gap: 14
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 10 }}>
             <div>
               <div
                 style={{
@@ -896,14 +886,40 @@ export const App: React.FC = () => {
                   color: YANTRA_THEME.rudraksha
                 }}
               >
-                GENERIC ORCHESTRATION · ZERO HARDCODED ROUTING
+                MULTIMODAL PROCESS ORCHESTRATION · ZERO HARDCODED ROUTING
               </div>
               <h2 style={{ margin: 0, fontSize: 21, fontWeight: 700 }}>
-                Process Map (Stage → Runnable Model)
+                Process Map (Modality &amp; Stage → Runnable Model)
               </h2>
               <div style={{ fontSize: 14, color: YANTRA_THEME.rudraksha }}>
-                Only models toggled <strong>ON</strong> in Tab 1 with an active key in Tab 2 appear below. Add new process stages on the fly without code changes.
+                Only models toggled <strong>ON</strong> in Tab 1 with an active key in Tab 2 appear below. Add new Audio, Text, Document, Image, or Video stages on the fly.
               </div>
+            </div>
+
+            {/* Modality Filter Pills */}
+            <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+              {(['all', 'audio', 'text', 'document', 'image', 'video'] as const).map((mod) => (
+                <button
+                  key={mod}
+                  type="button"
+                  onClick={() => setModalityFilter(mod)}
+                  style={{
+                    padding: '5px 10px',
+                    borderRadius: 999,
+                    border: `1px solid ${
+                      modalityFilter === mod ? YANTRA_THEME.agni : YANTRA_THEME.borderStrong
+                    }`,
+                    background:
+                      modalityFilter === mod ? YANTRA_THEME.vibhuti : YANTRA_THEME.shweta,
+                    fontFamily: YANTRA_THEME.monoFont,
+                    fontSize: 11,
+                    fontWeight: 700,
+                    cursor: 'pointer'
+                  }}
+                >
+                  {mod.toUpperCase()}
+                </button>
+              ))}
             </div>
           </div>
 
@@ -921,11 +937,11 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          {/* Pre-seeded & Custom Process Rows */}
+          {/* Process Stage Rows */}
           <div style={{ display: 'grid', gap: 10 }}>
-            {stages.map((stage) => {
+            {visibleStages.map((stage) => {
               const eligible = runnableModels.filter((m) =>
-                isModelEligibleForStage(m, stage.taskKind)
+                isModelEligibleForStage(m, stage)
               );
               const assignedId = stageAssignments[stage.id]?.modelId || '';
 
@@ -959,11 +975,23 @@ export const App: React.FC = () => {
                             fontSize: 10,
                             padding: '2px 6px',
                             borderRadius: 5,
+                            background: YANTRA_THEME.masi,
+                            color: YANTRA_THEME.shweta
+                          }}
+                        >
+                          {stage.modality.toUpperCase()}
+                        </span>
+                        <span
+                          style={{
+                            fontFamily: YANTRA_THEME.monoFont,
+                            fontSize: 10,
+                            padding: '2px 6px',
+                            borderRadius: 5,
                             background: YANTRA_THEME.shweta,
                             border: `1px solid ${YANTRA_THEME.border}`
                           }}
                         >
-                          {stage.id} · {stage.taskKind}
+                          {stage.contractKind}
                         </span>
                       </div>
                       <div style={{ fontSize: 13.5, color: YANTRA_THEME.rudraksha, marginTop: 2 }}>
@@ -1015,7 +1043,7 @@ export const App: React.FC = () => {
             })}
           </div>
 
-          {/* Add New Process Stage on the fly (Zero code changes) */}
+          {/* Add New Multimodal Process Stage on the fly */}
           <div
             style={{
               padding: 14,
@@ -1026,158 +1054,71 @@ export const App: React.FC = () => {
               gap: 10
             }}
           >
-            <strong style={{ fontSize: 15.5 }}>+ Add Custom Process Stage (No Code Change)</strong>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 8 }}>
+            <strong style={{ fontSize: 15.5 }}>+ Add Custom Process Stage (Zero Code Change)</strong>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 8 }}>
               <input
                 type="text"
                 style={inputStyle}
                 value={newStageLabel}
                 onChange={(e) => setNewStageLabel(e.target.value)}
-                placeholder="Stage name (e.g. Action Items Extractor)"
+                placeholder="Stage name (e.g. Invoice PDF Extractor)"
               />
               <select
                 style={inputStyle}
-                value={newStageKind}
-                onChange={(e) => setNewStageKind(e.target.value as ProcessTaskKind)}
+                value={newStageModality}
+                onChange={(e) => {
+                  const mod = e.target.value as MediaModality;
+                  setNewStageModality(mod);
+                  if (mod === 'document' || mod === 'image' || mod === 'video') {
+                    setNewStageContract('analyze_media');
+                  } else if (mod === 'audio') {
+                    setNewStageContract('transcribe');
+                  } else {
+                    setNewStageContract('synthesize');
+                  }
+                }}
               >
-                <option value="synthesize">LLM Synthesis / Prompt Stage</option>
-                <option value="transcribe">Audio Transcription Stage</option>
-                <option value="polish">Rambler / Text Polish Stage</option>
-                <option value="translate">Script-Guarded Translation Stage</option>
-                <option value="offline_whisper">Offline ONNX Whisper Stage</option>
+                <option value="audio">Modality: Audio</option>
+                <option value="text">Modality: Text</option>
+                <option value="document">Modality: Document (PDF/CSV/MD)</option>
+                <option value="image">Modality: Image</option>
+                <option value="video">Modality: Video</option>
+              </select>
+              <select
+                style={inputStyle}
+                value={newStageContract}
+                onChange={(e) => setNewStageContract(e.target.value as ProcessContractKind)}
+              >
+                <option value="synthesize">Contract: Text Synthesis / Prompt</option>
+                <option value="analyze_media">Contract: Multimodal File Analysis</option>
+                <option value="transcribe">Contract: Audio Transcription</option>
+                <option value="polish">Contract: Rambler / Text Polish</option>
+                <option value="translate">Contract: Script-Guarded Translation</option>
+                <option value="offline_whisper">Contract: Offline ONNX Whisper</option>
               </select>
               <button type="button" style={primaryBtnStyle} onClick={handleAddProcessStage}>
                 Add Process Stage
               </button>
             </div>
-            {newStageKind === 'synthesize' && (
+            {(newStageContract === 'synthesize' || newStageContract === 'analyze_media') && (
               <textarea
                 style={{ ...inputStyle, minHeight: 60 }}
                 value={newStagePrompt}
                 onChange={(e) => setNewStagePrompt(e.target.value)}
-                placeholder="System instruction for this custom stage (e.g. Extract owners, deadlines, and blockers in Markdown)..."
+                placeholder="System instruction / prompt for this custom process stage..."
               />
             )}
           </div>
         </section>
       )}
 
-      {/* TAB 4: Live Contract Test Lab (Executes any mapped Process Stage) */}
+      {/* TAB 4: Polymorphic Live Test Lab (Adapts Input Fixture to Selected Stage Modality) */}
       {activeTab === 'testlab' && (
         <div style={{ display: 'grid', gap: 16 }}>
-          {/* Audio Ingress & Hydration Bar */}
+          {/* Stage Selector Bar */}
           <section
             style={{
               padding: 16,
-              borderRadius: 10,
-              border: `1px solid ${YANTRA_THEME.border}`,
-              background: YANTRA_THEME.shweta,
-              display: 'grid',
-              gap: 10
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-              <h3 style={{ margin: 0, fontSize: 17 }}>Audio Fixture (For Transcription &amp; Offline Whisper)</h3>
-              <label style={{ fontSize: 13, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <input
-                  type="checkbox"
-                  checked={normalizeOnIngress}
-                  onChange={(e) => setNormalizeOnIngress(e.target.checked)}
-                />
-                Normalize to 16 kHz WAV on ingress
-              </label>
-            </div>
-
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-              {!isRecording ? (
-                <button type="button" style={primaryBtnStyle} onClick={() => void startRecording()}>
-                  ● Record Clip
-                </button>
-              ) : (
-                <button type="button" style={primaryBtnStyle} onClick={stopRecording}>
-                  ■ Stop &amp; Ingest
-                </button>
-              )}
-
-              <label style={{ ...btnStyle, display: 'inline-block' }}>
-                + Import Audio
-                <input
-                  type="file"
-                  accept="audio/*"
-                  style={{ display: 'none' }}
-                  onChange={(e) => void handleFileImport(e)}
-                />
-              </label>
-
-              <button
-                type="button"
-                style={btnStyle}
-                disabled={!selectedMedia}
-                onClick={() => void handleListen()}
-              >
-                ▶ Listen
-              </button>
-
-              <button
-                type="button"
-                style={btnStyle}
-                onClick={() => {
-                  setOnnxCacheStatus('Caching Xenova/whisper-base...');
-                  void preloadLocalOnnxModel('Xenova/whisper-base', setOnnxCacheStatus)
-                    .then(setOnnxCacheStatus)
-                    .catch((e) =>
-                      setOnnxCacheStatus(`Error: ${e instanceof Error ? e.message : String(e)}`)
-                    );
-                }}
-              >
-                Preload Offline Whisper
-              </button>
-
-              {playbackTier && (
-                <span style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 11 }}>
-                  TIER: {playbackTier.toUpperCase()}
-                </span>
-              )}
-            </div>
-
-            <div style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 11.5, color: YANTRA_THEME.rudraksha }}>
-              {onnxCacheStatus || mediaLog}
-            </div>
-
-            {playbackUrl && (
-              <audio controls autoPlay playsInline src={playbackUrl} style={{ width: '100%' }} />
-            )}
-
-            {descriptors.length > 0 && (
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                {descriptors.map((d) => (
-                  <button
-                    key={d.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedMediaId(d.id);
-                      setPlaybackUrl('');
-                    }}
-                    style={{
-                      ...btnStyle,
-                      fontSize: 12.5,
-                      background:
-                        d.id === selectedMedia?.id ? YANTRA_THEME.vibhuti : YANTRA_THEME.shweta,
-                      borderColor:
-                        d.id === selectedMedia?.id ? YANTRA_THEME.agni : YANTRA_THEME.border
-                    }}
-                  >
-                    {d.title} ({(d.sizeBytes / 1024).toFixed(0)} KB)
-                  </button>
-                ))}
-              </div>
-            )}
-          </section>
-
-          {/* Process Stage Runner */}
-          <section
-            style={{
-              padding: 18,
               borderRadius: 10,
               border: `1px solid ${YANTRA_THEME.border}`,
               borderTop: `3px solid ${YANTRA_THEME.agni}`,
@@ -1187,25 +1128,22 @@ export const App: React.FC = () => {
             }}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-              <h2 style={{ margin: 0, fontSize: 20 }}>Execute Mapped Process Stage</h2>
-              {testMeta && (
-                <span
+              <div>
+                <div
                   style={{
                     fontFamily: YANTRA_THEME.monoFont,
-                    fontSize: 11,
-                    padding: '3px 8px',
-                    borderRadius: 6,
-                    background: YANTRA_THEME.vibhuti
+                    fontSize: 10,
+                    letterSpacing: '0.1em',
+                    color: YANTRA_THEME.rudraksha
                   }}
                 >
-                  {testMeta}
-                </span>
-              )}
-            </div>
+                  ACTIVE STAGE · {activeTestStage.modality.toUpperCase()} · {activeTestStage.contractKind}
+                </div>
+                <h2 style={{ margin: 0, fontSize: 20 }}>Live Contract Verification</h2>
+              </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 8 }}>
               <select
-                style={inputStyle}
+                style={{ ...inputStyle, maxWidth: 360 }}
                 value={activeTestStage.id}
                 onChange={(e) => setActiveTestStageId(e.target.value)}
               >
@@ -1213,21 +1151,171 @@ export const App: React.FC = () => {
                   const mapped = stageAssignments[s.id]?.modelId;
                   return (
                     <option key={s.id} value={s.id}>
-                      {s.label} → {mapped || 'Auto'}
+                      [{s.modality.toUpperCase()}] {s.label} → {mapped || 'Auto'}
                     </option>
                   );
                 })}
               </select>
+            </div>
 
-              {(activeTestStage.taskKind === 'transcribe' ||
-                activeTestStage.taskKind === 'offline_whisper' ||
-                activeTestStage.taskKind === 'translate') && (
+            {/* POLYMORPHIC INPUT FIXTURE */}
+            {activeTestStage.modality !== 'text' ? (
+              <div
+                style={{
+                  padding: 12,
+                  borderRadius: 8,
+                  border: `1px solid ${YANTRA_THEME.border}`,
+                  background: YANTRA_THEME.vibhuti,
+                  display: 'grid',
+                  gap: 10
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                  <strong style={{ fontSize: 15 }}>
+                    {activeTestStage.modality.toUpperCase()} Input Fixture (IndexedDB Hydrated)
+                  </strong>
+                  {activeTestStage.modality === 'audio' && (
+                    <label style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <input
+                        type="checkbox"
+                        checked={normalizeOnIngress}
+                        onChange={(e) => setNormalizeOnIngress(e.target.checked)}
+                      />
+                      Normalize browser audio to 16 kHz WAV on ingress
+                    </label>
+                  )}
+                </div>
+
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                  {activeTestStage.modality === 'audio' && (
+                    <>
+                      {!isRecording ? (
+                        <button type="button" style={primaryBtnStyle} onClick={() => void startRecording()}>
+                          ● Record Clip
+                        </button>
+                      ) : (
+                        <button type="button" style={primaryBtnStyle} onClick={stopRecording}>
+                          ■ Stop &amp; Ingest
+                        </button>
+                      )}
+                    </>
+                  )}
+
+                  <label style={{ ...btnStyle, display: 'inline-block' }}>
+                    + Import {activeTestStage.modality.toUpperCase()} File
+                    <input
+                      type="file"
+                      accept={acceptAttrForModality(activeTestStage.modality)}
+                      style={{ display: 'none' }}
+                      onChange={(e) => void handleAssetImport(e, activeTestStage.modality)}
+                    />
+                  </label>
+
+                  <button
+                    type="button"
+                    style={btnStyle}
+                    disabled={!selectedAsset}
+                    onClick={() => void handlePreviewAsset()}
+                  >
+                    ▶ Preview / Hydrate
+                  </button>
+
+                  {activeTestStage.contractKind === 'offline_whisper' && (
+                    <button
+                      type="button"
+                      style={btnStyle}
+                      onClick={() => {
+                        setOnnxCacheStatus('Caching Xenova/whisper-base...');
+                        void preloadLocalOnnxModel('Xenova/whisper-base', setOnnxCacheStatus)
+                          .then(setOnnxCacheStatus)
+                          .catch((e) =>
+                            setOnnxCacheStatus(`Error: ${e instanceof Error ? e.message : String(e)}`)
+                          );
+                      }}
+                    >
+                      Preload Offline Whisper
+                    </button>
+                  )}
+
+                  {previewTier && (
+                    <span style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 11 }}>
+                      TIER: {previewTier.toUpperCase()}
+                    </span>
+                  )}
+                </div>
+
+                <div style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 11.5, color: YANTRA_THEME.rudraksha }}>
+                  {onnxCacheStatus || assetLog}
+                </div>
+
+                {previewUrl && activeTestStage.modality === 'audio' && (
+                  <audio controls autoPlay playsInline src={previewUrl} style={{ width: '100%' }} />
+                )}
+                {previewUrl && activeTestStage.modality === 'video' && (
+                  <video controls playsInline src={previewUrl} style={{ maxHeight: 240, borderRadius: 8 }} />
+                )}
+                {previewUrl && activeTestStage.modality === 'image' && (
+                  <img src={previewUrl} alt="Preview" style={{ maxHeight: 240, objectFit: 'contain', borderRadius: 8 }} />
+                )}
+
+                {currentModalityAssets.length > 0 && (
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {currentModalityAssets.map((d) => (
+                      <button
+                        key={d.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedAssetByModality((prev) => ({
+                            ...prev,
+                            [activeTestStage.modality]: d.id
+                          }));
+                          setPreviewUrl('');
+                        }}
+                        style={{
+                          ...btnStyle,
+                          fontSize: 12.5,
+                          background:
+                            d.id === selectedAsset?.id ? YANTRA_THEME.shweta : YANTRA_THEME.vibhuti,
+                          borderColor:
+                            d.id === selectedAsset?.id ? YANTRA_THEME.agni : YANTRA_THEME.border
+                        }}
+                      >
+                        {d.title} ({(d.sizeBytes / 1024).toFixed(0)} KB)
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <textarea
+                style={{ ...inputStyle, minHeight: 96 }}
+                value={testTextInput}
+                onChange={(e) => setTestTextInput(e.target.value)}
+                placeholder="Text input (auto-populated from previous stage output, or paste text to test Ramble/Polish, Translation, Summarisation, or Distillation)..."
+              />
+            )}
+
+            {/* Stage-Specific Prompt / Options & Run Button */}
+            {(activeTestStage.contractKind === 'synthesize' ||
+              activeTestStage.contractKind === 'analyze_media') && (
+              <textarea
+                style={{ ...inputStyle, minHeight: 60 }}
+                value={testCustomPrompt}
+                onChange={(e) => setTestCustomPrompt(e.target.value)}
+                placeholder="Stage instruction / prompt..."
+              />
+            )}
+
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+              {(activeTestStage.contractKind === 'transcribe' ||
+                activeTestStage.contractKind === 'offline_whisper' ||
+                activeTestStage.contractKind === 'translate') && (
                 <select
-                  style={inputStyle}
+                  style={{ ...inputStyle, maxWidth: 230 }}
                   value={testLangCode}
                   onChange={(e) => setTestLangCode(e.target.value)}
                 >
-                  {activeTestStage.taskKind !== 'translate' && (
+                  {activeTestStage.contractKind !== 'translate' && (
                     <option value="auto">Auto / Hinglish</option>
                   )}
                   {TARGET_LANGUAGES.map((l) => (
@@ -1238,7 +1326,7 @@ export const App: React.FC = () => {
                 </select>
               )}
 
-              {activeTestStage.taskKind === 'transcribe' && (
+              {activeTestStage.contractKind === 'transcribe' && (
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13.5 }}>
                   <input
                     type="checkbox"
@@ -1249,7 +1337,7 @@ export const App: React.FC = () => {
                 </label>
               )}
 
-              {activeTestStage.taskKind === 'polish' && (
+              {activeTestStage.contractKind === 'polish' && (
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13.5 }}>
                   <input
                     type="checkbox"
@@ -1268,17 +1356,21 @@ export const App: React.FC = () => {
               >
                 {testBusy ? 'Running...' : `Run ${activeTestStage.label}`}
               </button>
-            </div>
 
-            {activeTestStage.taskKind !== 'transcribe' &&
-              activeTestStage.taskKind !== 'offline_whisper' && (
-                <textarea
-                  style={{ ...inputStyle, minHeight: 84 }}
-                  value={testTextInput}
-                  onChange={(e) => setTestTextInput(e.target.value)}
-                  placeholder="Input text (auto-populated from Transcription output, or paste any text to test Ramble/Polish, Translation, Summarisation, or Distillation)..."
-                />
+              {testMeta && (
+                <span
+                  style={{
+                    fontFamily: YANTRA_THEME.monoFont,
+                    fontSize: 11,
+                    padding: '4px 8px',
+                    borderRadius: 6,
+                    background: YANTRA_THEME.vibhuti
+                  }}
+                >
+                  {testMeta}
+                </span>
               )}
+            </div>
 
             {testProgress && (
               <div style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 12, color: YANTRA_THEME.rudraksha }}>
@@ -1291,7 +1383,7 @@ export const App: React.FC = () => {
                 <div style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 11, fontWeight: 700 }}>
                   VERIFIED OUTPUT
                 </div>
-                <textarea style={{ ...inputStyle, minHeight: 110 }} readOnly value={testOutput} />
+                <textarea style={{ ...inputStyle, minHeight: 120 }} readOnly value={testOutput} />
               </div>
             )}
 
