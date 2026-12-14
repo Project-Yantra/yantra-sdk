@@ -23,6 +23,8 @@ export interface YantraTaskRunnerOptions {
   getCatalog: () => KoshCatalog | Promise<KoshCatalog>;
   /** Resolves the decrypted BYOK API key for a provider ID */
   getProviderKey: (providerId: string) => string | undefined;
+  /** Optional roster filter: when provided, only models toggled ON in ModelRegistryPanel are considered */
+  isModelSelected?: (modelId: string) => boolean;
   /** Canonical media store for resolving audio blobs */
   mediaStore: YantraMediaStore;
   /** Optional offline override check */
@@ -952,6 +954,7 @@ export function createYantraTaskRunner(
       if (!isLocal && !key) continue;
 
       for (const model of provider.models) {
+        if (options.isModelSelected && !options.isModelSelected(model.id)) continue;
         const matches = capabilities.some((cap) => model.capabilities.includes(cap));
         if (!matches) continue;
         all.push({
