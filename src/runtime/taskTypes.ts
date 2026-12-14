@@ -5,7 +5,7 @@ export type WireProtocol =
   | 'multipart_stt'
   | 'local_onnx';
 
-export type ModelCapability =
+export type RuntimeModelCapability =
   | 'stt'
   | 'multimodal_audio'
   | 'diarize'
@@ -33,7 +33,7 @@ export interface KoshModelSpec {
   providerId: string;
   wireProtocol: WireProtocol;
   endpointPath?: string;
-  capabilities: ModelCapability[];
+  capabilities: RuntimeModelCapability[];
   constraints?: KoshModelConstraints;
   chunking?: KoshChunkingPolicy;
   supportedLanguagePrefixes?: string[];

@@ -6,7 +6,7 @@ import {
   KoshCatalog,
   KoshModelSpec,
   KoshProviderSpec,
-  ModelCapability,
+  RuntimeModelCapability,
   PolishTaskInput,
   SynthesizeTaskInput,
   TaskAttemptTrace,
@@ -624,7 +624,7 @@ async function runGeminiInteractionsAdapter(
       (typeof opts.durationSec !== 'number' || opts.durationSec <= diarizeCap);
 
     const defaults = (model.requestDefaults || {}) as Record<string, unknown>;
-    const baseMode =
+    const baseMode: Record<string, unknown> =
       typeof defaults.mode === 'object' && defaults.mode !== null
         ? { ...(defaults.mode as Record<string, unknown>) }
         : { type: 'verbatim', timestamp_granularities: ['word'] };
@@ -924,7 +924,7 @@ export function createYantraTaskRunner(
   options: YantraTaskRunnerOptions
 ): YantraTaskRunner {
   async function listKeyedCandidates(
-    capabilities: ModelCapability[],
+    capabilities: RuntimeModelCapability[],
     preferredModelId?: string
   ): Promise<ResolvedModelTarget[]> {
     const catalog = await options.getCatalog();
@@ -962,7 +962,7 @@ export function createYantraTaskRunner(
         onProgress: input.onProgress
       });
 
-      const desiredCaps: ModelCapability[] = isOffline
+      const desiredCaps: RuntimeModelCapability[] = isOffline
         ? ['offline']
         : ['stt', 'multimodal_audio'];
 
