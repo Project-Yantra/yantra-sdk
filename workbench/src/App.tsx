@@ -9,6 +9,7 @@ import {
   TaskAttemptTrace,
   YantraMediaDescriptor
 } from '@yantra-runtime';
+import { ByodStorage, VaultManager, YantraAuth } from '@yantra-sdk';
 
 registerLocalOnnxLoader(async () => {
   const mod = await import('@huggingface/transformers');
@@ -18,6 +19,11 @@ registerLocalOnnxLoader(async () => {
     >
   };
 });
+
+// Shared Yantra SDK Auth + Cloud Storage + Key Vault singletons
+const workbenchAuth = new YantraAuth();
+const workbenchStorage = new ByodStorage(workbenchAuth);
+const workbenchVault = new VaultManager(workbenchAuth, workbenchStorage);
 
 const STAGING_CATALOG_URL =
   'https://raw.githubusercontent.com/Project-Yantra/kosh/main/catalog-staging.json';
@@ -298,12 +304,26 @@ function TraceTable({ trace }: { trace: TaskAttemptTrace[] }) {
 }
 
 export const App: React.FC = () => {
-  // 1. Catalog & Keys
+  // 0. Yantra Auth & Key Vault state
+  const [authSession, setAuthSession] = useState(() => workbenchAuth.getSession());
+  const [vaultUnlocked, setVaultUnlocked] = useState<boolean>(() =>
+    workbenchVault.isVaultUnlocked()
+  );
+  const [vaultLabs, setVaultLabs] = useState<string[]>(() =>
+    workbenchVault.getConfiguredLabIds()
+  );
+  const [vaultPassphrase, setVaultPassphrase] = useState<string>(() =>
+    workbenchVault.getSavedVaultPassphrase()
+  );
+  const [vaultBusy, setVaultBusy] = useState<boolean>(false);
+  const [vaultMsg, setVaultMsg] = useState<string>('');
+  const [showManualKeys, setShowManualKeys] = useState<boolean>(false);
+
+  // 1. Catalog & Manual Override Keys
   const [catalogMode, setCatalogMode] = useState<'staging' | 'live'>('staging');
   const [catalog, setCatalog] = useState<KoshCatalog>(FALLBACK_STAGING_CATALOG);
   const [catalogStatus, setCatalogStatus] = useState<string>('Loading staging catalog...');
-  const [keys, setKeys] = useState<Record<string, string>>(() => loadSessionKeys());
-  const [showKeys, setShowKeys] = useState<boolean>(false);
+  const [manualKeys, setManualKeys] = useState<Record<string, string>>(() => loadSessionKeys());
 
   // 2. Offline / Airplane Mode
   const [offlineMode, setOfflineMode] = useState<boolean>(() =>
@@ -357,7 +377,45 @@ export const App: React.FC = () => {
   const [translateMeta, setTranslateMeta] = useState<string>('');
   const [translateTrace, setTranslateTrace] = useState<TaskAttemptTrace[]>([]);
 
-  // Persist descriptors & session keys
+  // Listen for OAuth completion / error events from YantraAuth
+  useEffect(() => {
+    const onAuthUpdated = () => {
+      const s = workbenchAuth.getSession();
+      setAuthSession(s);
+      if (s && (s.provider === 'google' || s.provider === 'microsoft')) {
+        setVaultMsg(`Signed in as ${s.email}. Discovering cloud Key Vault...`);
+        void workbenchVault
+          .autoDiscoverAndRegisterCloudVault()
+          .then((desc) => {
+            const saved = workbenchVault.getSavedVaultPassphrase();
+            if (saved) setVaultPassphrase(saved);
+            setVaultMsg(
+              desc
+                ? `Found Key Vault: ${desc.fileName} (${desc.folderName || 'YantraVault'}). Enter passphrase to unlock.`
+                : 'Signed in. Enter your Key Vault passphrase to unlock.'
+            );
+          })
+          .catch(() => {
+            setVaultMsg('Signed in. Enter your Key Vault passphrase to unlock.');
+          });
+      }
+    };
+    const onAuthError = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail;
+      setVaultMsg(`Auth error: ${detail || 'Sign-in failed.'}`);
+    };
+    window.addEventListener('yantra:auth-updated', onAuthUpdated);
+    window.addEventListener('yantra:auth-error', onAuthError);
+    if (workbenchAuth.getSession()) {
+      onAuthUpdated();
+    }
+    return () => {
+      window.removeEventListener('yantra:auth-updated', onAuthUpdated);
+      window.removeEventListener('yantra:auth-error', onAuthError);
+    };
+  }, []);
+
+  // Persist descriptors & manual override keys
   useEffect(() => {
     try {
       localStorage.setItem(DESCRIPTORS_STORAGE_KEY, JSON.stringify(descriptors));
@@ -368,11 +426,11 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     try {
-      sessionStorage.setItem(KEYS_STORAGE_KEY, JSON.stringify(keys));
+      sessionStorage.setItem(KEYS_STORAGE_KEY, JSON.stringify(manualKeys));
     } catch {
       // ignore
     }
-  }, [keys]);
+  }, [manualKeys]);
 
   // Fetch Kosh catalog (staging vs live)
   async function loadCatalog(mode: 'staging' | 'live') {
@@ -399,15 +457,73 @@ export const App: React.FC = () => {
     void loadCatalog(catalogMode);
   }, [catalogMode]);
 
+  // Unlock Key Vault via passphrase or Passkey
+  async function handleUnlockVault(passOverride?: string) {
+    const pass = (passOverride ?? vaultPassphrase).trim();
+    if (!pass) {
+      setVaultMsg('Enter your Key Vault passphrase first.');
+      return;
+    }
+    setVaultBusy(true);
+    setVaultMsg('Unlocking encrypted Key Vault...');
+    try {
+      await workbenchVault.unlockOwnerVault(pass);
+      workbenchVault.setSavedVaultPassphrase(pass, 'session');
+      const labs = workbenchVault.getConfiguredLabIds();
+      setVaultUnlocked(true);
+      setVaultLabs(labs);
+      setVaultMsg(`Vault unlocked (${labs.length} provider keys loaded: ${labs.join(', ') || 'none'}).`);
+    } catch (err) {
+      setVaultMsg(`Unlock failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setVaultBusy(false);
+    }
+  }
+
+  async function handlePasskeyUnlock() {
+    setVaultBusy(true);
+    setVaultMsg('Verifying Passkey...');
+    try {
+      const pass = await workbenchVault.unlockVaultPassphraseWithPasskey();
+      setVaultPassphrase(pass);
+      await handleUnlockVault(pass);
+    } catch (err) {
+      setVaultMsg(`Passkey error: ${err instanceof Error ? err.message : String(err)}`);
+      setVaultBusy(false);
+    }
+  }
+
+  function handleLockVault() {
+    workbenchVault.lockVault();
+    setVaultUnlocked(false);
+    setVaultLabs([]);
+    setVaultMsg('Key Vault locked.');
+  }
+
+  function handleSignOut() {
+    workbenchVault.lockVault();
+    workbenchAuth.signOut();
+    setAuthSession(null);
+    setVaultUnlocked(false);
+    setVaultLabs([]);
+    setVaultMsg('Signed out.');
+  }
+
+  // Pull keys from unlocked Yantra Key Vault first, with optional manual override
   const taskRunner = useMemo(
     () =>
       createYantraTaskRunner({
         getCatalog: () => catalog,
-        getProviderKey: (providerId) => keys[providerId] || '',
+        getProviderKey: (providerId) => {
+          const fromVault = workbenchVault.isVaultUnlocked()
+            ? workbenchVault.getProviderKey(providerId)
+            : '';
+          return fromVault || manualKeys[providerId] || '';
+        },
         mediaStore,
         isOffline: () => offlineMode
       }),
-    [catalog, keys, mediaStore, offlineMode]
+    [catalog, manualKeys, mediaStore, offlineMode, vaultUnlocked, vaultLabs]
   );
 
   const allModels: Array<KoshModelSpec & { providerLabel: string }> = useMemo(() => {
@@ -615,9 +731,11 @@ export const App: React.FC = () => {
     }
   }
 
+  const hasPasskey = workbenchVault.hasPasskeyForVault();
+
   return (
     <div style={{ maxWidth: 980, margin: '0 auto', padding: '16px 14px 48px', display: 'grid', gap: 16 }}>
-      {/* Header & Control Strip */}
+      {/* Header & Yantra Vault Strip */}
       <header
         style={{
           background: '#1C1E21',
@@ -625,7 +743,7 @@ export const App: React.FC = () => {
           borderRadius: 12,
           padding: '14px 16px',
           display: 'grid',
-          gap: 10
+          gap: 12
         }}
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
@@ -666,14 +784,119 @@ export const App: React.FC = () => {
             <button
               type="button"
               style={{ ...btnStyle, background: '#2C3035', color: '#FFFFFF', borderColor: '#484D54' }}
-              onClick={() => setShowKeys((v) => !v)}
+              onClick={() => setShowManualKeys((v) => !v)}
             >
-              {showKeys ? 'Hide Keys' : 'API Keys'}
+              {showManualKeys ? 'Hide Manual' : 'Manual Keys'}
             </button>
           </div>
         </div>
 
-        {showKeys && (
+        {/* Yantra Auth & Key Vault Bar */}
+        <div
+          style={{
+            borderTop: '1px solid #353940',
+            paddingTop: 10,
+            display: 'grid',
+            gap: 8
+          }}
+        >
+          {!authSession ? (
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <span style={{ fontSize: 12.5, color: '#E8C58E' }}>
+                Sign in to pull API keys from your encrypted Key Vault:
+              </span>
+              <button
+                type="button"
+                style={primaryBtnStyle}
+                onClick={() => void workbenchAuth.signIn('google').catch((e) => setVaultMsg(String(e)))}
+              >
+                Sign in with Google
+              </button>
+              <button
+                type="button"
+                style={{ ...btnStyle, background: '#2C3035', color: '#FFFFFF', borderColor: '#484D54' }}
+                onClick={() => void workbenchAuth.signIn('microsoft').catch((e) => setVaultMsg(String(e)))}
+              >
+                Sign in with Microsoft
+              </button>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <span style={{ fontSize: 12.5, color: '#BFB7A8' }}>
+                Account: <strong style={{ color: '#FAF8F3' }}>{authSession.email}</strong> ({authSession.provider})
+              </span>
+
+              {vaultUnlocked ? (
+                <>
+                  <span
+                    style={{
+                      ...monoBadge,
+                      background: '#1D6B42',
+                      color: '#FFFFFF'
+                    }}
+                  >
+                    🔓 VAULT UNLOCKED · {vaultLabs.join(', ') || 'no keys'}
+                  </span>
+                  <button
+                    type="button"
+                    style={{ ...btnStyle, padding: '5px 10px', fontSize: 12 }}
+                    onClick={handleLockVault}
+                  >
+                    Lock Vault
+                  </button>
+                </>
+              ) : (
+                <>
+                  <input
+                    type="password"
+                    style={{ ...inputStyle, maxWidth: 220, padding: '6px 9px' }}
+                    value={vaultPassphrase}
+                    onChange={(e) => setVaultPassphrase(e.target.value)}
+                    placeholder="Key Vault passphrase..."
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void handleUnlockVault();
+                    }}
+                  />
+                  <button
+                    type="button"
+                    style={primaryBtnStyle}
+                    disabled={vaultBusy}
+                    onClick={() => void handleUnlockVault()}
+                  >
+                    {vaultBusy ? 'Unlocking...' : 'Unlock Vault'}
+                  </button>
+                  {hasPasskey && (
+                    <button
+                      type="button"
+                      style={btnStyle}
+                      disabled={vaultBusy}
+                      onClick={() => void handlePasskeyUnlock()}
+                    >
+                      1-Tap Passkey
+                    </button>
+                  )}
+                </>
+              )}
+
+              <button
+                type="button"
+                style={{ ...btnStyle, background: '#2C3035', color: '#FFFFFF', borderColor: '#484D54', padding: '5px 10px', fontSize: 12 }}
+                onClick={handleSignOut}
+              >
+                Sign Out
+              </button>
+            </div>
+          )}
+
+          {vaultMsg && (
+            <div style={{ fontSize: 12, color: '#E8C58E', fontFamily: 'ui-monospace, monospace' }}>
+              {vaultMsg}
+            </div>
+          )}
+        </div>
+
+        {/* Optional Manual Override + ONNX Preload */}
+        {showManualKeys && (
           <div
             style={{
               display: 'grid',
@@ -685,13 +908,13 @@ export const App: React.FC = () => {
           >
             {(['google', 'sarvam', 'openrouter'] as const).map((pid) => (
               <label key={pid} style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-                <span style={{ color: '#BFB7A8', textTransform: 'uppercase' }}>{pid} API Key (Session Only)</span>
+                <span style={{ color: '#BFB7A8', textTransform: 'uppercase' }}>{pid} Manual Override (Session Only)</span>
                 <input
                   type="password"
                   style={inputStyle}
-                  value={keys[pid] || ''}
-                  onChange={(e) => setKeys((prev) => ({ ...prev, [pid]: e.target.value }))}
-                  placeholder={`Enter ${pid} key...`}
+                  value={manualKeys[pid] || ''}
+                  onChange={(e) => setManualKeys((prev) => ({ ...prev, [pid]: e.target.value }))}
+                  placeholder={`Optional ${pid} override...`}
                 />
               </label>
             ))}
