@@ -5,6 +5,8 @@ export type WireProtocol =
   | 'multipart_stt'
   | 'local_onnx';
 
+export type MediaModality = 'audio' | 'text' | 'document' | 'image' | 'video';
+
 export type RuntimeModelCapability =
   | 'stt'
   | 'multimodal_audio'
@@ -13,6 +15,9 @@ export type RuntimeModelCapability =
   | 'translate'
   | 'polish'
   | 'polish_dual_output'
+  | 'vision'
+  | 'document'
+  | 'video'
   | 'offline';
 
 export interface KoshChunkingPolicy {
@@ -71,6 +76,7 @@ export type MediaStorageTier = 'memory' | 'idb' | 'native_fs' | 'cloud_only';
 export interface YantraMediaDescriptor {
   id: string;
   title: string;
+  modality?: MediaModality;
   mimeType: string;
   sizeBytes: number;
   durationSec?: number;
@@ -84,12 +90,20 @@ export interface YantraMediaDescriptor {
 
 export interface YantraMediaStore {
   /**
-   * Normalizes browser-fragmented recordings (e.g. audio/webm;codecs=opus, audio/mp4)
-   * into a clean canonical container once at ingress and persists to IndexedDB / Filesystem.
+   * Normalizes browser-fragmented audio recordings into a canonical container once at ingress
+   * and persists to IndexedDB / Filesystem.
    */
   ingestAudio(
     input: Blob | File,
     meta: { title: string; normalizeToWav?: boolean }
+  ): Promise<YantraMediaDescriptor>;
+
+  /**
+   * Ingests any binary asset (audio, document/PDF, image, video) into IndexedDB / Filesystem.
+   */
+  ingestAsset(
+    input: Blob | File,
+    meta: { title: string; modality: MediaModality }
   ): Promise<YantraMediaDescriptor>;
 
   /**
@@ -179,9 +193,20 @@ export interface SynthesizeTaskInput {
   signal?: AbortSignal;
 }
 
+export interface AnalyzeMediaTaskInput {
+  media: YantraMediaDescriptor;
+  modality: Exclude<MediaModality, 'text'>;
+  systemPrompt: string;
+  userPrompt?: string;
+  preferredModelId?: string;
+  signal?: AbortSignal;
+  onProgress?: (msg: string) => void;
+}
+
 export interface YantraTaskRunner {
   transcribe(input: TranscribeTaskInput): Promise<YantraTaskResult<TranscribeTaskOutput>>;
   polish(input: PolishTaskInput): Promise<YantraTaskResult<{ polishedText: string; skippedSecondPass: boolean }>>;
   translate(input: TranslateTaskInput): Promise<YantraTaskResult<{ translatedText: string; scriptVerified: boolean }>>;
   synthesize(input: SynthesizeTaskInput): Promise<YantraTaskResult<{ markdownText: string }>>;
+  analyzeMedia(input: AnalyzeMediaTaskInput): Promise<YantraTaskResult<{ markdownText: string }>>;
 }
