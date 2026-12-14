@@ -10,6 +10,7 @@ export * from './ui/AuthGatePanel.js';
 export * from './ui/WorkspaceGatePanel.js';
 export * from './ui/ModelRegistryPanel.js';
 export * from './ui/KeyVaultUnlockModal.js';
+export * from './runtime';
 
 export { ByodStorage as YantraStorage } from './storage/ByodStorage.js';
 export { VaultManager as YantraRegistry } from './vault/VaultManager.js';
