@@ -1,5 +1,7 @@
 export type MediaModality = 'audio' | 'text' | 'document' | 'image' | 'video';
 
+export type MediaStorageTier = 'memory' | 'indexeddb' | 'filesystem' | 'cloud' | 'local';
+
 export type WireProtocol =
   | 'gemini_interactions'
   | 'gemini_generate'
@@ -48,6 +50,8 @@ export interface YantraMediaDescriptor {
   durationSec?: number;
   modality?: MediaModality;
   createdAt: string;
+  localPath?: string;
+  cloudFileId?: string;
   indexedDbKey?: string;
   cloudRef?: {
     provider: 'google' | 'microsoft';
@@ -85,7 +89,7 @@ export interface YantraMediaStore {
     }
   ): Promise<{
     blob: Blob;
-    sourceTier: 'memory' | 'indexeddb' | 'cloud';
+    sourceTier: MediaStorageTier;
   }>;
   deleteMedia?(id: string): Promise<void>;
 }
