@@ -45,6 +45,10 @@ export interface YantraTaskRunnerOptions {
   mediaStore: YantraMediaStore;
   /** Optional offline override check */
   isOffline?: () => boolean;
+  /** App identifier stamped into WalletLedgerEntry rows (e.g. 'saar', 'yantra-workbench') */
+  appId?: string;
+  /** Automatically record actual spend & tokens into VaultManager's encrypted ledger (defaults to true) */
+  autoRecordWalletLedger?: boolean;
 }
 
 const INR_PER_USD = 85;
@@ -1511,6 +1515,69 @@ export function createYantraTaskRunner(
   // Session-level flag tripped only when OpenRouter returns 402 for credits/key limit
   // (NEVER tripped for transient openrouter_in_flight_budget 402s)
   let openRouterFreeOnly = false;
+  const appId = options.appId || 'yantra-app';
+  const autoRecordLedger = options.autoRecordWalletLedger !== false;
+
+  let ledgerDepth = 0;
+
+  async function withLedgerScope<T>(
+    capability: string,
+    fn: () => Promise<YantraTaskResult<T>>,
+    note?: string
+  ): Promise<YantraTaskResult<T>> {
+    ledgerDepth++;
+    try {
+      const res = await fn();
+      if (ledgerDepth === 1) {
+        recordLedgerIfEnabled(capability, res, note);
+      }
+      return res;
+    } finally {
+      ledgerDepth = Math.max(0, ledgerDepth - 1);
+    }
+  }
+
+  function recordLedgerIfEnabled<T>(
+    capability: string,
+    result: YantraTaskResult<T>,
+    note?: string
+  ): YantraTaskResult<T> {
+    if (!autoRecordLedger || !options.vaultManager?.isVaultUnlocked()) {
+      return result;
+    }
+    const totalDurationMs = result.trace.reduce((acc, row) => acc + (row.durationMs || 0), 0);
+    try {
+      options.vaultManager.recordWalletLedgerEntry({
+        appId,
+        capability,
+        providerId: result.resolvedProviderId,
+        modelId: result.resolvedModelId,
+        goal: result.goalApplied,
+        strategy: result.strategyUsed,
+        predictedCostUsd: result.estimatedCostUsd ?? null,
+        actualCostUsd: typeof result.actualCostUsd === 'number' ? result.actualCostUsd : 0,
+        inputTokens: result.usageTokens?.inputTokens,
+        outputTokens: result.usageTokens?.outputTokens,
+        durationMs: totalDurationMs,
+        note
+      });
+    } catch {
+      // never fail a completed AI call on ledger write
+    }
+    return result;
+  }
+
+  function handleProvider402IfNeeded(providerId: string, err: unknown): void {
+    if (!options.vaultManager?.isVaultUnlocked()) return;
+    if (err instanceof OpenRouterCreditExhaustedError) {
+      options.vaultManager.markProviderWalletExhausted(providerId, err.limitSource);
+      return;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('HTTP 402')) {
+      options.vaultManager.markProviderWalletExhausted(providerId, 'http_402');
+    }
+  }
 
   async function resolveActiveCatalog(): Promise<KoshCatalog> {
     if (options.getCatalog) return options.getCatalog();
@@ -2682,6 +2749,7 @@ export function createYantraTaskRunner(
         } catch (err) {
           if (isAbortError(err) || input.signal?.aborted) throw err;
           lastErr = err instanceof Error ? err : new Error(String(err));
+          handleProvider402IfNeeded(target.provider.id, err);
           trace.push({
             providerId: target.provider.id,
             modelId: target.model.id,
@@ -2751,8 +2819,9 @@ export function createYantraTaskRunner(
                 })
               : await runOpenAiChatAdapter(target, systemPrompt, input.rawText, input.signal, {
                   goal,
-                  onOpenRouterCreditExhausted: () => {
+                  onOpenRouterCreditExhausted: (limitSource: string) => {
                     openRouterFreeOnly = true;
+                    options.vaultManager?.markProviderWalletExhausted(target.provider.id, limitSource);
                   }
                 });
 
@@ -2860,8 +2929,9 @@ export function createYantraTaskRunner(
                 })
               : runOpenAiChatAdapter(target, sysPrompt, input.text, input.signal, {
                   goal,
-                  onOpenRouterCreditExhausted: () => {
+                  onOpenRouterCreditExhausted: (limitSource: string) => {
                     openRouterFreeOnly = true;
+                    options.vaultManager?.markProviderWalletExhausted(target.provider.id, limitSource);
                   }
                 });
 
@@ -3010,8 +3080,9 @@ export function createYantraTaskRunner(
                   input.signal,
                   {
                     goal,
-                    onOpenRouterCreditExhausted: () => {
+                    onOpenRouterCreditExhausted: (limitSource: string) => {
                       openRouterFreeOnly = true;
+                      options.vaultManager?.markProviderWalletExhausted(target.provider.id, limitSource);
                     }
                   }
                 );
@@ -3247,6 +3318,7 @@ export function createYantraTaskRunner(
         } catch (err) {
           if (isAbortError(err) || input.signal?.aborted) throw err;
           lastErr = err instanceof Error ? err : new Error(String(err));
+          handleProvider402IfNeeded(target.provider.id, err);
           trace.push({
             providerId: target.provider.id,
             modelId: target.model.id,
@@ -3263,5 +3335,14 @@ export function createYantraTaskRunner(
     }
   };
 
-  return runner;
+  return {
+    planCapability: runner.planCapability,
+    captureRamble: (input) => withLedgerScope('ramble', () => runner.captureRamble(input)),
+    runSmaran: (input) => withLedgerScope('smaran', () => runner.runSmaran(input)),
+    transcribe: (input) => withLedgerScope('transcribe', () => runner.transcribe(input)),
+    polish: (input) => withLedgerScope('polish', () => runner.polish(input)),
+    translate: (input) => withLedgerScope('translate', () => runner.translate(input)),
+    synthesize: (input) => withLedgerScope('synthesize', () => runner.synthesize(input)),
+    analyzeMedia: (input) => withLedgerScope(`analyze_${input.modality}`, () => runner.analyzeMedia(input))
+  };
 }
