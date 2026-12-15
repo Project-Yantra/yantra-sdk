@@ -43,7 +43,7 @@ registerLocalOnnxLoader(async () => {
 // Canonical Yantra SDK singletons (zero hardcoded models or keys)
 const workbenchAuth = new YantraAuth();
 const workbenchStorage = new ByodStorage(workbenchAuth);
-const workbenchVault = new VaultManager(workbenchAuth, workbenchStorage);
+const workbenchVault = new VaultManager(workbenchAuth, workbenchStorage, undefined, 'yantra_workbench_cache');
 
 const DESCRIPTORS_STORAGE_KEY = 'yantra_workbench_media_descriptors_v2';
 const CUSTOM_STAGES_STORAGE_KEY = 'yantra_workbench_process_stages_v2';
