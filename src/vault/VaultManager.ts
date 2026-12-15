@@ -15,6 +15,7 @@ import {
   LastVaultByProviderMap,
   PasskeyWrappedSecret,
   PassphrasePersistenceMode,
+  ProviderWalletState,
   ModelCapability,
   ModelRegistryOverrides,
   ModelSpec,
@@ -23,6 +24,8 @@ import {
   StorageLocationConfig,
   StorageProvider,
   VaultRole,
+  WalletCurrency,
+  WalletLedgerEntry,
   WorkspaceConfig,
 } from '../types.js';
 import { YantraAuth } from '../auth/yantraAuth.js';
@@ -248,6 +251,9 @@ export class VaultManager {
   private memActiveVaultDescId: string | null = null;
   private memLastVaultByProvider: LastVaultByProviderMap | null = null;
   private memActiveWorkspaceByProvider: Partial<Record<AuthProvider, string>> | null = null;
+  private walletSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly MAX_LEDGER_ENTRIES = 250;
+  private readonly INR_PER_USD = 85;
 
   constructor(
     private auth?: YantraAuth,
@@ -858,6 +864,10 @@ export class VaultManager {
   }
 
   public lockVault(): void {
+    if (this.walletSyncTimer !== null) {
+      clearTimeout(this.walletSyncTimer);
+      this.walletSyncTimer = null;
+    }
     this.activeVault = null;
     this.activePassphrase = null;
     this.activeVaultUrl = null;
@@ -2634,6 +2644,8 @@ export class VaultManager {
       updatedAt: new Date().toISOString(),
       labKeys: {},
       issuedInvites: [],
+      wallets: {},
+      walletLedger: [],
     };
     return this.activeVault;
   }
@@ -2698,6 +2710,8 @@ export class VaultManager {
       issuedInvites: this.activeVault.issuedInvites,
       standaloneModelKeys: this.activeVault.standaloneModelKeys,
       keyVaultStorage: this.activeVault.keyVaultStorage,
+      wallets: this.activeVault.wallets || {},
+      walletLedger: (this.activeVault.walletLedger || []).slice(0, this.MAX_LEDGER_ENTRIES),
     };
 
     const envelope = await encryptEnvelope(payloadToEncrypt, this.activePassphrase, 'yantra-vault');
@@ -2872,6 +2886,343 @@ export class VaultManager {
     this.pruneRedundantCustomModels();
     this.migrateLegacyVaultConfigToWorkspaceIfNeeded();
     void this.pushWorkspacesToCloud().catch(() => {});
+    if (this.hasProviderKey('openrouter')) {
+      void this.refreshOpenRouterWallet('openrouter').catch(() => {});
+    }
+    this.emitWalletUpdated();
+  }
+
+  // --- 2D. ENCRYPTED PROVIDER WALLETS & RUNNING CREDIT LEDGER ---
+
+  private emitWalletUpdated(): void {
+    if (typeof window !== 'undefined') {
+      try {
+        window.dispatchEvent(new CustomEvent('yantra:wallet-updated'));
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private resolveWalletKey(labId: string): string {
+    const clean = (labId || '').trim();
+    if (!clean) return 'unknown';
+    const wallets = this.activeVault?.wallets || {};
+    if (wallets[clean]) return clean;
+    for (const existingKey of Object.keys(wallets)) {
+      if (this.providerKeysMatch(existingKey, clean)) return existingKey;
+    }
+    const labKeys = this.activeVault?.labKeys || {};
+    for (const keyLab of Object.keys(labKeys)) {
+      if (this.providerKeysMatch(keyLab, clean)) return keyLab;
+    }
+    return clean;
+  }
+
+  private scheduleCloudWalletPersist(): void {
+    if (this.activeRole !== 'owner' || !this.activeVault || !this.activePassphrase) return;
+    const cfg = this.getKeyVaultStorageConfig(this.activeVaultId || undefined);
+    // Only auto-sync silently to cloud drives (Google Drive / OneDrive). Never pop a local download dialog!
+    if (cfg.provider !== 'google-drive' && cfg.provider !== 'onedrive') return;
+    if (this.walletSyncTimer !== null) {
+      clearTimeout(this.walletSyncTimer);
+    }
+    this.walletSyncTimer = setTimeout(() => {
+      this.walletSyncTimer = null;
+      void this.saveOwnerVault(cfg.provider, cfg.fileName, cfg.folderName, cfg.folderId).catch(() => {});
+    }, 1500);
+  }
+
+  public getProviderWallets(): Record<string, ProviderWalletState> {
+    if (!this.activeVault?.wallets) return {};
+    return { ...this.activeVault.wallets };
+  }
+
+  public getProviderWallet(labId: string): ProviderWalletState | undefined {
+    if (!this.activeVault?.wallets || !labId) return undefined;
+    const key = this.resolveWalletKey(labId);
+    return this.activeVault.wallets[key];
+  }
+
+  public setProviderWalletBudget(
+    labId: string,
+    opts: { currency?: WalletCurrency; startingBalance: number; label?: string }
+  ): ProviderWalletState {
+    if (this.activeRole !== 'owner' || !this.activeVault) {
+      throw new Error('Unlock your owner Key Vault to set a provider wallet balance.');
+    }
+    if (!this.activeVault.wallets) this.activeVault.wallets = {};
+    const key = this.resolveWalletKey(labId);
+    const existing = this.activeVault.wallets[key];
+    const currency: WalletCurrency =
+      opts.currency || (this.providerKeysMatch(key, 'sarvam') ? 'INR' : 'USD');
+    const cleanBalance = Math.max(0, Number(opts.startingBalance) || 0);
+    const remainingUsd =
+      currency === 'INR'
+        ? Number((cleanBalance / this.INR_PER_USD).toFixed(6))
+        : Number(cleanBalance.toFixed(6));
+    const now = new Date().toISOString();
+
+    const updated: ProviderWalletState = {
+      labId: key,
+      label: opts.label || existing?.label || key,
+      currency,
+      mode: 'self_tracked',
+      startingBalance: cleanBalance,
+      remainingInCurrency: Number(cleanBalance.toFixed(4)),
+      remainingUsd,
+      spentTotalUsd: existing?.spentTotalUsd || 0,
+      exhausted: cleanBalance <= 0,
+      exhaustedReason: cleanBalance <= 0 ? 'zero_balance' : undefined,
+      updatedAt: now,
+    };
+
+    this.activeVault.wallets[key] = updated;
+    this.activeVault.updatedAt = now;
+    this.emitWalletUpdated();
+    this.scheduleCloudWalletPersist();
+    return updated;
+  }
+
+  public markProviderWalletExhausted(labId: string, reason = 'http_402'): void {
+    if (!this.activeVault) return;
+    if (!this.activeVault.wallets) this.activeVault.wallets = {};
+    const key = this.resolveWalletKey(labId);
+    const existing = this.activeVault.wallets[key];
+    const now = new Date().toISOString();
+    this.activeVault.wallets[key] = {
+      labId: key,
+      label: existing?.label || key,
+      currency: existing?.currency || (this.providerKeysMatch(key, 'sarvam') ? 'INR' : 'USD'),
+      mode: existing?.mode || 'self_tracked',
+      startingBalance: existing?.startingBalance,
+      remainingUsd: 0,
+      remainingInCurrency: 0,
+      spentTotalUsd: existing?.spentTotalUsd || 0,
+      spentTodayUsd: existing?.spentTodayUsd,
+      creditLimitUsd: existing?.creditLimitUsd,
+      isFreeTier: existing?.isFreeTier,
+      exhausted: true,
+      exhaustedReason: reason,
+      lastSyncedAt: existing?.lastSyncedAt,
+      updatedAt: now,
+    };
+    this.activeVault.updatedAt = now;
+    this.emitWalletUpdated();
+    this.scheduleCloudWalletPersist();
+  }
+
+  /**
+   * Queries OpenRouter's live GET /api/v1/key endpoint to reconcile exact remaining credits,
+   * total spend, daily spend, and free-tier status inside the encrypted vault.
+   */
+  public async refreshOpenRouterWallet(
+    labId = 'openrouter'
+  ): Promise<ProviderWalletState | null> {
+    if (!this.activeVault) return null;
+    const apiKey = this.getProviderKey(labId);
+    if (!apiKey) return null;
+
+    const res = await fetch('https://openrouter.ai/api/v1/key', {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${apiKey.trim()}`,
+      },
+    });
+    if (!res.ok) {
+      throw new Error(`OpenRouter /api/v1/key returned HTTP ${res.status}`);
+    }
+    const json = (await res.json()) as {
+      data?: {
+        label?: string;
+        limit?: number | null;
+        limit_remaining?: number | null;
+        usage?: number;
+        usage_daily?: number;
+        is_free_tier?: boolean;
+      };
+    };
+    const data = json?.data;
+    if (!data) return null;
+
+    if (!this.activeVault.wallets) this.activeVault.wallets = {};
+    const key = this.resolveWalletKey(labId);
+    const now = new Date().toISOString();
+    const remainingUsd =
+      typeof data.limit_remaining === 'number'
+        ? Number(data.limit_remaining.toFixed(6))
+        : undefined;
+    const spentTotalUsd =
+      typeof data.usage === 'number' ? Number(data.usage.toFixed(6)) : 0;
+    const spentTodayUsd =
+      typeof data.usage_daily === 'number' ? Number(data.usage_daily.toFixed(6)) : undefined;
+    const isFreeTier = Boolean(data.is_free_tier);
+    const exhausted =
+      typeof remainingUsd === 'number' && remainingUsd <= 0 && !isFreeTier;
+
+    const updated: ProviderWalletState = {
+      labId: key,
+      label: data.label || 'OpenRouter',
+      currency: 'USD',
+      mode: 'live_api',
+      remainingUsd,
+      remainingInCurrency: remainingUsd,
+      spentTotalUsd,
+      spentTodayUsd,
+      creditLimitUsd: data.limit ?? null,
+      isFreeTier,
+      exhausted,
+      exhaustedReason: exhausted ? 'openrouter_credits' : undefined,
+      lastSyncedAt: now,
+      updatedAt: now,
+    };
+
+    this.activeVault.wallets[key] = updated;
+    this.activeVault.updatedAt = now;
+    this.emitWalletUpdated();
+    this.scheduleCloudWalletPersist();
+    return updated;
+  }
+
+  public recordWalletLedgerEntry(
+    input: Omit<WalletLedgerEntry, 'id' | 'timestamp' | 'balanceAfterUsd'> & {
+      id?: string;
+      timestamp?: string;
+    }
+  ): WalletLedgerEntry | null {
+    if (!this.activeVault) return null;
+    if (!this.activeVault.wallets) this.activeVault.wallets = {};
+    if (!this.activeVault.walletLedger) this.activeVault.walletLedger = [];
+
+    const now = input.timestamp || new Date().toISOString();
+    const costUsd = Math.max(0, Number(input.actualCostUsd) || 0);
+    const providerKey = this.resolveWalletKey(input.providerId);
+    const isLocal = providerKey === 'local';
+
+    let balanceAfterUsd: number | undefined;
+    if (!isLocal) {
+      const existing = this.activeVault.wallets[providerKey];
+      const currency: WalletCurrency =
+        existing?.currency || (this.providerKeysMatch(providerKey, 'sarvam') ? 'INR' : 'USD');
+      const nextSpent = Number(((existing?.spentTotalUsd || 0) + costUsd).toFixed(6));
+
+      let nextRemainingUsd = existing?.remainingUsd;
+      let nextRemainingInCur = existing?.remainingInCurrency;
+
+      if (typeof nextRemainingUsd === 'number') {
+        nextRemainingUsd = Math.max(0, Number((nextRemainingUsd - costUsd).toFixed(6)));
+        nextRemainingInCur =
+          currency === 'INR'
+            ? Number((nextRemainingUsd * this.INR_PER_USD).toFixed(4))
+            : nextRemainingUsd;
+      }
+
+      const updatedWallet: ProviderWalletState = {
+        labId: providerKey,
+        label: existing?.label || providerKey,
+        currency,
+        mode: existing?.mode || 'spend_only',
+        startingBalance: existing?.startingBalance,
+        remainingUsd: nextRemainingUsd,
+        remainingInCurrency: nextRemainingInCur,
+        spentTotalUsd: nextSpent,
+        spentTodayUsd:
+          typeof existing?.spentTodayUsd === 'number'
+            ? Number((existing.spentTodayUsd + costUsd).toFixed(6))
+            : undefined,
+        creditLimitUsd: existing?.creditLimitUsd,
+        isFreeTier: existing?.isFreeTier,
+        exhausted:
+          existing?.exhausted ||
+          (existing?.mode === 'self_tracked' &&
+            typeof nextRemainingUsd === 'number' &&
+            nextRemainingUsd <= 0),
+        exhaustedReason: existing?.exhaustedReason,
+        lastSyncedAt: existing?.lastSyncedAt,
+        updatedAt: now,
+      };
+      this.activeVault.wallets[providerKey] = updatedWallet;
+      balanceAfterUsd = nextRemainingUsd;
+    }
+
+    const entry: WalletLedgerEntry = {
+      id: input.id || `led_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: now,
+      appId: input.appId || 'yantra-app',
+      capability: input.capability,
+      providerId: providerKey,
+      modelId: input.modelId,
+      goal: input.goal,
+      strategy: input.strategy,
+      predictedCostUsd: input.predictedCostUsd,
+      actualCostUsd: Number(costUsd.toFixed(6)),
+      inputTokens: input.inputTokens,
+      outputTokens: input.outputTokens,
+      durationMs: input.durationMs,
+      balanceAfterUsd,
+      note: input.note,
+    };
+
+    this.activeVault.walletLedger = [
+      entry,
+      ...this.activeVault.walletLedger.slice(0, this.MAX_LEDGER_ENTRIES - 1),
+    ];
+    this.activeVault.updatedAt = now;
+    this.emitWalletUpdated();
+    this.scheduleCloudWalletPersist();
+
+    if (this.providerKeysMatch(providerKey, 'openrouter')) {
+      void this.refreshOpenRouterWallet(providerKey).catch(() => {});
+    }
+
+    return entry;
+  }
+
+  public listWalletLedger(limit = 50): WalletLedgerEntry[] {
+    if (!this.activeVault?.walletLedger) return [];
+    return this.activeVault.walletLedger.slice(0, Math.max(1, limit));
+  }
+
+  public clearWalletLedger(): void {
+    if (this.activeRole !== 'owner' || !this.activeVault) {
+      throw new Error('Only the vault owner can clear the credit ledger.');
+    }
+    this.activeVault.walletLedger = [];
+    this.activeVault.updatedAt = new Date().toISOString();
+    this.emitWalletUpdated();
+    this.scheduleCloudWalletPersist();
+  }
+
+  public getWalletSummary(): {
+    totalRemainingUsd: number | null;
+    totalSpentUsd: number;
+    providerCount: number;
+    ledgerCount: number;
+    hasLiveBalance: boolean;
+  } {
+    const wallets = Object.values(this.activeVault?.wallets || {});
+    const ledger = this.activeVault?.walletLedger || [];
+    let hasRem = false;
+    let totalRem = 0;
+    let totalSpent = 0;
+    let hasLive = false;
+
+    for (const w of wallets) {
+      totalSpent += w.spentTotalUsd || 0;
+      if (w.mode === 'live_api') hasLive = true;
+      if (typeof w.remainingUsd === 'number') {
+        hasRem = true;
+        totalRem += w.remainingUsd;
+      }
+    }
+
+    return {
+      totalRemainingUsd: hasRem ? Number(totalRem.toFixed(6)) : null,
+      totalSpentUsd: Number(totalSpent.toFixed(6)),
+      providerCount: wallets.length,
+      ledgerCount: ledger.length,
+      hasLiveBalance: hasLive,
+    };
   }
 
   // --- 3. SHARED ACCESS INVITES & REVOCATION ---
