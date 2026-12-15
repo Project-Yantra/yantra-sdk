@@ -893,13 +893,24 @@ export class VaultManager {
     loc: Omit<StorageLocationConfig, 'id' | 'createdAt'> & { id?: string }
   ): StorageLocationConfig {
     const existing = this.listStorageLocations();
+    const cleanFolder = loc.folderName.trim() || 'YantraVault';
+    const leafLow = this.normalizeLeafFolderName(cleanFolder).toLowerCase();
+    const matched = !loc.id
+      ? existing.find(
+          (x) =>
+            x.provider === loc.provider &&
+            ((loc.folderId && x.folderId === loc.folderId) ||
+              this.normalizeLeafFolderName(x.folderName).toLowerCase() === leafLow)
+        )
+      : existing.find((x) => x.id === loc.id);
+
     const record: StorageLocationConfig = {
-      id: loc.id || `stor_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      label: loc.label.trim() || `${loc.provider} / ${loc.folderName}`,
+      id: loc.id || matched?.id || `stor_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      label: loc.label.trim() || matched?.label || `${loc.provider} / ${cleanFolder}`,
       provider: loc.provider,
-      folderName: loc.folderName.trim() || 'YantraVault',
-      folderId: loc.folderId,
-      createdAt: new Date().toISOString(),
+      folderName: cleanFolder,
+      folderId: loc.folderId || matched?.folderId,
+      createdAt: matched?.createdAt || new Date().toISOString(),
     };
     const next = [record, ...existing.filter((x) => x.id !== record.id)];
     this.memStorageLocations = next;
@@ -1390,9 +1401,16 @@ export class VaultManager {
     ws: Omit<WorkspaceConfig, 'id' | 'updatedAt'> & { id?: string }
   ): WorkspaceConfig {
     const existing = this.listAllWorkspacesRaw();
-    const prev = ws.id ? existing.find((x) => x.id === ws.id) : undefined;
+    const cleanNameLow = (ws.name || '').trim().toLowerCase();
+    const prev = ws.id
+      ? existing.find((x) => x.id === ws.id)
+      : existing.find(
+          (x) =>
+            x.storageId === ws.storageId &&
+            (!cleanNameLow || (x.name || '').trim().toLowerCase() === cleanNameLow)
+        ) || existing.find((x) => x.storageId === ws.storageId);
     const record: WorkspaceConfig = {
-      id: ws.id || `ws_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      id: ws.id || prev?.id || `ws_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       name: ws.name.trim() || prev?.name || 'Personal Workspace',
       appId: ws.appId ?? prev?.appId,
       storageId: ws.storageId,
