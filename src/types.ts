@@ -196,7 +196,7 @@ export interface LabKeyEntry {
   updatedAt: string;
 }
 
-export type WalletCurrency = 'USD' | 'INR';
+export type WalletCurrency = 'USD' | 'INR' | 'CREDITS' | 'MINUTES';
 
 export type WalletBalanceMode = 'live_api' | 'self_tracked' | 'spend_only';
 
@@ -217,6 +217,12 @@ export interface ProviderWalletState {
   spentTodayUsd?: number;
   /** Credit limit reported by live provider API (null = pay-as-you-go / unlimited) */
   creditLimitUsd?: number | null;
+  /** Optional reset cadence reported by provider (e.g. 'daily' | 'weekly' | 'monthly') */
+  limitReset?: string | null;
+  /** Optional USD equivalent of 1 native unit when currency is CREDITS or MINUTES */
+  usdPerUnit?: number;
+  /** Whether credits persist until spent or reset on a billing cycle */
+  resetPolicy?: 'prepaid' | 'monthly_reset';
   /** True when live provider reports a free-tier / $0 key */
   isFreeTier?: boolean;
   /** True when provider returned HTTP 402 quota/credit exhaustion */
@@ -241,6 +247,8 @@ export interface WalletLedgerEntry {
   outputTokens?: number;
   durationMs?: number;
   balanceAfterUsd?: number;
+  nativeUnitsSpent?: number;
+  nativeUnit?: WalletCurrency;
   note?: string;
 }
 
