@@ -196,6 +196,54 @@ export interface LabKeyEntry {
   updatedAt: string;
 }
 
+export type WalletCurrency = 'USD' | 'INR';
+
+export type WalletBalanceMode = 'live_api' | 'self_tracked' | 'spend_only';
+
+export interface ProviderWalletState {
+  labId: string;
+  label?: string;
+  currency: WalletCurrency;
+  mode: WalletBalanceMode;
+  /** Optional user-entered top-up / starting balance (in wallet currency) */
+  startingBalance?: number;
+  /** Remaining balance in USD (live from OpenRouter /api/v1/key or auto-decremented) */
+  remainingUsd?: number;
+  /** Remaining balance in the wallet's preferred currency */
+  remainingInCurrency?: number;
+  /** Cumulative spend tracked in USD */
+  spentTotalUsd: number;
+  /** Daily spend reported by live provider API (e.g. OpenRouter usage_daily) */
+  spentTodayUsd?: number;
+  /** Credit limit reported by live provider API (null = pay-as-you-go / unlimited) */
+  creditLimitUsd?: number | null;
+  /** True when live provider reports a free-tier / $0 key */
+  isFreeTier?: boolean;
+  /** True when provider returned HTTP 402 quota/credit exhaustion */
+  exhausted?: boolean;
+  exhaustedReason?: string;
+  lastSyncedAt?: string;
+  updatedAt: string;
+}
+
+export interface WalletLedgerEntry {
+  id: string;
+  timestamp: string;
+  appId: string;
+  capability: string;
+  providerId: string;
+  modelId: string;
+  goal?: string;
+  strategy?: string;
+  predictedCostUsd?: number | null;
+  actualCostUsd: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  durationMs?: number;
+  balanceAfterUsd?: number;
+  note?: string;
+}
+
 export interface KeyVaultPayload {
   version: '2.0';
   ownerEmail: string;
@@ -203,6 +251,10 @@ export interface KeyVaultPayload {
   labKeys: Record<string, LabKeyEntry>;
   issuedInvites?: IssuedInviteRecord[];
   standaloneModelKeys?: Record<string, { apiKey: string; baseUrl: string; protocol: ApiProtocol }>;
+  /** Encrypted per-provider wallet balances & budgets synced inside .yantra-vault */
+  wallets?: Record<string, ProviderWalletState>;
+  /** Encrypted running passbook of API credit consumption across devices */
+  walletLedger?: WalletLedgerEntry[];
 }
 
 export interface EncryptedEnvelope {
