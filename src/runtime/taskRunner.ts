@@ -7,7 +7,6 @@ import {
   AnalyzeMediaTaskInput,
   CapabilityPlanOption,
   CapabilityPlanResult,
-  ExecutionStrategy,
   KoshCatalog,
   KoshModelPricing,
   KoshModelSpec,
@@ -432,7 +431,7 @@ function compareByCheapest(a: CapabilityPlanOption, b: CapabilityPlanOption): nu
   return a.estimatedLatencySec - b.estimatedLatencySec;
 }
 
-function parseDualJsonOutput<T extends Record<string, string>>(
+function parseDualJsonOutput(
   raw: string,
   primaryKey: string,
   secondaryKey: string

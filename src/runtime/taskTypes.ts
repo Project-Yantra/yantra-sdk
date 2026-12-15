@@ -1,6 +1,10 @@
 export type MediaModality = 'audio' | 'text' | 'document' | 'image' | 'video';
 
-export type MediaStorageTier = 'memory' | 'indexeddb' | 'filesystem' | 'cloud' | 'local';
+export type MediaStorageTier =
+  | 'memory'
+  | 'native_fs'
+  | 'idb'
+  | 'cloud_only';
 
 export type WireProtocol =
   | 'gemini_interactions'
@@ -49,41 +53,27 @@ export interface YantraMediaDescriptor {
   sizeBytes: number;
   durationSec?: number;
   modality?: MediaModality;
-  createdAt: string;
   localPath?: string;
   cloudFileId?: string;
-  indexedDbKey?: string;
-  cloudRef?: {
-    provider: 'google' | 'microsoft';
-    fileId: string;
-    path?: string;
-  };
+  createdAtIso?: string;
+  createdAt?: string;
+  storageTier?: MediaStorageTier;
   /** Optional cached verbatim transcript (Shruti) so Smaran/Manan can skip audio re-upload */
   cachedTranscript?: string;
 }
 
 export interface YantraMediaStore {
-  ingestAudio(
-    blob: Blob,
-    options?: {
-      id?: string;
-      title?: string;
-      normalizeToWav?: boolean;
-      durationSec?: number;
-    }
-  ): Promise<YantraMediaDescriptor>;
   ingestAsset(
-    blob: Blob,
-    options: {
-      id?: string;
-      title: string;
-      modality: MediaModality;
-      durationSec?: number;
-    }
+    input: Blob | File,
+    meta: { title: string; modality: MediaModality }
+  ): Promise<YantraMediaDescriptor>;
+  ingestAudio(
+    input: Blob | File,
+    meta: { title: string; normalizeToWav?: boolean }
   ): Promise<YantraMediaDescriptor>;
   resolveBlob(
     descriptor: YantraMediaDescriptor,
-    options?: {
+    opts?: {
       allowCloudFetch?: boolean;
       onProgress?: (msg: string) => void;
     }
@@ -91,7 +81,8 @@ export interface YantraMediaStore {
     blob: Blob;
     sourceTier: MediaStorageTier;
   }>;
-  deleteMedia?(id: string): Promise<void>;
+  evictLocalCache(descriptor: YantraMediaDescriptor): Promise<void>;
+  deleteLocal(descriptor: YantraMediaDescriptor): Promise<void>;
 }
 
 export interface KoshModelPricing {
