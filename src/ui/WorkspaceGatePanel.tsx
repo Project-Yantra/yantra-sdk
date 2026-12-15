@@ -146,7 +146,7 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
         currentSession?.provider === 'google' || currentSession?.provider === 'microsoft';
       if (!token || !isCloud) return;
 
-      const sessionKey = `${currentSession.provider}:${currentSession.email || 'user'}`;
+      const sessionKey = `${currentSession.provider}:${currentSession.email || 'user'}:${token.slice(-12)}`;
       if (!force && syncedCloudSessions.has(sessionKey)) return;
 
       setSyncingCache(true);
@@ -491,7 +491,15 @@ export const WorkspaceGatePanel: React.FC<WorkspaceGatePanelProps> = ({
           </div>
 
           {onSwitchAccount && (
-            <button type="button" style={btnStyle} onClick={onSwitchAccount} disabled={busy}>
+            <button
+              type="button"
+              style={btnStyle}
+              onClick={() => {
+                syncedCloudSessions.clear();
+                onSwitchAccount();
+              }}
+              disabled={busy}
+            >
               Sign Out
             </button>
           )}
