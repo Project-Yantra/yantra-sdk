@@ -2564,7 +2564,10 @@ export class VaultManager {
     let filtered: RegistryModel[];
     if (stageKey === 'shruti') {
       filtered = runnable.filter(
-        (m) => m.capabilities.includes('transcription') || m.capabilities.includes('audio')
+        (m) =>
+          (m.capabilities.includes('transcription') || m.capabilities.includes('audio')) &&
+          !this.providerKeysMatch(m.labId || m.provider, 'openrouter') &&
+          !m.id.toLowerCase().startsWith('openrouter/')
       );
     } else if (stageKey === 'translation') {
       const dedicated = runnable.filter((m) => m.capabilities.includes('translation'));
@@ -3080,7 +3083,10 @@ export class VaultManager {
 
     const updated: ProviderWalletState = {
       labId: key,
-      label: data.label || 'OpenRouter',
+      label:
+        data.label && !/^sk-or-/i.test(data.label.trim())
+          ? `OpenRouter (${data.label.trim()})`
+          : 'OpenRouter',
       currency: 'USD',
       mode: 'live_api',
       remainingUsd,
