@@ -1868,12 +1868,14 @@ export function createYantraTaskRunner(
             }
           }
 
-          // Option 3: 2-Pass Chained (STT → Reasoning LLM)
-          const sttCandidates = await listKeyedCandidates(['stt', 'multimodal_audio'], input.preferredModelId, false, 'best_quality');
+          // Option 3: 2-Pass Chained (Audio STT → Reasoning LLM, with on-device Whisper fallback if user only has an LLM/OpenRouter key)
+          const sttCandidates = (
+            await listKeyedCandidates(['stt', 'multimodal_audio'], input.preferredModelId, false, 'best_quality')
+          ).filter((c) => c.model.wireProtocol !== 'openai_chat');
           const llmPreferred = input.preferredLlmModelId || input.preferredModelId;
           const llmCandidates = await listKeyedCandidates(['polish', 'text'], llmPreferred, false, goal);
-          if (sttCandidates.length > 0 && llmCandidates.length > 0) {
-            const stt = sttCandidates[0];
+          if (llmCandidates.length > 0) {
+            const stt = sttCandidates[0] || makeLocalOfflineTarget('base');
             const llm =
               llmPreferred && llmCandidates[0].model.id === llmPreferred
                 ? llmCandidates[0]
@@ -2050,11 +2052,13 @@ export function createYantraTaskRunner(
           });
         }
 
-        // 2-Pass Fallback (Shruti STT → Smaran LLM)
-        const sttCandidates = await listKeyedCandidates(['stt', 'multimodal_audio'], input.preferredModelId, false, 'best_quality');
+        // 2-Pass Fallback (Shruti STT → Smaran LLM, with on-device Whisper fallback if no cloud STT key exists)
+        const sttCandidates = (
+          await listKeyedCandidates(['stt', 'multimodal_audio'], input.preferredModelId, false, 'best_quality')
+        ).filter((c) => c.model.wireProtocol !== 'openai_chat');
         const llmCandidates = await listKeyedCandidates(['text'], input.preferredLlmModelId || input.preferredModelId, false, goal);
-        if (sttCandidates.length > 0 && llmCandidates.length > 0) {
-          const stt = sttCandidates[0];
+        if (llmCandidates.length > 0) {
+          const stt = sttCandidates[0] || makeLocalOfflineTarget('base');
           const llm = llmCandidates[0];
           const est1 = estimateCostUsdForStep(stt.model, { textInputTokens: 0, outputTokens: estSpokenRawTokens, audioSec });
           const llmIn = estSpokenRawTokens + 140;
@@ -2136,7 +2140,11 @@ export function createYantraTaskRunner(
         outTokens = 450;
       }
 
-      const candidates = await listKeyedCandidates(caps, input.preferredModelId, isOffline, goal);
+      const rawCandidates = await listKeyedCandidates(caps, input.preferredModelId, isOffline, goal);
+      const candidates =
+        input.task === 'transcribe'
+          ? rawCandidates.filter((c) => c.model.wireProtocol !== 'openai_chat')
+          : rawCandidates;
       const uniqueTop: ResolvedModelTarget[] = [];
       const seen = new Set<string>();
       for (const c of candidates) {
@@ -2395,6 +2403,7 @@ export function createYantraTaskRunner(
               preferredModelId: sttStep?.modelId,
               goal,
               languageHint: input.languageHint,
+              offlineMode: sttStep?.wireProtocol === 'local_onnx',
               signal: input.signal,
               onProgress: input.onProgress
             });
@@ -2597,6 +2606,7 @@ export function createYantraTaskRunner(
               preferredModelId: sttStep?.modelId,
               goal,
               languageHint: input.languageHint,
+              offlineMode: sttStep?.wireProtocol === 'local_onnx',
               signal: input.signal,
               onProgress: input.onProgress
             });
@@ -2675,7 +2685,9 @@ export function createYantraTaskRunner(
             : 'Xenova/whisper-base'
           : input.preferredModelId;
 
-      let candidates = await listKeyedCandidates(desiredCaps, preferredOfflineId, isOffline, goal);
+      let candidates = (
+        await listKeyedCandidates(desiredCaps, preferredOfflineId, isOffline, goal)
+      ).filter((c) => c.model.wireProtocol !== 'openai_chat');
       if (candidates.length === 0 && isOffline) {
         candidates = [makeLocalOfflineTarget(input.whisperSize, preferredOfflineId)];
       }
