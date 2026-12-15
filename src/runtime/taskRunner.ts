@@ -5,17 +5,29 @@ import {
 import type { VaultManager } from '../vault/VaultManager.js';
 import {
   AnalyzeMediaTaskInput,
+  CapabilityPlanOption,
+  CapabilityPlanResult,
+  ExecutionStrategy,
   KoshCatalog,
+  KoshModelPricing,
   KoshModelSpec,
   KoshProviderSpec,
-  RuntimeModelCapability,
+  PlanCapabilityInput,
   PolishTaskInput,
+  RambleTaskInput,
+  RambleTaskOutput,
+  RoutingGoal,
+  RuntimeModelCapability,
+  SmaranTaskInput,
+  SmaranTaskOutput,
   SynthesizeTaskInput,
   TaskAttemptTrace,
+  TokenUsageMetrics,
   TranscribeTaskInput,
   TranscribeTaskOutput,
   TranslateTaskInput,
   WireProtocol,
+  YantraMediaDescriptor,
   YantraMediaStore,
   YantraTaskResult,
   YantraTaskRunner
@@ -34,6 +46,33 @@ export interface YantraTaskRunnerOptions {
   mediaStore: YantraMediaStore;
   /** Optional offline override check */
   isOffline?: () => boolean;
+}
+
+const INR_PER_USD = 85;
+
+interface ResolvedModelTarget {
+  provider: KoshProviderSpec;
+  model: KoshModelSpec;
+  apiKey: string;
+}
+
+interface AdapterExecutionOutput {
+  text: string;
+  secondaryText?: string;
+  speakerSegments?: Array<{ speakerId: string; text: string }>;
+  resolvedModelId?: string;
+  usageTokens?: TokenUsageMetrics;
+  actualCostUsd?: number;
+  openRouterLimitSource?: string;
+}
+
+class OpenRouterCreditExhaustedError extends Error {
+  limitSource: string;
+  constructor(message: string, limitSource: string) {
+    super(message);
+    this.name = 'OpenRouterCreditExhaustedError';
+    this.limitSource = limitSource;
+  }
 }
 
 async function catalogFromVaultManager(vault: VaultManager): Promise<KoshCatalog> {
@@ -122,6 +161,8 @@ async function catalogFromVaultManager(vault: VaultManager): Promise<KoshCatalog
           }
         }
 
+        const rawPricing = (m as unknown as { pricing?: KoshModelPricing }).pricing;
+
         return {
           id: m.id,
           label: m.label,
@@ -130,7 +171,8 @@ async function catalogFromVaultManager(vault: VaultManager): Promise<KoshCatalog
           endpointPath,
           capabilities: Array.from(caps),
           chunking,
-          requestDefaults
+          requestDefaults,
+          pricing: rawPricing
         };
       });
 
@@ -157,17 +199,281 @@ async function catalogFromVaultManager(vault: VaultManager): Promise<KoshCatalog
   };
 }
 
-interface ResolvedModelTarget {
-  provider: KoshProviderSpec;
-  model: KoshModelSpec;
-  apiKey: string;
+// ============================================================================
+// Pricing, Quality, and Latency Heuristics for CaaS Pre-Flight Planning
+// ============================================================================
+
+interface ResolvedPricing {
+  inputPer1MTokensUsd: number;
+  outputPer1MTokensUsd: number;
+  audioInputPer1MTokensUsd: number;
+  audioPerMinUsd: number;
+  audioTokensPerSec: number;
+  confidence: 'free' | 'catalog' | 'heuristic' | 'unlisted';
 }
 
-interface AdapterExecutionOutput {
-  text: string;
-  secondaryText?: string;
-  speakerSegments?: Array<{ speakerId: string; text: string }>;
-  resolvedModelId?: string;
+function isFreeModel(model: KoshModelSpec): boolean {
+  const idLow = model.id.toLowerCase();
+  return (
+    model.wireProtocol === 'local_onnx' ||
+    Boolean(model.pricing?.isFree) ||
+    idLow.endsWith(':free') ||
+    idLow === 'openrouter/free'
+  );
+}
+
+function resolveModelPricing(model: KoshModelSpec): ResolvedPricing {
+  if (isFreeModel(model)) {
+    return {
+      inputPer1MTokensUsd: 0,
+      outputPer1MTokensUsd: 0,
+      audioInputPer1MTokensUsd: 0,
+      audioPerMinUsd: 0,
+      audioTokensPerSec: 25,
+      confidence: 'free'
+    };
+  }
+
+  if (
+    model.pricing &&
+    (typeof model.pricing.inputPer1MTokensUsd === 'number' ||
+      typeof model.pricing.audioPerMinUsd === 'number')
+  ) {
+    return {
+      inputPer1MTokensUsd: model.pricing.inputPer1MTokensUsd ?? 0,
+      outputPer1MTokensUsd: model.pricing.outputPer1MTokensUsd ?? 0,
+      audioInputPer1MTokensUsd:
+        model.pricing.audioInputPer1MTokensUsd ?? model.pricing.inputPer1MTokensUsd ?? 0,
+      audioPerMinUsd: model.pricing.audioPerMinUsd ?? 0,
+      audioTokensPerSec: model.pricing.audioTokensPerSec ?? 25,
+      confidence: 'catalog'
+    };
+  }
+
+  const idLow = model.id.toLowerCase();
+  if (model.wireProtocol === 'multipart_stt' && (idLow.includes('saaras') || idLow.includes('dictate') || idLow.includes('saarika'))) {
+    return {
+      inputPer1MTokensUsd: 0,
+      outputPer1MTokensUsd: 0,
+      audioInputPer1MTokensUsd: 0,
+      audioPerMinUsd: idLow.includes('dictate') ? 0.008 : 0.006,
+      audioTokensPerSec: 0,
+      confidence: 'heuristic'
+    };
+  }
+  if (idLow.includes('flash-lite') || idLow.includes('flash-8b')) {
+    return {
+      inputPer1MTokensUsd: 0.1,
+      outputPer1MTokensUsd: 0.4,
+      audioInputPer1MTokensUsd: 0.3,
+      audioPerMinUsd: 0,
+      audioTokensPerSec: 25,
+      confidence: 'heuristic'
+    };
+  }
+  if (idLow.includes('gemini') && idLow.includes('flash')) {
+    return {
+      inputPer1MTokensUsd: 0.3,
+      outputPer1MTokensUsd: 2.0,
+      audioInputPer1MTokensUsd: 0.5,
+      audioPerMinUsd: 0,
+      audioTokensPerSec: 25,
+      confidence: 'heuristic'
+    };
+  }
+  if (idLow.includes('gemini') && idLow.includes('pro')) {
+    return {
+      inputPer1MTokensUsd: 1.25,
+      outputPer1MTokensUsd: 10.0,
+      audioInputPer1MTokensUsd: 1.25,
+      audioPerMinUsd: 0,
+      audioTokensPerSec: 25,
+      confidence: 'heuristic'
+    };
+  }
+  if (idLow.includes('gemini') && idLow.includes('transcribe')) {
+    return {
+      inputPer1MTokensUsd: 0,
+      outputPer1MTokensUsd: 0,
+      audioInputPer1MTokensUsd: 0,
+      audioPerMinUsd: 0.006,
+      audioTokensPerSec: 25,
+      confidence: 'heuristic'
+    };
+  }
+  if (idLow.includes('gpt-4o-mini') || idLow.includes('gpt-4.1-mini') || idLow.includes('haiku')) {
+    return {
+      inputPer1MTokensUsd: 0.15,
+      outputPer1MTokensUsd: 0.6,
+      audioInputPer1MTokensUsd: 0.5,
+      audioPerMinUsd: 0,
+      audioTokensPerSec: 25,
+      confidence: 'heuristic'
+    };
+  }
+  if (idLow.includes('sonnet') || idLow.includes('gpt-4o') || idLow.includes('gpt-4.1')) {
+    return {
+      inputPer1MTokensUsd: 2.5,
+      outputPer1MTokensUsd: 10.0,
+      audioInputPer1MTokensUsd: 3.0,
+      audioPerMinUsd: 0,
+      audioTokensPerSec: 25,
+      confidence: 'heuristic'
+    };
+  }
+  if (idLow.includes('sarvam')) {
+    return {
+      inputPer1MTokensUsd: 0.25,
+      outputPer1MTokensUsd: 0.75,
+      audioInputPer1MTokensUsd: 0,
+      audioPerMinUsd: 0,
+      audioTokensPerSec: 0,
+      confidence: 'heuristic'
+    };
+  }
+
+  return {
+    inputPer1MTokensUsd: 0,
+    outputPer1MTokensUsd: 0,
+    audioInputPer1MTokensUsd: 0,
+    audioPerMinUsd: 0,
+    audioTokensPerSec: 25,
+    confidence: 'unlisted'
+  };
+}
+
+function estimateAudioDurationSec(media?: YantraMediaDescriptor): number {
+  if (!media) return 30;
+  if (typeof media.durationSec === 'number' && Number.isFinite(media.durationSec) && media.durationSec > 0) {
+    return Math.max(3, Math.round(media.durationSec));
+  }
+  const bytes = media.sizeBytes || 0;
+  if (bytes <= 0) return 30;
+  const isWav = (media.mimeType || '').includes('wav');
+  const bytesPerSec = isWav ? 32000 : 16000;
+  return Math.max(5, Math.min(3600, Math.round(bytes / bytesPerSec)));
+}
+
+function estimateTextTokens(text?: string): number {
+  const len = (text || '').trim().length;
+  if (!len) return 0;
+  return Math.max(1, Math.ceil(len / 4));
+}
+
+function estimateCostUsdForStep(
+  model: KoshModelSpec,
+  params: { textInputTokens: number; outputTokens: number; audioSec?: number }
+): { costUsd: number | null; confidence: 'free' | 'catalog' | 'heuristic' | 'unlisted'; audioTokens: number } {
+  const pricing = resolveModelPricing(model);
+  if (pricing.confidence === 'free') {
+    return { costUsd: 0, confidence: 'free', audioTokens: 0 };
+  }
+  if (pricing.confidence === 'unlisted') {
+    const audioTokens = params.audioSec ? Math.round(params.audioSec * pricing.audioTokensPerSec) : 0;
+    return { costUsd: null, confidence: 'unlisted', audioTokens };
+  }
+
+  const audioSec = params.audioSec || 0;
+  let total = 0;
+  let audioTokens = 0;
+
+  if (pricing.audioPerMinUsd > 0 && audioSec > 0) {
+    total += (audioSec / 60) * pricing.audioPerMinUsd;
+  } else if (audioSec > 0 && pricing.audioTokensPerSec > 0) {
+    audioTokens = Math.round(audioSec * pricing.audioTokensPerSec);
+    total += (audioTokens / 1_000_000) * pricing.audioInputPer1MTokensUsd;
+  }
+
+  total += (params.textInputTokens / 1_000_000) * pricing.inputPer1MTokensUsd;
+  total += (params.outputTokens / 1_000_000) * pricing.outputPer1MTokensUsd;
+
+  return {
+    costUsd: Number(total.toFixed(6)),
+    confidence: pricing.confidence,
+    audioTokens
+  };
+}
+
+function estimateModelQualityScore(model: KoshModelSpec): number {
+  const idLow = model.id.toLowerCase();
+  let score = 50;
+  if (idLow.includes('pro') || idLow.includes('sonnet') || idLow.includes('opus') || idLow.includes('gpt-5') || idLow.includes('gpt-4.1')) {
+    score += 35;
+  } else if (idLow.includes('gemini-2.5-flash') || idLow.includes('gemini-3') || idLow.includes('saaras:v4') || idLow.includes('transcribe')) {
+    score += 24;
+  } else if (idLow.includes('flash') || idLow.includes('mini') || idLow.includes('dictate')) {
+    score += 15;
+  }
+  if (isFreeModel(model)) score -= 12;
+  if (model.wireProtocol === 'local_onnx') score -= 25;
+  return score;
+}
+
+function estimateModelBaseLatencySec(model: KoshModelSpec, audioSec = 0): number {
+  const idLow = model.id.toLowerCase();
+  if (model.wireProtocol === 'local_onnx') return Number((3.5 + audioSec * 0.18).toFixed(1));
+  if (model.wireProtocol === 'multipart_stt') return Number((0.9 + Math.min(4, audioSec / 30)).toFixed(1));
+  if (model.wireProtocol === 'gemini_interactions') return Number((1.6 + audioSec * 0.04).toFixed(1));
+  if (idLow.includes('flash-lite') || idLow.includes('mini') || idLow.includes('haiku')) {
+    return Number((0.9 + audioSec * 0.015).toFixed(1));
+  }
+  if (idLow.includes('flash')) return Number((1.2 + audioSec * 0.02).toFixed(1));
+  if (idLow.includes('pro') || idLow.includes('sonnet') || idLow.includes('opus')) {
+    return Number((2.4 + audioSec * 0.03).toFixed(1));
+  }
+  return Number((1.8 + audioSec * 0.025).toFixed(1));
+}
+
+function compareByCheapest(a: CapabilityPlanOption, b: CapabilityPlanOption): number {
+  // Explicitly priced / free options always rank ahead of unlisted options
+  const aCost = a.estimatedCostUsd === null ? Number.POSITIVE_INFINITY : a.estimatedCostUsd;
+  const bCost = b.estimatedCostUsd === null ? Number.POSITIVE_INFINITY : b.estimatedCostUsd;
+  if (aCost !== bCost) return aCost - bCost;
+  return a.estimatedLatencySec - b.estimatedLatencySec;
+}
+
+function parseDualJsonOutput<T extends Record<string, string>>(
+  raw: string,
+  primaryKey: string,
+  secondaryKey: string
+): { primary: string; secondary?: string; parsedJson: boolean } {
+  const trimmed = (raw || '').trim();
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  const tryParse = (candidate: string): Record<string, unknown> | null => {
+    try {
+      const obj = JSON.parse(candidate);
+      return obj && typeof obj === 'object' ? (obj as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  let parsed = tryParse(unfenced);
+  if (!parsed) {
+    const start = unfenced.indexOf('{');
+    const end = unfenced.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      parsed = tryParse(unfenced.slice(start, end + 1));
+    }
+  }
+
+  if (parsed) {
+    const pVal = typeof parsed[primaryKey] === 'string' ? (parsed[primaryKey] as string).trim() : '';
+    const sVal = typeof parsed[secondaryKey] === 'string' ? (parsed[secondaryKey] as string).trim() : '';
+    if (pVal || sVal) {
+      return {
+        primary: pVal || sVal,
+        secondary: sVal || undefined,
+        parsedJson: true
+      };
+    }
+  }
+
+  return { primary: trimmed, parsedJson: false };
 }
 
 const SCRIPT_REGEX_MAP: Record<string, RegExp> = {
@@ -276,10 +582,6 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(bin);
 }
 
-/**
- * Canonical recursive text extractor so wire adapters never break when a provider
- * nests text under `outputs[]`, `content[]`, `parts[]`, `output_text`, or `transcript`.
- */
 function unpackCanonicalText(payload: unknown): string {
   if (!payload) return '';
   if (typeof payload === 'string') return payload.trim();
@@ -359,10 +661,6 @@ function stitchChunkStrings(chunks: string[]): string {
   return merged.trim();
 }
 
-/**
- * Verifies that translated text uses the expected Unicode script rather than drifting
- * into Devanagari or remaining untranslated.
- */
 export function verifyUnicodeScript(
   text: string,
   targetLangCode: string,
@@ -419,10 +717,6 @@ let cachedOnnxPipeline:
   | ((audio: Float32Array, opts?: Record<string, unknown>) => Promise<{ text?: string }>)
   | null = null;
 
-/**
- * Registers the host app's bundled `@huggingface/transformers` module so Vite/Rollup
- * can bundle ONNX Whisper cleanly without forcing a hard dependency on the core SDK.
- */
 export function registerLocalOnnxLoader(loader: OnnxTransformersLoader): void {
   registeredOnnxLoader = loader;
 }
@@ -467,14 +761,19 @@ export async function preloadLocalOnnxModel(
 }
 
 // ============================================================================
-// Wire Protocol Adapters (5 Uniform Adapters Driven by Kosh Metadata)
+// Wire Protocol Adapters (5 Uniform Adapters + OpenRouter 402 & Usage Tracking)
 // ============================================================================
 
 async function runOpenAiChatAdapter(
   target: ResolvedModelTarget,
   systemPrompt: string,
   userContent: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  opts?: {
+    goal?: RoutingGoal;
+    onOpenRouterCreditExhausted?: (limitSource: string) => void;
+    onInFlightRetry?: (retryAfterSec: number) => void;
+  }
 ): Promise<AdapterExecutionOutput> {
   const { provider, model, apiKey } = target;
   const cleanBase = provider.baseUrl.replace(/\/+$/, '');
@@ -485,49 +784,123 @@ async function runOpenAiChatAdapter(
     ? `${cleanBase}${endpointPath.slice(3)}`
     : `${cleanBase}${endpointPath.startsWith('/') ? '' : '/'}${endpointPath}`;
 
-  const guarded = createTimeoutSignal(signal, provider.timeoutMs);
-  try {
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      signal: guarded.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        ...buildAuthHeaders(provider, apiKey)
-      },
-      body: JSON.stringify({
-        model: model.id,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userContent }
-        ],
-        temperature: 0.2,
-        ...(model.requestDefaults || {})
-      })
-    });
+  const isOR = isAggregatorProvider(provider);
+  const bodyObj: Record<string, unknown> = {
+    model: model.id,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userContent }
+    ],
+    temperature: 0.2,
+    ...(model.requestDefaults || {})
+  };
 
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      throw new Error(`${provider.label} HTTP ${res.status}: ${errText.slice(0, 180) || res.statusText}`);
+  if (isOR && !isFreeModel(model)) {
+    if (opts?.goal === 'cheapest') {
+      bodyObj.provider = { sort: 'price' };
+    } else if (opts?.goal === 'fastest') {
+      bodyObj.provider = { sort: 'throughput' };
     }
-
-    const json = (await res.json()) as {
-      model?: string;
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const text =
-      (json.choices?.[0]?.message?.content || unpackCanonicalText(json)).trim();
-    return {
-      text,
-      resolvedModelId: typeof json.model === 'string' && json.model.trim() ? json.model.trim() : model.id
-    };
-  } catch (err) {
-    if (guarded.didTimeout() && !signal?.aborted) {
-      throw new Error(`${provider.label} timed out after ${Math.round((provider.timeoutMs || 25000) / 1000)}s.`);
-    }
-    throw err;
-  } finally {
-    guarded.cleanup();
   }
+
+  let attempts = 0;
+  while (attempts < 2) {
+    attempts++;
+    const guarded = createTimeoutSignal(signal, provider.timeoutMs);
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        signal: guarded.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          ...buildAuthHeaders(provider, apiKey)
+        },
+        body: JSON.stringify(bodyObj)
+      });
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        if (isOR && res.status === 402) {
+          let limitSource = 'openrouter_credits';
+          try {
+            const parsedErr = JSON.parse(errText) as {
+              error?: { metadata?: { limit_source?: string } };
+            };
+            if (parsedErr?.error?.metadata?.limit_source) {
+              limitSource = parsedErr.error.metadata.limit_source;
+            }
+          } catch {
+            // fallback to default limitSource
+          }
+
+          if (limitSource === 'openrouter_in_flight_budget' && attempts === 1) {
+            const retryHeader = Number(res.headers.get('Retry-After'));
+            const waitSec = Number.isFinite(retryHeader) && retryHeader > 0 ? Math.min(5, retryHeader) : 2;
+            opts?.onInFlightRetry?.(waitSec);
+            guarded.cleanup();
+            await abortableDelay(waitSec * 1000, signal);
+            continue;
+          }
+
+          opts?.onOpenRouterCreditExhausted?.(limitSource);
+          throw new OpenRouterCreditExhaustedError(
+            `${provider.label} HTTP 402 (${limitSource}): ${errText.slice(0, 160) || 'Insufficient credits'}`,
+            limitSource
+          );
+        }
+
+        throw new Error(
+          `${provider.label} HTTP ${res.status}: ${errText.slice(0, 180) || res.statusText}`
+        );
+      }
+
+      const json = (await res.json()) as {
+        model?: string;
+        choices?: Array<{ message?: { content?: string } }>;
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+          cost?: number;
+        };
+      };
+      const text = (json.choices?.[0]?.message?.content || unpackCanonicalText(json)).trim();
+      const inputTokens = json.usage?.prompt_tokens ?? estimateTextTokens(`${systemPrompt}\n${userContent}`);
+      const outputTokens = json.usage?.completion_tokens ?? estimateTextTokens(text);
+      const usageTokens: TokenUsageMetrics = {
+        inputTokens,
+        outputTokens,
+        totalTokens: json.usage?.total_tokens ?? inputTokens + outputTokens
+      };
+      const est = estimateCostUsdForStep(model, {
+        textInputTokens: inputTokens,
+        outputTokens
+      });
+      const actualCostUsd =
+        typeof json.usage?.cost === 'number'
+          ? Number(json.usage.cost.toFixed(6))
+          : est.costUsd ?? undefined;
+
+      return {
+        text,
+        resolvedModelId:
+          typeof json.model === 'string' && json.model.trim() ? json.model.trim() : model.id,
+        usageTokens,
+        actualCostUsd
+      };
+    } catch (err) {
+      if (guarded.didTimeout() && !signal?.aborted) {
+        throw new Error(
+          `${provider.label} timed out after ${Math.round((provider.timeoutMs || 25000) / 1000)}s.`
+        );
+      }
+      throw err;
+    } finally {
+      guarded.cleanup();
+    }
+  }
+
+  throw new Error(`${provider.label} failed after retry.`);
 }
 
 async function uploadToFilesApi(
@@ -647,6 +1020,7 @@ async function runGeminiGenerateAdapter(
     audioBlob?: Blob;
     audioTitle?: string;
     durationSec?: number;
+    responseMimeType?: string;
     signal?: AbortSignal;
     onProgress?: (msg: string) => void;
   }
@@ -687,6 +1061,14 @@ async function runGeminiGenerateAdapter(
       }
     }
 
+    const generationConfig: Record<string, unknown> = {
+      temperature: 0.15,
+      ...(model.requestDefaults || {})
+    };
+    if (opts.responseMimeType) {
+      generationConfig.responseMimeType = opts.responseMimeType;
+    }
+
     const res = await fetch(endpoint, {
       method: 'POST',
       signal: opts.signal,
@@ -696,10 +1078,7 @@ async function runGeminiGenerateAdapter(
       },
       body: JSON.stringify({
         contents: [{ parts }],
-        generationConfig: {
-          temperature: 0.15,
-          ...(model.requestDefaults || {})
-        }
+        generationConfig
       })
     });
 
@@ -711,17 +1090,47 @@ async function runGeminiGenerateAdapter(
     const json = (await res.json()) as {
       modelVersion?: string;
       candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      usageMetadata?: {
+        promptTokenCount?: number;
+        candidatesTokenCount?: number;
+        totalTokenCount?: number;
+      };
     };
     const text =
       (json.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') ||
         unpackCanonicalText(json)).trim();
+
+    const inputTokens =
+      json.usageMetadata?.promptTokenCount ??
+      estimateTextTokens(`${opts.systemPrompt} ${opts.userText || ''}`) +
+        (opts.audioBlob ? Math.round((opts.durationSec || 30) * 25) : 0);
+    const outputTokens = json.usageMetadata?.candidatesTokenCount ?? estimateTextTokens(text);
+    const usageTokens: TokenUsageMetrics = {
+      inputTokens,
+      outputTokens,
+      totalTokens: json.usageMetadata?.totalTokenCount ?? inputTokens + outputTokens
+    };
+
+    const pricing = resolveModelPricing(model);
+    let actualCostUsd: number | undefined;
+    if (pricing.confidence !== 'unlisted') {
+      const inputRate = opts.audioBlob ? pricing.audioInputPer1MTokensUsd : pricing.inputPer1MTokensUsd;
+      actualCostUsd = Number(
+        (
+          (inputTokens / 1_000_000) * inputRate +
+          (outputTokens / 1_000_000) * pricing.outputPer1MTokensUsd
+        ).toFixed(6)
+      );
+    }
 
     return {
       text,
       resolvedModelId:
         typeof json.modelVersion === 'string' && json.modelVersion.trim()
           ? json.modelVersion.trim()
-          : model.id
+          : model.id,
+      usageTokens,
+      actualCostUsd
     };
   } finally {
     if (uploadedName) {
@@ -860,9 +1269,17 @@ async function runGeminiInteractionsAdapter(
       break;
     }
 
+    const joined = parts.join('\n\n').trim();
+    const est = estimateCostUsdForStep(model, {
+      textInputTokens: 0,
+      outputTokens: estimateTextTokens(joined),
+      audioSec: opts.durationSec || 30
+    });
+
     return {
-      text: parts.join('\n\n').trim(),
-      resolvedModelId: resolvedModel
+      text: joined,
+      resolvedModelId: resolvedModel,
+      actualCostUsd: est.costUsd ?? undefined
     };
   } finally {
     await deleteUploadedFile(provider, apiKey, uploaded.name);
@@ -940,6 +1357,7 @@ async function runMultipartSttAdapter(
       model?: string;
       transcript?: string;
       text?: string;
+      usage?: { cost_inr?: number; cost_usd?: number };
       diarized_transcript?: {
         entries?: Array<{ speaker_id?: string; transcript?: string }>;
       };
@@ -959,6 +1377,13 @@ async function runMultipartSttAdapter(
     const rawTranscript = (json.transcript || json.text || '').trim();
     const polishedTranscript = hasDualOutput && json.text ? json.text.trim() : undefined;
 
+    let chunkCostUsd: number | undefined;
+    if (typeof json.usage?.cost_usd === 'number') {
+      chunkCostUsd = json.usage.cost_usd;
+    } else if (typeof json.usage?.cost_inr === 'number') {
+      chunkCostUsd = Number((json.usage.cost_inr / INR_PER_USD).toFixed(6));
+    }
+
     return {
       text:
         speakerSegments && speakerSegments.length > 0
@@ -966,13 +1391,23 @@ async function runMultipartSttAdapter(
           : rawTranscript,
       secondaryText: polishedTranscript,
       speakerSegments,
-      resolvedModelId: typeof json.model === 'string' && json.model.trim() ? json.model.trim() : model.id
+      resolvedModelId: typeof json.model === 'string' && json.model.trim() ? json.model.trim() : model.id,
+      actualCostUsd: chunkCostUsd
     };
   };
 
   if (plan.isShortClip) {
     opts.onProgress?.(`${model.label}: Transcribing (${Math.round(plan.totalDurationSec)}s)...`);
-    return sendChunk(plan.chunks[0].wavBlob);
+    const single = await sendChunk(plan.chunks[0].wavBlob);
+    if (single.actualCostUsd === undefined) {
+      const est = estimateCostUsdForStep(model, {
+        textInputTokens: 0,
+        outputTokens: 0,
+        audioSec: plan.totalDurationSec
+      });
+      single.actualCostUsd = est.costUsd ?? undefined;
+    }
+    return single;
   }
 
   const total = plan.chunks.length;
@@ -1006,11 +1441,19 @@ async function runMultipartSttAdapter(
     ? stitchChunkStrings(outputs.map((o) => o.secondaryText || o.text))
     : undefined;
 
+  const summedCost = outputs.reduce((acc, o) => acc + (o.actualCostUsd || 0), 0);
+  const est = estimateCostUsdForStep(model, {
+    textInputTokens: 0,
+    outputTokens: 0,
+    audioSec: plan.totalDurationSec
+  });
+
   return {
     text: stitchedRaw,
     secondaryText: stitchedPolished,
     speakerSegments: allSegments.length > 0 ? allSegments : undefined,
-    resolvedModelId: outputs.find((o) => o.resolvedModelId)?.resolvedModelId || model.id
+    resolvedModelId: outputs.find((o) => o.resolvedModelId)?.resolvedModelId || model.id,
+    actualCostUsd: summedCost > 0 ? Number(summedCost.toFixed(6)) : est.costUsd ?? undefined
   };
 }
 
@@ -1054,17 +1497,22 @@ async function runLocalOnnxAdapter(
 
   return {
     text: (out?.text || '').trim(),
-    resolvedModelId: model.id
+    resolvedModelId: model.id,
+    actualCostUsd: 0
   };
 }
 
 // ============================================================================
-// Contract-Driven YantraTaskRunner Factory
+// Contract-Driven YantraTaskRunner Factory (with Block 1 CaaS Planner)
 // ============================================================================
 
 export function createYantraTaskRunner(
   options: YantraTaskRunnerOptions
 ): YantraTaskRunner {
+  // Session-level flag tripped only when OpenRouter returns 402 for credits/key limit
+  // (NEVER tripped for transient openrouter_in_flight_budget 402s)
+  let openRouterFreeOnly = false;
+
   async function resolveActiveCatalog(): Promise<KoshCatalog> {
     if (options.getCatalog) return options.getCatalog();
     if (options.vaultManager) return catalogFromVaultManager(options.vaultManager);
@@ -1093,7 +1541,8 @@ export function createYantraTaskRunner(
   async function listKeyedCandidates(
     capabilities: RuntimeModelCapability[],
     preferredModelId?: string,
-    allowLocal = false
+    allowLocal = false,
+    goal?: RoutingGoal
   ): Promise<ResolvedModelTarget[]> {
     const catalog = await resolveActiveCatalog();
     const all: ResolvedModelTarget[] = [];
@@ -1108,6 +1557,9 @@ export function createYantraTaskRunner(
         if (!isSelectedInRoster(model.id)) continue;
         const matches = capabilities.some((cap) => model.capabilities.includes(cap));
         if (!matches) continue;
+        if (openRouterFreeOnly && isAggregatorProvider(provider) && !isFreeModel(model)) {
+          continue;
+        }
         all.push({
           provider,
           model: { ...model, providerId: provider.id },
@@ -1116,16 +1568,991 @@ export function createYantraTaskRunner(
       }
     }
 
+    if (goal) {
+      all.sort((a, b) => {
+        if (goal === 'cheapest') {
+          const ca = estimateCostUsdForStep(a.model, { textInputTokens: 500, outputTokens: 200, audioSec: 60 }).costUsd;
+          const cb = estimateCostUsdForStep(b.model, { textInputTokens: 500, outputTokens: 200, audioSec: 60 }).costUsd;
+          const va = ca === null ? Number.POSITIVE_INFINITY : ca;
+          const vb = cb === null ? Number.POSITIVE_INFINITY : cb;
+          if (va !== vb) return va - vb;
+          return estimateModelBaseLatencySec(a.model, 30) - estimateModelBaseLatencySec(b.model, 30);
+        }
+        if (goal === 'fastest') {
+          return estimateModelBaseLatencySec(a.model, 30) - estimateModelBaseLatencySec(b.model, 30);
+        }
+        return estimateModelQualityScore(b.model) - estimateModelQualityScore(a.model);
+      });
+    }
+
     if (!preferredModelId) return all;
     const preferred = all.filter((c) => c.model.id === preferredModelId);
     const rest = all.filter((c) => c.model.id !== preferredModelId);
     return [...preferred, ...rest];
   }
 
-  return {
+  async function findTargetById(modelId: string, providerId?: string): Promise<ResolvedModelTarget | null> {
+    const catalog = await resolveActiveCatalog();
+    for (const provider of catalog.providers) {
+      if (providerId && provider.id !== providerId) continue;
+      const key = resolveKey(provider.id);
+      const isLocal = provider.defaultWireProtocol === 'local_onnx';
+      if (!isLocal && !key) continue;
+      const found = provider.models.find((m) => m.id === modelId);
+      if (found) {
+        return { provider, model: { ...found, providerId: provider.id }, apiKey: key };
+      }
+    }
+    return null;
+  }
+
+  function makeLocalOfflineTarget(whisperSize?: 'base' | 'small', preferredId?: string): ResolvedModelTarget {
+    const offlineModelId =
+      preferredId || (whisperSize === 'small' ? 'Xenova/whisper-small' : 'Xenova/whisper-base');
+    return {
+      provider: {
+        id: 'local',
+        label: 'On-Device Offline Runtime',
+        baseUrl: 'local://onnx',
+        authHeader: '',
+        authPrefix: '',
+        defaultWireProtocol: 'local_onnx',
+        models: []
+      },
+      model: {
+        id: offlineModelId,
+        label: offlineModelId,
+        providerId: 'local',
+        wireProtocol: 'local_onnx',
+        capabilities: ['stt', 'offline']
+      },
+      apiKey: ''
+    };
+  }
+
+  function pickPlanIdForGoal(plans: CapabilityPlanOption[], goal: RoutingGoal): string {
+    if (plans.length === 0) return '';
+    if (goal === 'cheapest') {
+      const sorted = [...plans].sort(compareByCheapest);
+      return sorted[0].id;
+    }
+    if (goal === 'fastest') {
+      const sorted = [...plans].sort((a, b) => a.estimatedLatencySec - b.estimatedLatencySec);
+      return sorted[0].id;
+    }
+    const taggedBest = plans.find((p) => p.recommendedFor.includes('best_quality'));
+    return taggedBest ? taggedBest.id : plans[plans.length - 1].id;
+  }
+
+  function tagRecommendations(plans: CapabilityPlanOption[]): void {
+    if (plans.length === 0) return;
+    const cheapest = [...plans].sort(compareByCheapest)[0];
+    const fastest = [...plans].sort((a, b) => a.estimatedLatencySec - b.estimatedLatencySec)[0];
+    if (cheapest && !cheapest.recommendedFor.includes('cheapest')) {
+      cheapest.recommendedFor.push('cheapest');
+    }
+    if (fastest && !fastest.recommendedFor.includes('fastest')) {
+      fastest.recommendedFor.push('fastest');
+    }
+    if (!plans.some((p) => p.recommendedFor.includes('best_quality'))) {
+      plans[0].recommendedFor.push('best_quality');
+    }
+  }
+
+  const runner: YantraTaskRunner = {
+    async planCapability(input: PlanCapabilityInput): Promise<CapabilityPlanResult> {
+      const goal: RoutingGoal = input.goal || 'cheapest';
+      const isOffline = Boolean(input.offlineMode || options.isOffline?.());
+      const plans: CapabilityPlanOption[] = [];
+
+      const audioSec = estimateAudioDurationSec(input.media);
+      const estSpokenRawTokens = Math.max(30, Math.round((audioSec / 60) * 200));
+      const estPolishedTokens = Math.max(20, Math.round(estSpokenRawTokens * 0.65));
+      const estSummaryTokens = Math.max(60, Math.round(Math.min(600, estSpokenRawTokens * 0.35)));
+      const cachedText = (input.cachedTranscript || input.media?.cachedTranscript || input.text || '').trim();
+
+      if (input.task === 'ramble') {
+        const wantDual = Boolean(input.includeRawTranscript);
+
+        if (isOffline) {
+          const local = makeLocalOfflineTarget('base', input.preferredModelId);
+          plans.push({
+            id: 'ramble_offline_onnx',
+            label: 'Offline On-Device Whisper',
+            strategy: 'offline_local_onnx',
+            recommendedFor: ['cheapest', 'fastest', 'best_quality'],
+            hops: 1,
+            steps: [
+              {
+                role: 'Offline STT',
+                providerId: local.provider.id,
+                modelId: local.model.id,
+                modelLabel: local.model.label,
+                wireProtocol: 'local_onnx'
+              }
+            ],
+            predictedInputTokens: 0,
+            predictedOutputTokens: estSpokenRawTokens,
+            predictedAudioSec: audioSec,
+            estimatedCostUsd: 0,
+            estimatedCostInr: 0,
+            pricingConfidence: 'free',
+            estimatedLatencySec: estimateModelBaseLatencySec(local.model, audioSec),
+            tradeoffNote: 'Air-gapped on-device execution ($0.00); verbatim transcription only.'
+          });
+        } else {
+          // Option 1: Native Dual-Output Endpoint (e.g. Sarvam dictate-v1)
+          const nativeDuals = await listKeyedCandidates(['polish_dual_output'], input.preferredModelId, false, 'fastest');
+          if (nativeDuals.length > 0) {
+            const t = nativeDuals[0];
+            const est = estimateCostUsdForStep(t.model, { textInputTokens: 0, outputTokens: 0, audioSec });
+            plans.push({
+              id: `ramble_native_dual::${t.provider.id}::${t.model.id}`,
+              label: `1-Pass Native Dual (${t.model.label})`,
+              strategy: 'native_dual_1pass',
+              recommendedFor: ['fastest'],
+              hops: 1,
+              steps: [
+                {
+                  role: 'Native Dual Audio → Raw + Polished',
+                  providerId: t.provider.id,
+                  modelId: t.model.id,
+                  modelLabel: t.model.label,
+                  wireProtocol: t.model.wireProtocol
+                }
+              ],
+              predictedInputTokens: 0,
+              predictedOutputTokens: 0,
+              predictedAudioSec: audioSec,
+              estimatedCostUsd: est.costUsd,
+              estimatedCostInr: est.costUsd !== null ? Number((est.costUsd * INR_PER_USD).toFixed(2)) : null,
+              pricingConfidence: est.confidence,
+              estimatedLatencySec: estimateModelBaseLatencySec(t.model, audioSec),
+              tradeoffNote: '1 hop, 0 LLM tokens; returns both verbatim & cleaned text natively.'
+            });
+          }
+
+          // Option 2: 1-Pass Multimodal Audio → Polished (or Dual JSON)
+          const multimodalAudio = (
+            await listKeyedCandidates(['multimodal_audio'], input.preferredModelId, false, goal)
+          ).filter((c) => c.model.wireProtocol === 'gemini_generate');
+
+          if (multimodalAudio.length > 0) {
+            const cheapestMm = [...multimodalAudio].sort((a, b) => {
+              const ca = estimateCostUsdForStep(a.model, { textInputTokens: 120, outputTokens: estPolishedTokens, audioSec }).costUsd ?? 999;
+              const cb = estimateCostUsdForStep(b.model, { textInputTokens: 120, outputTokens: estPolishedTokens, audioSec }).costUsd ?? 999;
+              return ca - cb;
+            })[0];
+            const bestMm = [...multimodalAudio].sort(
+              (a, b) => estimateModelQualityScore(b.model) - estimateModelQualityScore(a.model)
+            )[0];
+
+            const mmPicks = cheapestMm.model.id === bestMm.model.id ? [cheapestMm] : [cheapestMm, bestMm];
+            for (const t of mmPicks) {
+              const promptIn = wantDual ? 160 : 120;
+              const outTok = wantDual ? estSpokenRawTokens + estPolishedTokens + 30 : estPolishedTokens;
+              const est = estimateCostUsdForStep(t.model, {
+                textInputTokens: promptIn,
+                outputTokens: outTok,
+                audioSec
+              });
+              const isTopQuality = t.model.id === bestMm.model.id && audioSec <= 180;
+              plans.push({
+                id: `ramble_mm_1pass::${t.provider.id}::${t.model.id}`,
+                label: `1-Pass Multimodal (${t.model.label})`,
+                strategy: wantDual ? 'multimodal_1pass_dual' : 'multimodal_1pass_polished',
+                recommendedFor: isTopQuality ? ['best_quality'] : [],
+                hops: 1,
+                steps: [
+                  {
+                    role: wantDual ? 'Audio → JSON {raw, polished}' : 'Audio → Clean Prose (1-Pass)',
+                    providerId: t.provider.id,
+                    modelId: t.model.id,
+                    modelLabel: t.model.label,
+                    wireProtocol: t.model.wireProtocol
+                  }
+                ],
+                predictedInputTokens: promptIn + est.audioTokens,
+                predictedOutputTokens: outTok,
+                predictedAudioSec: audioSec,
+                estimatedCostUsd: est.costUsd,
+                estimatedCostInr: est.costUsd !== null ? Number((est.costUsd * INR_PER_USD).toFixed(2)) : null,
+                pricingConfidence: est.confidence,
+                estimatedLatencySec: estimateModelBaseLatencySec(t.model, audioSec),
+                tradeoffNote: wantDual
+                  ? '1 hop with acoustic prosody cues; returns verbatim + polished JSON.'
+                  : '1 hop directly from waveform; skips raw output tokens & hears spoken edits.'
+              });
+            }
+          }
+
+          // Option 3: 2-Pass Chained (STT → Reasoning LLM)
+          const sttCandidates = await listKeyedCandidates(['stt'], undefined, false, 'best_quality');
+          const llmCandidates = await listKeyedCandidates(['polish', 'text'], undefined, false, goal);
+          if (sttCandidates.length > 0 && llmCandidates.length > 0) {
+            const stt = sttCandidates[0];
+            const llm =
+              goal === 'best_quality'
+                ? [...llmCandidates].sort(
+                    (a, b) => estimateModelQualityScore(b.model) - estimateModelQualityScore(a.model)
+                  )[0]
+                : llmCandidates[0];
+
+            const est1 = estimateCostUsdForStep(stt.model, { textInputTokens: 0, outputTokens: estSpokenRawTokens, audioSec });
+            const llmIn = estSpokenRawTokens + 140;
+            const est2 = estimateCostUsdForStep(llm.model, { textInputTokens: llmIn, outputTokens: estPolishedTokens });
+            const combinedCost =
+              est1.costUsd !== null && est2.costUsd !== null
+                ? Number((est1.costUsd + est2.costUsd).toFixed(6))
+                : null;
+
+            plans.push({
+              id: `ramble_2pass::${stt.provider.id}:${stt.model.id}::${llm.provider.id}:${llm.model.id}`,
+              label: `2-Pass Chained (${stt.model.label} → ${llm.model.label})`,
+              strategy: 'chained_2pass',
+              recommendedFor: audioSec > 180 ? ['best_quality'] : [],
+              hops: 2,
+              steps: [
+                {
+                  role: 'Pass 1: Acoustic STT',
+                  providerId: stt.provider.id,
+                  modelId: stt.model.id,
+                  modelLabel: stt.model.label,
+                  wireProtocol: stt.model.wireProtocol
+                },
+                {
+                  role: 'Pass 2: Rambler LLM',
+                  providerId: llm.provider.id,
+                  modelId: llm.model.id,
+                  modelLabel: llm.model.label,
+                  wireProtocol: llm.model.wireProtocol,
+                  routingModifier: isAggregatorProvider(llm.provider)
+                    ? goal === 'cheapest'
+                      ? ':floor'
+                      : goal === 'fastest'
+                      ? ':nitro'
+                      : undefined
+                    : undefined
+                }
+              ],
+              predictedInputTokens: est1.audioTokens + llmIn,
+              predictedOutputTokens: estSpokenRawTokens + estPolishedTokens,
+              predictedAudioSec: audioSec,
+              estimatedCostUsd: combinedCost,
+              estimatedCostInr: combinedCost !== null ? Number((combinedCost * INR_PER_USD).toFixed(2)) : null,
+              pricingConfidence: combinedCost === null ? 'unlisted' : est1.confidence === 'free' && est2.confidence === 'free' ? 'free' : 'heuristic',
+              estimatedLatencySec: Number(
+                (estimateModelBaseLatencySec(stt.model, audioSec) + estimateModelBaseLatencySec(llm.model, 0)).toFixed(1)
+              ),
+              tradeoffNote: '2 hops; best for long (>3 min) or heavy Indic/code-mix recordings.'
+            });
+          }
+        }
+
+        tagRecommendations(plans);
+        return {
+          task: 'ramble',
+          goal,
+          selectedPlanId: pickPlanIdForGoal(plans, goal),
+          plans,
+          workloadSummary: `${audioSec}s audio · ~${estSpokenRawTokens} spoken tokens → ~${estPolishedTokens} polished tokens`,
+          openRouterFreeOnlyActive: openRouterFreeOnly
+        };
+      }
+
+      if (input.task === 'smaran') {
+        const demandShruti = Boolean(input.includeRawTranscript);
+
+        // Shortcut: Cached Shruti transcript already exists!
+        if (cachedText) {
+          const textIn = estimateTextTokens(cachedText) + 120;
+          const llms = await listKeyedCandidates(['text'], input.preferredModelId, false, goal);
+          for (const t of llms.slice(0, 3)) {
+            const est = estimateCostUsdForStep(t.model, { textInputTokens: textIn, outputTokens: estSummaryTokens });
+            plans.push({
+              id: `smaran_cached::${t.provider.id}::${t.model.id}`,
+              label: `Cached Transcript → Smaran (${t.model.label})`,
+              strategy: 'cached_text_shortcut',
+              recommendedFor:
+                estimateModelQualityScore(t.model) >= 75 ? ['best_quality'] : [],
+              hops: 1,
+              steps: [
+                {
+                  role: 'Summarize Cached Shruti (0 audio upload)',
+                  providerId: t.provider.id,
+                  modelId: t.model.id,
+                  modelLabel: t.model.label,
+                  wireProtocol: t.model.wireProtocol,
+                  routingModifier: isAggregatorProvider(t.provider)
+                    ? goal === 'cheapest'
+                      ? ':floor'
+                      : goal === 'fastest'
+                      ? ':nitro'
+                      : undefined
+                    : undefined
+                }
+              ],
+              predictedInputTokens: textIn,
+              predictedOutputTokens: estSummaryTokens,
+              estimatedCostUsd: est.costUsd,
+              estimatedCostInr: est.costUsd !== null ? Number((est.costUsd * INR_PER_USD).toFixed(2)) : null,
+              pricingConfidence: est.confidence,
+              estimatedLatencySec: estimateModelBaseLatencySec(t.model, 0),
+              tradeoffNote: 'Reuses cached Shruti text; skips audio upload & STT completely.',
+              skipsShruti: true
+            });
+          }
+          tagRecommendations(plans);
+          return {
+            task: 'smaran',
+            goal,
+            selectedPlanId: pickPlanIdForGoal(plans, goal),
+            plans,
+            workloadSummary: `Cached transcript (${textIn} input tokens) → ~${estSummaryTokens} summary tokens`,
+            openRouterFreeOnlyActive: openRouterFreeOnly
+          };
+        }
+
+        // Direct Audio → Smaran (1-Pass, Skips Shruti unless demanded!)
+        const multimodalAudio = (
+          await listKeyedCandidates(['multimodal_audio'], input.preferredModelId, false, goal)
+        ).filter((c) => c.model.wireProtocol === 'gemini_generate');
+
+        for (const t of multimodalAudio.slice(0, 2)) {
+          const promptIn = demandShruti ? 180 : 120;
+          const outTok = demandShruti ? estSpokenRawTokens + estSummaryTokens + 30 : estSummaryTokens;
+          const est = estimateCostUsdForStep(t.model, {
+            textInputTokens: promptIn,
+            outputTokens: outTok,
+            audioSec
+          });
+          plans.push({
+            id: `smaran_mm_1pass::${t.provider.id}::${t.model.id}`,
+            label: demandShruti
+              ? `1-Pass Dual Shruti+Smaran (${t.model.label})`
+              : `1-Pass Direct Smaran — Skips Shruti (${t.model.label})`,
+            strategy: demandShruti ? 'multimodal_1pass_dual' : 'multimodal_1pass_polished',
+            recommendedFor: !demandShruti && estimateModelQualityScore(t.model) >= 75 ? ['best_quality'] : [],
+            hops: 1,
+            steps: [
+              {
+                role: demandShruti ? 'Audio → JSON {shruti, smaran}' : 'Audio → Executive Summary (No Shruti)',
+                providerId: t.provider.id,
+                modelId: t.model.id,
+                modelLabel: t.model.label,
+                wireProtocol: t.model.wireProtocol
+              }
+            ],
+            predictedInputTokens: promptIn + est.audioTokens,
+            predictedOutputTokens: outTok,
+            predictedAudioSec: audioSec,
+            estimatedCostUsd: est.costUsd,
+            estimatedCostInr: est.costUsd !== null ? Number((est.costUsd * INR_PER_USD).toFixed(2)) : null,
+            pricingConfidence: est.confidence,
+            estimatedLatencySec: estimateModelBaseLatencySec(t.model, audioSec),
+            tradeoffNote: demandShruti
+              ? '1 hop returning both verbatim Shruti & Smaran summary.'
+              : 'Skips Shruti completely — saves ~75% output tokens and halves latency.',
+            skipsShruti: !demandShruti
+          });
+        }
+
+        // 2-Pass Fallback (Shruti STT → Smaran LLM)
+        const sttCandidates = await listKeyedCandidates(['stt'], undefined, false, 'best_quality');
+        const llmCandidates = await listKeyedCandidates(['text'], undefined, false, goal);
+        if (sttCandidates.length > 0 && llmCandidates.length > 0) {
+          const stt = sttCandidates[0];
+          const llm = llmCandidates[0];
+          const est1 = estimateCostUsdForStep(stt.model, { textInputTokens: 0, outputTokens: estSpokenRawTokens, audioSec });
+          const llmIn = estSpokenRawTokens + 140;
+          const est2 = estimateCostUsdForStep(llm.model, { textInputTokens: llmIn, outputTokens: estSummaryTokens });
+          const combinedCost =
+            est1.costUsd !== null && est2.costUsd !== null
+              ? Number((est1.costUsd + est2.costUsd).toFixed(6))
+              : null;
+          plans.push({
+            id: `smaran_2pass::${stt.provider.id}:${stt.model.id}::${llm.provider.id}:${llm.model.id}`,
+            label: `2-Pass Shruti → Smaran (${stt.model.label} → ${llm.model.label})`,
+            strategy: 'chained_2pass',
+            recommendedFor: demandShruti ? ['best_quality'] : [],
+            hops: 2,
+            steps: [
+              {
+                role: 'Pass 1: Shruti STT',
+                providerId: stt.provider.id,
+                modelId: stt.model.id,
+                modelLabel: stt.model.label,
+                wireProtocol: stt.model.wireProtocol
+              },
+              {
+                role: 'Pass 2: Smaran LLM',
+                providerId: llm.provider.id,
+                modelId: llm.model.id,
+                modelLabel: llm.model.label,
+                wireProtocol: llm.model.wireProtocol
+              }
+            ],
+            predictedInputTokens: est1.audioTokens + llmIn,
+            predictedOutputTokens: estSpokenRawTokens + estSummaryTokens,
+            predictedAudioSec: audioSec,
+            estimatedCostUsd: combinedCost,
+            estimatedCostInr: combinedCost !== null ? Number((combinedCost * INR_PER_USD).toFixed(2)) : null,
+            pricingConfidence: combinedCost === null ? 'unlisted' : 'heuristic',
+            estimatedLatencySec: Number(
+              (estimateModelBaseLatencySec(stt.model, audioSec) + estimateModelBaseLatencySec(llm.model, 0)).toFixed(1)
+            ),
+            tradeoffNote: 'Materializes full Shruti transcript first, then summarizes.',
+            skipsShruti: false
+          });
+        }
+
+        tagRecommendations(plans);
+        return {
+          task: 'smaran',
+          goal,
+          selectedPlanId: pickPlanIdForGoal(plans, goal),
+          plans,
+          workloadSummary: `${audioSec}s audio · ${demandShruti ? 'Shruti + Smaran' : 'Direct Smaran (Skips Shruti)'}`,
+          openRouterFreeOnlyActive: openRouterFreeOnly
+        };
+      }
+
+      // Generic Pre-Flight Planner for transcribe, polish, translate, synthesize, analyze_media
+      const textTokens = Math.max(80, estimateTextTokens(input.text));
+      let caps: RuntimeModelCapability[] = ['text'];
+      let outTokens = Math.round(textTokens * 0.6);
+      let usesAudio = false;
+
+      if (input.task === 'transcribe') {
+        caps = isOffline ? ['offline'] : ['stt', 'multimodal_audio'];
+        outTokens = estSpokenRawTokens;
+        usesAudio = true;
+      } else if (input.task === 'polish') {
+        caps = ['polish', 'text'];
+        outTokens = Math.round(textTokens * 0.7);
+      } else if (input.task === 'translate') {
+        caps = ['translate', 'text'];
+        outTokens = Math.round(textTokens * 1.15);
+      } else if (input.task === 'analyze_media') {
+        const mod = input.media?.modality || 'document';
+        caps = mod === 'video' ? ['video', 'vision'] : mod === 'image' ? ['vision'] : ['document', 'vision', 'text'];
+        outTokens = 450;
+      }
+
+      const candidates = await listKeyedCandidates(caps, input.preferredModelId, isOffline, goal);
+      const uniqueTop: ResolvedModelTarget[] = [];
+      const seen = new Set<string>();
+      for (const c of candidates) {
+        const k = `${c.provider.id}:${c.model.id}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          uniqueTop.push(c);
+        }
+        if (uniqueTop.length >= 3) break;
+      }
+
+      for (const t of uniqueTop) {
+        const est = estimateCostUsdForStep(t.model, {
+          textInputTokens: usesAudio ? 80 : textTokens + 100,
+          outputTokens: outTokens,
+          audioSec: usesAudio ? audioSec : 0
+        });
+        plans.push({
+          id: `direct::${t.provider.id}::${t.model.id}`,
+          label: `${t.model.label} (${t.provider.label})`,
+          strategy: t.model.wireProtocol === 'local_onnx' ? 'offline_local_onnx' : 'direct_single_pass',
+          recommendedFor: estimateModelQualityScore(t.model) >= 75 ? ['best_quality'] : [],
+          hops: 1,
+          steps: [
+            {
+              role: input.task,
+              providerId: t.provider.id,
+              modelId: t.model.id,
+              modelLabel: t.model.label,
+              wireProtocol: t.model.wireProtocol,
+              routingModifier: isAggregatorProvider(t.provider)
+                ? goal === 'cheapest'
+                  ? ':floor'
+                  : goal === 'fastest'
+                  ? ':nitro'
+                  : undefined
+                : undefined
+            }
+          ],
+          predictedInputTokens: (usesAudio ? 80 : textTokens + 100) + est.audioTokens,
+          predictedOutputTokens: outTokens,
+          predictedAudioSec: usesAudio ? audioSec : undefined,
+          estimatedCostUsd: est.costUsd,
+          estimatedCostInr: est.costUsd !== null ? Number((est.costUsd * INR_PER_USD).toFixed(2)) : null,
+          pricingConfidence: est.confidence,
+          estimatedLatencySec: estimateModelBaseLatencySec(t.model, usesAudio ? audioSec : 0),
+          tradeoffNote: `Single-hop ${t.model.wireProtocol} execution.`
+        });
+      }
+
+      tagRecommendations(plans);
+      return {
+        task: input.task,
+        goal,
+        selectedPlanId: pickPlanIdForGoal(plans, goal),
+        plans,
+        workloadSummary: usesAudio
+          ? `${audioSec}s audio · ~${outTokens} predicted output tokens`
+          : `~${textTokens} input tokens → ~${outTokens} predicted output tokens`,
+        openRouterFreeOnlyActive: openRouterFreeOnly
+      };
+    },
+
+    async captureRamble(input: RambleTaskInput): Promise<YantraTaskResult<RambleTaskOutput>> {
+      const goal: RoutingGoal = input.goal || 'cheapest';
+      const wantDual = input.mode === 'dual';
+      const isOffline = Boolean(input.offlineMode || options.isOffline?.());
+      const trace: TaskAttemptTrace[] = [];
+
+      const planResult = await runner.planCapability({
+        task: 'ramble',
+        goal,
+        media: input.media,
+        includeRawTranscript: wantDual,
+        offlineMode: isOffline,
+        preferredModelId: input.preferredModelId
+      });
+
+      if (planResult.plans.length === 0) {
+        throw new Error(
+          'No runnable model available for Ramble Capture. Toggle on a multimodal or STT model in Tab 1 and unlock its key in Tab 2.'
+        );
+      }
+
+      const orderedPlans = [...planResult.plans];
+      const chosenId = input.planId || planResult.selectedPlanId;
+      orderedPlans.sort((a, b) => (a.id === chosenId ? -1 : b.id === chosenId ? 1 : 0));
+
+      const { blob } = await options.mediaStore.resolveBlob(input.media, {
+        allowCloudFetch: !isOffline,
+        onProgress: input.onProgress
+      });
+
+      const styleInstruction =
+        input.style === 'concise'
+          ? 'Tighten into crisp, concise prose while preserving all facts.'
+          : 'Discard filler words ("um", "uh", "like"), false starts, and tangents. Execute any inline spoken edit commands (e.g. "actually make that Tuesday", "turn this into 3 bullet points", "scratch that") rather than transcribing them literally.';
+
+      const langHintPrompt =
+        input.languageHint && input.languageHint !== 'auto'
+          ? `Primary spoken language hint: ${input.languageHint}.`
+          : 'Preserve the speaker\'s natural language or Hinglish code-mixing without translating unless instructed.';
+
+      let lastErr: Error | null = null;
+
+      for (const plan of orderedPlans) {
+        const t0 = Date.now();
+        try {
+          if (plan.strategy === 'offline_local_onnx') {
+            const local = makeLocalOfflineTarget(input.whisperSize, plan.steps[0]?.modelId);
+            const out = await runLocalOnnxAdapter(local.model, blob, input.languageHint, input.onProgress);
+            trace.push({
+              providerId: local.provider.id,
+              modelId: local.model.id,
+              wireProtocol: 'local_onnx',
+              reason: 'offline_route',
+              durationMs: Date.now() - t0,
+              outcome: 'success',
+              actualCostUsd: 0
+            });
+            return {
+              data: {
+                polishedText: out.text,
+                rawText: out.text,
+                strategy: 'offline_local_onnx',
+                hopsExecuted: 1
+              },
+              resolvedModelId: local.model.id,
+              resolvedProviderId: local.provider.id,
+              wireProtocol: 'local_onnx',
+              isAggregator: false,
+              displayLabel: local.model.id,
+              trace,
+              actualCostUsd: 0,
+              estimatedCostUsd: 0,
+              goalApplied: goal,
+              strategyUsed: 'offline_local_onnx'
+            };
+          }
+
+          if (plan.strategy === 'native_dual_1pass') {
+            const step = plan.steps[0];
+            const target = await findTargetById(step.modelId, step.providerId);
+            if (!target) throw new Error(`Target model ${step.modelId} unavailable.`);
+            const out = await runMultipartSttAdapter(target, {
+              audioBlob: blob,
+              languageHint: input.languageHint,
+              signal: input.signal,
+              onProgress: input.onProgress
+            });
+            const resolvedId = out.resolvedModelId || target.model.id;
+            trace.push({
+              providerId: target.provider.id,
+              modelId: resolvedId,
+              wireProtocol: target.model.wireProtocol,
+              reason: 'caas_plan',
+              durationMs: Date.now() - t0,
+              outcome: 'success',
+              detail: '1-pass native dual output (0 LLM tokens)',
+              actualCostUsd: out.actualCostUsd
+            });
+            return {
+              data: {
+                polishedText: (out.secondaryText || out.text).trim(),
+                rawText: out.text.trim(),
+                strategy: 'native_dual_1pass',
+                hopsExecuted: 1
+              },
+              resolvedModelId: resolvedId,
+              resolvedProviderId: target.provider.id,
+              wireProtocol: target.model.wireProtocol,
+              isAggregator: isAggregatorProvider(target.provider),
+              displayLabel: formatDisplayLabel(resolvedId, target.provider),
+              trace,
+              actualCostUsd: out.actualCostUsd,
+              estimatedCostUsd: plan.estimatedCostUsd,
+              goalApplied: goal,
+              strategyUsed: 'native_dual_1pass'
+            };
+          }
+
+          if (
+            plan.strategy === 'multimodal_1pass_polished' ||
+            plan.strategy === 'multimodal_1pass_dual'
+          ) {
+            const step = plan.steps[0];
+            const target = await findTargetById(step.modelId, step.providerId);
+            if (!target) throw new Error(`Target model ${step.modelId} unavailable.`);
+
+            const isDual = plan.strategy === 'multimodal_1pass_dual';
+            const systemPrompt = isDual
+              ? `You are Yantra Rambler 1-Pass Dual Audio Engine. ${langHintPrompt} ${styleInstruction} Return ONLY a valid JSON object with two string keys: {"raw": "<faithful verbatim transcript>", "polished": "<clean send-ready prose>"}. No markdown preamble.`
+              : `You are Yantra Rambler 1-Pass Audio Engine. Listen directly to the audio and produce clean, send-ready prose in a single pass. ${langHintPrompt} ${styleInstruction} Output ONLY the polished prose with zero preamble.`;
+
+            input.onProgress?.(`${target.model.label}: Running 1-pass multimodal Ramble...`);
+            const out = await runGeminiGenerateAdapter(target, {
+              systemPrompt,
+              audioBlob: blob,
+              audioTitle: input.media.title,
+              durationSec: input.media.durationSec,
+              responseMimeType: isDual ? 'application/json' : undefined,
+              signal: input.signal,
+              onProgress: input.onProgress
+            });
+
+            if (!out.text) throw new Error('Empty output from 1-pass multimodal Ramble.');
+            const parsed = isDual
+              ? parseDualJsonOutput(out.text, 'polished', 'raw')
+              : { primary: out.text, secondary: undefined, parsedJson: false };
+
+            const resolvedId = out.resolvedModelId || target.model.id;
+            trace.push({
+              providerId: target.provider.id,
+              modelId: resolvedId,
+              wireProtocol: target.model.wireProtocol,
+              reason: 'caas_plan',
+              durationMs: Date.now() - t0,
+              outcome: 'success',
+              detail: isDual ? '1-pass multimodal dual JSON' : '1-pass multimodal polished-only',
+              usageTokens: out.usageTokens,
+              actualCostUsd: out.actualCostUsd
+            });
+
+            return {
+              data: {
+                polishedText: parsed.primary,
+                rawText: parsed.secondary,
+                strategy: plan.strategy,
+                hopsExecuted: 1
+              },
+              resolvedModelId: resolvedId,
+              resolvedProviderId: target.provider.id,
+              wireProtocol: target.model.wireProtocol,
+              isAggregator: isAggregatorProvider(target.provider),
+              displayLabel: formatDisplayLabel(resolvedId, target.provider),
+              trace,
+              usageTokens: out.usageTokens,
+              actualCostUsd: out.actualCostUsd,
+              estimatedCostUsd: plan.estimatedCostUsd,
+              goalApplied: goal,
+              strategyUsed: plan.strategy
+            };
+          }
+
+          if (plan.strategy === 'chained_2pass') {
+            const sttStep = plan.steps[0];
+            const llmStep = plan.steps[1];
+            const trRes = await runner.transcribe({
+              media: input.media,
+              preferredModelId: sttStep?.modelId,
+              goal,
+              languageHint: input.languageHint,
+              signal: input.signal,
+              onProgress: input.onProgress
+            });
+            trace.push(...trRes.trace);
+
+            const polRes = await runner.polish({
+              rawText: trRes.data.rawText,
+              precomputedPolishedText: trRes.data.polishedText,
+              preferredModelId: llmStep?.modelId,
+              goal,
+              style: input.style,
+              signal: input.signal
+            });
+            trace.push(...polRes.trace);
+
+            const totalCost = Number(
+              ((trRes.actualCostUsd || 0) + (polRes.actualCostUsd || 0)).toFixed(6)
+            );
+            return {
+              data: {
+                polishedText: polRes.data.polishedText,
+                rawText: trRes.data.rawText,
+                strategy: 'chained_2pass',
+                hopsExecuted: polRes.data.skippedSecondPass ? 1 : 2
+              },
+              resolvedModelId: `${trRes.resolvedModelId} → ${polRes.resolvedModelId}`,
+              resolvedProviderId: polRes.resolvedProviderId,
+              wireProtocol: polRes.wireProtocol,
+              isAggregator: polRes.isAggregator,
+              displayLabel: `${trRes.displayLabel} → ${polRes.displayLabel}`,
+              trace,
+              usageTokens: polRes.usageTokens,
+              actualCostUsd: totalCost,
+              estimatedCostUsd: plan.estimatedCostUsd,
+              goalApplied: goal,
+              strategyUsed: 'chained_2pass'
+            };
+          }
+        } catch (err) {
+          if (isAbortError(err) || input.signal?.aborted) throw err;
+          lastErr = err instanceof Error ? err : new Error(String(err));
+          trace.push({
+            providerId: plan.steps[0]?.providerId || 'caas',
+            modelId: plan.steps[0]?.modelId || plan.id,
+            wireProtocol: plan.steps[0]?.wireProtocol || 'gemini_generate',
+            reason: 'caas_plan',
+            durationMs: Date.now() - t0,
+            outcome: 'error',
+            detail: lastErr.message
+          });
+        }
+      }
+
+      throw lastErr || new Error('Ramble Capture failed across all planned routes.');
+    },
+
+    async runSmaran(input: SmaranTaskInput): Promise<YantraTaskResult<SmaranTaskOutput>> {
+      const goal: RoutingGoal = input.goal || 'cheapest';
+      const demandShruti = Boolean(input.includeShruti);
+      const cachedText = (input.cachedTranscript || input.media?.cachedTranscript || input.text || '').trim();
+      const trace: TaskAttemptTrace[] = [];
+
+      const smaranPrompt =
+        input.systemPrompt?.trim() ||
+        'Summarize into crisp executive highlights, key decisions, and numbered action items. Output clean Markdown with zero preamble.';
+
+      const planResult = await runner.planCapability({
+        task: 'smaran',
+        goal,
+        media: input.media,
+        cachedTranscript: cachedText || undefined,
+        includeRawTranscript: demandShruti,
+        offlineMode: input.offlineMode,
+        preferredModelId: input.preferredModelId
+      });
+
+      if (planResult.plans.length === 0) {
+        throw new Error('No runnable model available for Smaran.');
+      }
+
+      const orderedPlans = [...planResult.plans];
+      const chosenId = input.planId || planResult.selectedPlanId;
+      orderedPlans.sort((a, b) => (a.id === chosenId ? -1 : b.id === chosenId ? 1 : 0));
+
+      let lastErr: Error | null = null;
+
+      for (const plan of orderedPlans) {
+        const t0 = Date.now();
+        try {
+          if (plan.strategy === 'cached_text_shortcut' && cachedText) {
+            const step = plan.steps[0];
+            const syn = await runner.synthesize({
+              systemPrompt: smaranPrompt,
+              userContent: cachedText,
+              preferredModelId: step?.modelId,
+              goal,
+              signal: input.signal
+            });
+            trace.push(...syn.trace);
+            return {
+              data: {
+                summaryMarkdown: syn.data.markdownText,
+                shrutiText: cachedText,
+                skippedShruti: true,
+                usedCachedTranscript: true,
+                strategy: 'cached_text_shortcut',
+                hopsExecuted: 1
+              },
+              resolvedModelId: syn.resolvedModelId,
+              resolvedProviderId: syn.resolvedProviderId,
+              wireProtocol: syn.wireProtocol,
+              isAggregator: syn.isAggregator,
+              displayLabel: syn.displayLabel,
+              trace,
+              usageTokens: syn.usageTokens,
+              actualCostUsd: syn.actualCostUsd,
+              estimatedCostUsd: plan.estimatedCostUsd,
+              goalApplied: goal,
+              strategyUsed: 'cached_text_shortcut'
+            };
+          }
+
+          if (
+            (plan.strategy === 'multimodal_1pass_polished' ||
+              plan.strategy === 'multimodal_1pass_dual') &&
+            input.media
+          ) {
+            const step = plan.steps[0];
+            const target = await findTargetById(step.modelId, step.providerId);
+            if (!target) throw new Error(`Target model ${step.modelId} unavailable.`);
+            const { blob } = await options.mediaStore.resolveBlob(input.media, {
+              allowCloudFetch: !input.offlineMode,
+              onProgress: input.onProgress
+            });
+
+            const isDual = plan.strategy === 'multimodal_1pass_dual';
+            const sysPrompt = isDual
+              ? `You are Yantra Smaran Dual Audio Engine. Listen to the audio and return ONLY a valid JSON object with two string keys: {"shruti": "<verbatim transcript>", "smaran": "<Markdown summary: ${smaranPrompt}>"}.`
+              : `You are Yantra Smaran Direct Audio Engine. Listen directly to the audio and execute this summarization instruction WITHOUT generating a verbatim transcript first: ${smaranPrompt}`;
+
+            input.onProgress?.(`${target.model.label}: Running 1-pass Direct Smaran...`);
+            const out = await runGeminiGenerateAdapter(target, {
+              systemPrompt: sysPrompt,
+              audioBlob: blob,
+              audioTitle: input.media.title,
+              durationSec: input.media.durationSec,
+              responseMimeType: isDual ? 'application/json' : undefined,
+              signal: input.signal,
+              onProgress: input.onProgress
+            });
+
+            if (!out.text) throw new Error('Empty output from 1-pass Smaran.');
+            const parsed = isDual
+              ? parseDualJsonOutput(out.text, 'smaran', 'shruti')
+              : { primary: out.text, secondary: undefined, parsedJson: false };
+            const resolvedId = out.resolvedModelId || target.model.id;
+
+            trace.push({
+              providerId: target.provider.id,
+              modelId: resolvedId,
+              wireProtocol: target.model.wireProtocol,
+              reason: 'caas_plan',
+              durationMs: Date.now() - t0,
+              outcome: 'success',
+              detail: isDual ? '1-pass Shruti+Smaran JSON' : '1-pass Direct Smaran (Skipped Shruti)',
+              usageTokens: out.usageTokens,
+              actualCostUsd: out.actualCostUsd
+            });
+
+            return {
+              data: {
+                summaryMarkdown: parsed.primary,
+                shrutiText: parsed.secondary,
+                skippedShruti: !isDual,
+                usedCachedTranscript: false,
+                strategy: plan.strategy,
+                hopsExecuted: 1
+              },
+              resolvedModelId: resolvedId,
+              resolvedProviderId: target.provider.id,
+              wireProtocol: target.model.wireProtocol,
+              isAggregator: isAggregatorProvider(target.provider),
+              displayLabel: formatDisplayLabel(resolvedId, target.provider),
+              trace,
+              usageTokens: out.usageTokens,
+              actualCostUsd: out.actualCostUsd,
+              estimatedCostUsd: plan.estimatedCostUsd,
+              goalApplied: goal,
+              strategyUsed: plan.strategy
+            };
+          }
+
+          if (plan.strategy === 'chained_2pass' && input.media) {
+            const sttStep = plan.steps[0];
+            const llmStep = plan.steps[1];
+            const trRes = await runner.transcribe({
+              media: input.media,
+              preferredModelId: sttStep?.modelId,
+              goal,
+              languageHint: input.languageHint,
+              signal: input.signal,
+              onProgress: input.onProgress
+            });
+            trace.push(...trRes.trace);
+
+            const synRes = await runner.synthesize({
+              systemPrompt: smaranPrompt,
+              userContent: trRes.data.rawText,
+              preferredModelId: llmStep?.modelId,
+              goal,
+              signal: input.signal
+            });
+            trace.push(...synRes.trace);
+
+            const totalCost = Number(
+              ((trRes.actualCostUsd || 0) + (synRes.actualCostUsd || 0)).toFixed(6)
+            );
+            return {
+              data: {
+                summaryMarkdown: synRes.data.markdownText,
+                shrutiText: trRes.data.rawText,
+                skippedShruti: false,
+                usedCachedTranscript: false,
+                strategy: 'chained_2pass',
+                hopsExecuted: 2
+              },
+              resolvedModelId: `${trRes.resolvedModelId} → ${synRes.resolvedModelId}`,
+              resolvedProviderId: synRes.resolvedProviderId,
+              wireProtocol: synRes.wireProtocol,
+              isAggregator: synRes.isAggregator,
+              displayLabel: `${trRes.displayLabel} → ${synRes.displayLabel}`,
+              trace,
+              usageTokens: synRes.usageTokens,
+              actualCostUsd: totalCost,
+              estimatedCostUsd: plan.estimatedCostUsd,
+              goalApplied: goal,
+              strategyUsed: 'chained_2pass'
+            };
+          }
+        } catch (err) {
+          if (isAbortError(err) || input.signal?.aborted) throw err;
+          lastErr = err instanceof Error ? err : new Error(String(err));
+          trace.push({
+            providerId: plan.steps[0]?.providerId || 'caas',
+            modelId: plan.steps[0]?.modelId || plan.id,
+            wireProtocol: plan.steps[0]?.wireProtocol || 'gemini_generate',
+            reason: 'caas_plan',
+            durationMs: Date.now() - t0,
+            outcome: 'error',
+            detail: lastErr.message
+          });
+        }
+      }
+
+      throw lastErr || new Error('Smaran failed across all planned routes.');
+    },
+
     async transcribe(input: TranscribeTaskInput): Promise<YantraTaskResult<TranscribeTaskOutput>> {
       const trace: TaskAttemptTrace[] = [];
       const isOffline = Boolean(input.offlineMode || options.isOffline?.());
+      const goal = input.goal || 'cheapest';
 
       const { blob } = await options.mediaStore.resolveBlob(input.media, {
         allowCloudFetch: !isOffline,
@@ -1143,30 +2570,9 @@ export function createYantraTaskRunner(
             : 'Xenova/whisper-base'
           : input.preferredModelId;
 
-      let candidates = await listKeyedCandidates(desiredCaps, preferredOfflineId, isOffline);
+      let candidates = await listKeyedCandidates(desiredCaps, preferredOfflineId, isOffline, goal);
       if (candidates.length === 0 && isOffline) {
-        const offlineModelId = preferredOfflineId || 'Xenova/whisper-base';
-        candidates = [
-          {
-            provider: {
-              id: 'local',
-              label: 'On-Device Offline Runtime',
-              baseUrl: 'local://onnx',
-              authHeader: '',
-              authPrefix: '',
-              defaultWireProtocol: 'local_onnx',
-              models: []
-            },
-            model: {
-              id: offlineModelId,
-              label: offlineModelId,
-              providerId: 'local',
-              wireProtocol: 'local_onnx',
-              capabilities: ['stt', 'offline']
-            },
-            apiKey: ''
-          }
-        ];
+        candidates = [makeLocalOfflineTarget(input.whisperSize, preferredOfflineId)];
       }
       if (candidates.length === 0) {
         throw new Error(
@@ -1253,7 +2659,9 @@ export function createYantraTaskRunner(
             wireProtocol: target.model.wireProtocol,
             reason,
             durationMs,
-            outcome: 'success'
+            outcome: 'success',
+            usageTokens: execOut.usageTokens,
+            actualCostUsd: execOut.actualCostUsd
           });
 
           return {
@@ -1267,7 +2675,10 @@ export function createYantraTaskRunner(
             wireProtocol: target.model.wireProtocol,
             isAggregator: isAggregatorProvider(target.provider),
             displayLabel: formatDisplayLabel(resolvedModelId, target.provider),
-            trace
+            trace,
+            usageTokens: execOut.usageTokens,
+            actualCostUsd: execOut.actualCostUsd,
+            goalApplied: goal
           };
         } catch (err) {
           if (isAbortError(err) || input.signal?.aborted) throw err;
@@ -1290,7 +2701,7 @@ export function createYantraTaskRunner(
     async polish(
       input: PolishTaskInput
     ): Promise<YantraTaskResult<{ polishedText: string; skippedSecondPass: boolean }>> {
-      // 1-pass zero-token short-circuit if already produced during transcription (e.g. dictate-v1)
+      const goal = input.goal || 'cheapest';
       if (input.precomputedPolishedText && input.precomputedPolishedText.trim()) {
         return {
           data: {
@@ -1302,11 +2713,14 @@ export function createYantraTaskRunner(
           wireProtocol: 'multipart_stt',
           isAggregator: false,
           displayLabel: '1-Pass Dual Output (0 extra tokens)',
-          trace: []
+          trace: [],
+          actualCostUsd: 0,
+          goalApplied: goal,
+          strategyUsed: 'native_dual_1pass'
         };
       }
 
-      const candidates = await listKeyedCandidates(['polish', 'text'], input.preferredModelId);
+      const candidates = await listKeyedCandidates(['polish', 'text'], input.preferredModelId, false, goal);
       if (candidates.length === 0) {
         throw new Error('No keyed model with "polish" or "text" capability is available.');
       }
@@ -1336,7 +2750,12 @@ export function createYantraTaskRunner(
                   userText: input.rawText,
                   signal: input.signal
                 })
-              : await runOpenAiChatAdapter(target, systemPrompt, input.rawText, input.signal);
+              : await runOpenAiChatAdapter(target, systemPrompt, input.rawText, input.signal, {
+                  goal,
+                  onOpenRouterCreditExhausted: () => {
+                    openRouterFreeOnly = true;
+                  }
+                });
 
           const durationMs = Date.now() - t0;
           if (!out.text) {
@@ -1358,7 +2777,9 @@ export function createYantraTaskRunner(
             wireProtocol: target.model.wireProtocol,
             reason,
             durationMs,
-            outcome: 'success'
+            outcome: 'success',
+            usageTokens: out.usageTokens,
+            actualCostUsd: out.actualCostUsd
           });
 
           return {
@@ -1368,19 +2789,24 @@ export function createYantraTaskRunner(
             wireProtocol: target.model.wireProtocol,
             isAggregator: isAggregatorProvider(target.provider),
             displayLabel: formatDisplayLabel(resolvedModelId, target.provider),
-            trace
+            trace,
+            usageTokens: out.usageTokens,
+            actualCostUsd: out.actualCostUsd,
+            goalApplied: goal
           };
         } catch (err) {
           if (isAbortError(err) || input.signal?.aborted) throw err;
           lastErr = err instanceof Error ? err : new Error(String(err));
+          const isOr402 = err instanceof OpenRouterCreditExhaustedError;
           trace.push({
             providerId: target.provider.id,
             modelId: target.model.id,
             wireProtocol: target.model.wireProtocol,
-            reason,
+            reason: isOr402 ? 'or_402_free_collapse' : reason,
             durationMs: Date.now() - t0,
             outcome: 'error',
-            detail: lastErr.message
+            detail: lastErr.message,
+            openRouterLimitSource: isOr402 ? err.limitSource : undefined
           });
         }
       }
@@ -1391,10 +2817,10 @@ export function createYantraTaskRunner(
     async translate(
       input: TranslateTaskInput
     ): Promise<YantraTaskResult<{ translatedText: string; scriptVerified: boolean }>> {
+      const goal = input.goal || 'cheapest';
       const langPrefix = (input.targetLangCode || '').toLowerCase().split('-')[0];
-      const allCandidates = await listKeyedCandidates(['translate', 'text'], input.preferredModelId);
+      const allCandidates = await listKeyedCandidates(['translate', 'text'], input.preferredModelId, false, goal);
 
-      // Filter out models whose declared supportedLanguagePrefixes explicitly exclude this language
       const compatible = allCandidates.filter((c) => {
         const allow = c.model.supportedLanguagePrefixes;
         if (!Array.isArray(allow) || allow.length === 0) return true;
@@ -1433,7 +2859,12 @@ export function createYantraTaskRunner(
                   userText: input.text,
                   signal: input.signal
                 })
-              : runOpenAiChatAdapter(target, sysPrompt, input.text, input.signal);
+              : runOpenAiChatAdapter(target, sysPrompt, input.text, input.signal, {
+                  goal,
+                  onOpenRouterCreditExhausted: () => {
+                    openRouterFreeOnly = true;
+                  }
+                });
 
           let out = await executeTranslate(baseSystemPrompt);
           let check = verifyUnicodeScript(
@@ -1454,7 +2885,6 @@ export function createYantraTaskRunner(
               detail: check.reason
             });
 
-            // Retry once on the same model with an explicit script-correction directive
             const tRetry = Date.now();
             const retryPrompt = `${baseSystemPrompt} CRITICAL: Your previous output failed script verification (${check.reason}). Every word MUST be written strictly in ${
               input.targetScriptName || input.targetLangLabel
@@ -1477,7 +2907,7 @@ export function createYantraTaskRunner(
                 outcome: 'script_mismatch',
                 detail: check.reason
               });
-              continue; // Escalate to next keyed model
+              continue;
             }
 
             const resolvedRetryId = out.resolvedModelId || target.model.id;
@@ -1487,7 +2917,9 @@ export function createYantraTaskRunner(
               wireProtocol: target.model.wireProtocol,
               reason: 'script_retry',
               durationMs: Date.now() - tRetry,
-              outcome: 'success'
+              outcome: 'success',
+              usageTokens: out.usageTokens,
+              actualCostUsd: out.actualCostUsd
             });
 
             return {
@@ -1497,7 +2929,10 @@ export function createYantraTaskRunner(
               wireProtocol: target.model.wireProtocol,
               isAggregator: isAggregatorProvider(target.provider),
               displayLabel: formatDisplayLabel(resolvedRetryId, target.provider),
-              trace
+              trace,
+              usageTokens: out.usageTokens,
+              actualCostUsd: out.actualCostUsd,
+              goalApplied: goal
             };
           }
 
@@ -1508,7 +2943,9 @@ export function createYantraTaskRunner(
             wireProtocol: target.model.wireProtocol,
             reason,
             durationMs: Date.now() - t0,
-            outcome: 'success'
+            outcome: 'success',
+            usageTokens: out.usageTokens,
+            actualCostUsd: out.actualCostUsd
           });
 
           return {
@@ -1518,19 +2955,24 @@ export function createYantraTaskRunner(
             wireProtocol: target.model.wireProtocol,
             isAggregator: isAggregatorProvider(target.provider),
             displayLabel: formatDisplayLabel(resolvedModelId, target.provider),
-            trace
+            trace,
+            usageTokens: out.usageTokens,
+            actualCostUsd: out.actualCostUsd,
+            goalApplied: goal
           };
         } catch (err) {
           if (isAbortError(err) || input.signal?.aborted) throw err;
           lastErr = err instanceof Error ? err : new Error(String(err));
+          const isOr402 = err instanceof OpenRouterCreditExhaustedError;
           trace.push({
             providerId: target.provider.id,
             modelId: target.model.id,
             wireProtocol: target.model.wireProtocol,
-            reason,
+            reason: isOr402 ? 'or_402_free_collapse' : reason,
             durationMs: Date.now() - t0,
             outcome: 'error',
-            detail: lastErr.message
+            detail: lastErr.message,
+            openRouterLimitSource: isOr402 ? err.limitSource : undefined
           });
         }
       }
@@ -1541,7 +2983,8 @@ export function createYantraTaskRunner(
     async synthesize(
       input: SynthesizeTaskInput
     ): Promise<YantraTaskResult<{ markdownText: string }>> {
-      const candidates = await listKeyedCandidates(['text'], input.preferredModelId);
+      const goal = input.goal || 'cheapest';
+      const candidates = await listKeyedCandidates(['text'], input.preferredModelId, false, goal);
       if (candidates.length === 0) {
         throw new Error('No keyed text synthesis model available.');
       }
@@ -1565,7 +3008,13 @@ export function createYantraTaskRunner(
                   target,
                   input.systemPrompt,
                   input.userContent,
-                  input.signal
+                  input.signal,
+                  {
+                    goal,
+                    onOpenRouterCreditExhausted: () => {
+                      openRouterFreeOnly = true;
+                    }
+                  }
                 );
 
           const durationMs = Date.now() - t0;
@@ -1588,7 +3037,9 @@ export function createYantraTaskRunner(
             wireProtocol: target.model.wireProtocol,
             reason,
             durationMs,
-            outcome: 'success'
+            outcome: 'success',
+            usageTokens: out.usageTokens,
+            actualCostUsd: out.actualCostUsd
           });
 
           return {
@@ -1598,19 +3049,24 @@ export function createYantraTaskRunner(
             wireProtocol: target.model.wireProtocol,
             isAggregator: isAggregatorProvider(target.provider),
             displayLabel: formatDisplayLabel(resolvedModelId, target.provider),
-            trace
+            trace,
+            usageTokens: out.usageTokens,
+            actualCostUsd: out.actualCostUsd,
+            goalApplied: goal
           };
         } catch (err) {
           if (isAbortError(err) || input.signal?.aborted) throw err;
           lastErr = err instanceof Error ? err : new Error(String(err));
+          const isOr402 = err instanceof OpenRouterCreditExhaustedError;
           trace.push({
             providerId: target.provider.id,
             modelId: target.model.id,
             wireProtocol: target.model.wireProtocol,
-            reason,
+            reason: isOr402 ? 'or_402_free_collapse' : reason,
             durationMs: Date.now() - t0,
             outcome: 'error',
-            detail: lastErr.message
+            detail: lastErr.message,
+            openRouterLimitSource: isOr402 ? err.limitSource : undefined
           });
         }
       }
@@ -1621,6 +3077,7 @@ export function createYantraTaskRunner(
     async analyzeMedia(
       input: AnalyzeMediaTaskInput
     ): Promise<YantraTaskResult<{ markdownText: string }>> {
+      const goal = input.goal || 'cheapest';
       const { blob } = await options.mediaStore.resolveBlob(input.media, {
         allowCloudFetch: true,
         onProgress: input.onProgress
@@ -1635,7 +3092,7 @@ export function createYantraTaskRunner(
           ? ['document', 'vision', 'text']
           : ['multimodal_audio', 'stt'];
 
-      const candidates = await listKeyedCandidates(desiredCaps, input.preferredModelId, false);
+      const candidates = await listKeyedCandidates(desiredCaps, input.preferredModelId, false, goal);
       if (candidates.length === 0) {
         throw new Error(
           `No keyed ${input.modality} model is toggled ON in Model Registry. Select a ${input.modality}-capable model in Tab 1 and unlock its key in Tab 2.`
@@ -1675,7 +3132,13 @@ export function createYantraTaskRunner(
               target,
               input.systemPrompt,
               `${input.userPrompt ? `${input.userPrompt}\n\n` : ''}File: ${input.media.title}\n\n${docText}`,
-              input.signal
+              input.signal,
+              {
+                goal,
+                onOpenRouterCreditExhausted: () => {
+                  openRouterFreeOnly = true;
+                }
+              }
             );
           } else if (
             target.model.wireProtocol === 'openai_chat' &&
@@ -1724,10 +3187,20 @@ export function createYantraTaskRunner(
             const json = (await res.json()) as {
               model?: string;
               choices?: Array<{ message?: { content?: string } }>;
+              usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; cost?: number };
             };
+            const text = (json.choices?.[0]?.message?.content || unpackCanonicalText(json)).trim();
             out = {
-              text: (json.choices?.[0]?.message?.content || unpackCanonicalText(json)).trim(),
-              resolvedModelId: json.model?.trim() || target.model.id
+              text,
+              resolvedModelId: json.model?.trim() || target.model.id,
+              usageTokens: json.usage
+                ? {
+                    inputTokens: json.usage.prompt_tokens || 0,
+                    outputTokens: json.usage.completion_tokens || 0,
+                    totalTokens: json.usage.total_tokens || 0
+                  }
+                : undefined,
+              actualCostUsd: typeof json.usage?.cost === 'number' ? json.usage.cost : undefined
             };
           } else {
             throw new Error(
@@ -1755,7 +3228,9 @@ export function createYantraTaskRunner(
             wireProtocol: target.model.wireProtocol,
             reason,
             durationMs,
-            outcome: 'success'
+            outcome: 'success',
+            usageTokens: out.usageTokens,
+            actualCostUsd: out.actualCostUsd
           });
 
           return {
@@ -1765,7 +3240,10 @@ export function createYantraTaskRunner(
             wireProtocol: target.model.wireProtocol,
             isAggregator: isAggregatorProvider(target.provider),
             displayLabel: formatDisplayLabel(resolvedModelId, target.provider),
-            trace
+            trace,
+            usageTokens: out.usageTokens,
+            actualCostUsd: out.actualCostUsd,
+            goalApplied: goal
           };
         } catch (err) {
           if (isAbortError(err) || input.signal?.aborted) throw err;
@@ -1785,4 +3263,6 @@ export function createYantraTaskRunner(
       throw lastErr || new Error(`All keyed ${input.modality} models failed.`);
     }
   };
+
+  return runner;
 }

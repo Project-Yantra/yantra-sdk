@@ -1,35 +1,102 @@
-export type WireProtocol =
-  | 'openai_chat'
-  | 'gemini_generate'
-  | 'gemini_interactions'
-  | 'multipart_stt'
-  | 'local_onnx';
-
 export type MediaModality = 'audio' | 'text' | 'document' | 'image' | 'video';
+
+export type WireProtocol =
+  | 'gemini_interactions'
+  | 'gemini_generate'
+  | 'multipart_stt'
+  | 'openai_chat'
+  | 'local_onnx';
 
 export type RuntimeModelCapability =
   | 'stt'
   | 'multimodal_audio'
-  | 'diarize'
-  | 'text'
-  | 'translate'
   | 'polish'
   | 'polish_dual_output'
+  | 'translate'
+  | 'text'
+  | 'diarize'
+  | 'offline'
   | 'vision'
   | 'document'
-  | 'video'
-  | 'offline';
+  | 'video';
 
-export interface KoshChunkingPolicy {
-  chunkSec: number;
-  overlapSec: number;
-  concurrency: number;
+export type RoutingGoal = 'cheapest' | 'fastest' | 'best_quality';
+
+export type ExecutionStrategy =
+  | 'native_dual_1pass'
+  | 'multimodal_1pass_polished'
+  | 'multimodal_1pass_dual'
+  | 'chained_2pass'
+  | 'cached_text_shortcut'
+  | 'offline_local_onnx'
+  | 'direct_single_pass';
+
+export type CapabilityTaskKind =
+  | 'ramble'
+  | 'smaran'
+  | 'transcribe'
+  | 'polish'
+  | 'translate'
+  | 'synthesize'
+  | 'analyze_media';
+
+export interface YantraMediaDescriptor {
+  id: string;
+  title: string;
+  mimeType: string;
+  sizeBytes: number;
+  durationSec?: number;
+  modality?: MediaModality;
+  createdAt: string;
+  indexedDbKey?: string;
+  cloudRef?: {
+    provider: 'google' | 'microsoft';
+    fileId: string;
+    path?: string;
+  };
+  /** Optional cached verbatim transcript (Shruti) so Smaran/Manan can skip audio re-upload */
+  cachedTranscript?: string;
 }
 
-export interface KoshModelConstraints {
-  asyncThresholdSec?: number;
-  diarizationMaxSec?: number;
-  normalizeContainers?: string[];
+export interface YantraMediaStore {
+  ingestAudio(
+    blob: Blob,
+    options?: {
+      id?: string;
+      title?: string;
+      normalizeToWav?: boolean;
+      durationSec?: number;
+    }
+  ): Promise<YantraMediaDescriptor>;
+  ingestAsset(
+    blob: Blob,
+    options: {
+      id?: string;
+      title: string;
+      modality: MediaModality;
+      durationSec?: number;
+    }
+  ): Promise<YantraMediaDescriptor>;
+  resolveBlob(
+    descriptor: YantraMediaDescriptor,
+    options?: {
+      allowCloudFetch?: boolean;
+      onProgress?: (msg: string) => void;
+    }
+  ): Promise<{
+    blob: Blob;
+    sourceTier: 'memory' | 'indexeddb' | 'cloud';
+  }>;
+  deleteMedia?(id: string): Promise<void>;
+}
+
+export interface KoshModelPricing {
+  inputPer1MTokensUsd?: number;
+  outputPer1MTokensUsd?: number;
+  audioInputPer1MTokensUsd?: number;
+  audioPerMinUsd?: number;
+  audioTokensPerSec?: number;
+  isFree?: boolean;
 }
 
 export interface KoshModelSpec {
@@ -39,10 +106,18 @@ export interface KoshModelSpec {
   wireProtocol: WireProtocol;
   endpointPath?: string;
   capabilities: RuntimeModelCapability[];
-  constraints?: KoshModelConstraints;
-  chunking?: KoshChunkingPolicy;
   supportedLanguagePrefixes?: string[];
+  chunking?: {
+    chunkSec: number;
+    overlapSec: number;
+    concurrency: number;
+  };
+  constraints?: {
+    asyncThresholdSec?: number;
+    diarizationMaxSec?: number;
+  };
   requestDefaults?: Record<string, unknown>;
+  pricing?: KoshModelPricing;
 }
 
 export interface KoshProviderSpec {
@@ -52,12 +127,12 @@ export interface KoshProviderSpec {
   authHeader: string;
   authPrefix: string;
   defaultWireProtocol: WireProtocol;
-  timeoutMs?: number;
   filesApi?: {
     enabled: boolean;
     inlineMaxBytes: number;
     chunkBytes: number;
   };
+  timeoutMs?: number;
   models: KoshModelSpec[];
 }
 
@@ -67,91 +142,100 @@ export interface KoshCatalog {
   providers: KoshProviderSpec[];
 }
 
-// ============================================================================
-// 1. Canonical Media Store (Local IndexedDB/Filesystem + Cloud Drive Hydration)
-// ============================================================================
-
-export type MediaStorageTier = 'memory' | 'idb' | 'native_fs' | 'cloud_only';
-
-export interface YantraMediaDescriptor {
-  id: string;
-  title: string;
-  modality?: MediaModality;
-  mimeType: string;
-  sizeBytes: number;
-  durationSec?: number;
-  /** Local handle ('idb:...' on Web/PWA or relative path on Capacitor Filesystem) */
-  localPath?: string;
-  /** Cloud file ID (Google Drive / OneDrive) for cross-device & post-reload hydration */
-  cloudFileId?: string;
-  cloudFileName?: string;
-  createdAtIso: string;
+export interface TokenUsageMetrics {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
 }
-
-export interface YantraMediaStore {
-  /**
-   * Normalizes browser-fragmented audio recordings into a canonical container once at ingress
-   * and persists to IndexedDB / Filesystem.
-   */
-  ingestAudio(
-    input: Blob | File,
-    meta: { title: string; normalizeToWav?: boolean }
-  ): Promise<YantraMediaDescriptor>;
-
-  /**
-   * Ingests any binary asset (audio, document/PDF, image, video) into IndexedDB / Filesystem.
-   */
-  ingestAsset(
-    input: Blob | File,
-    meta: { title: string; modality: MediaModality }
-  ): Promise<YantraMediaDescriptor>;
-
-  /**
-   * Resolves a playable/readable Blob using tiered lookup:
-   * 1. In-memory cache -> 2. IndexedDB / Native FS -> 3. Cloud Drive download (caches locally).
-   */
-  resolveBlob(
-    descriptor: YantraMediaDescriptor,
-    opts?: { allowCloudFetch?: boolean; onProgress?: (msg: string) => void }
-  ): Promise<{ blob: Blob; sourceTier: MediaStorageTier }>;
-
-  /** Removes local binary bytes while keeping metadata + cloudFileId intact */
-  evictLocalCache(descriptor: YantraMediaDescriptor): Promise<void>;
-
-  /** Permanently deletes local binary bytes */
-  deleteLocal(descriptor: YantraMediaDescriptor): Promise<void>;
-}
-
-// ============================================================================
-// 2. Contract-Based Task Execution & Diagnostic Trace (For Workbench & Apps)
-// ============================================================================
 
 export interface TaskAttemptTrace {
   providerId: string;
   modelId: string;
   wireProtocol: WireProtocol;
-  reason: 'primary' | 'capability_escalation' | 'script_retry' | 'offline_route';
+  reason:
+    | 'primary'
+    | 'capability_escalation'
+    | 'script_retry'
+    | 'offline_route'
+    | 'caas_plan'
+    | 'or_402_in_flight_retry'
+    | 'or_402_free_collapse';
   durationMs: number;
-  outcome: 'success' | 'empty_output' | 'script_mismatch' | 'error';
+  outcome: 'success' | 'error' | 'empty_output' | 'script_mismatch';
   detail?: string;
+  usageTokens?: TokenUsageMetrics;
+  actualCostUsd?: number;
+  openRouterLimitSource?: string;
 }
 
 export interface YantraTaskResult<T> {
   data: T;
-  /** Final model that satisfied the post-condition contract */
   resolvedModelId: string;
   resolvedProviderId: string;
   wireProtocol: WireProtocol;
-  /** True when routed through an aggregator such as OpenRouter */
   isAggregator: boolean;
   displayLabel: string;
-  /** Full audit trail of adapters & escalations (displayed in Yantra Workbench) */
   trace: TaskAttemptTrace[];
+  usageTokens?: TokenUsageMetrics;
+  actualCostUsd?: number;
+  estimatedCostUsd?: number | null;
+  goalApplied?: RoutingGoal;
+  strategyUsed?: ExecutionStrategy;
+}
+
+export interface CapabilityPlanStep {
+  role: string;
+  providerId: string;
+  modelId: string;
+  modelLabel: string;
+  wireProtocol: WireProtocol;
+  routingModifier?: ':floor' | ':nitro';
+}
+
+export interface CapabilityPlanOption {
+  id: string;
+  label: string;
+  strategy: ExecutionStrategy;
+  recommendedFor: RoutingGoal[];
+  hops: number;
+  steps: CapabilityPlanStep[];
+  predictedInputTokens: number;
+  predictedOutputTokens: number;
+  predictedAudioSec?: number;
+  estimatedCostUsd: number | null;
+  estimatedCostInr: number | null;
+  pricingConfidence: 'free' | 'catalog' | 'heuristic' | 'unlisted';
+  estimatedLatencySec: number;
+  tradeoffNote: string;
+  skipsShruti?: boolean;
+}
+
+export interface PlanCapabilityInput {
+  task: CapabilityTaskKind;
+  goal?: RoutingGoal;
+  media?: YantraMediaDescriptor;
+  text?: string;
+  cachedTranscript?: string;
+  includeRawTranscript?: boolean;
+  targetLangCode?: string;
+  diarize?: boolean;
+  offlineMode?: boolean;
+  preferredModelId?: string;
+}
+
+export interface CapabilityPlanResult {
+  task: CapabilityTaskKind;
+  goal: RoutingGoal;
+  selectedPlanId: string;
+  plans: CapabilityPlanOption[];
+  workloadSummary: string;
+  openRouterFreeOnlyActive: boolean;
 }
 
 export interface TranscribeTaskInput {
   media: YantraMediaDescriptor;
   preferredModelId?: string;
+  goal?: RoutingGoal;
   languageHint?: string;
   diarize?: boolean;
   offlineMode?: boolean;
@@ -162,16 +246,15 @@ export interface TranscribeTaskInput {
 
 export interface TranscribeTaskOutput {
   rawText: string;
-  /** Populated automatically in 1 pass when model supports 'polish_dual_output' (e.g. dictate-v1) */
   polishedText?: string;
   speakerSegments?: Array<{ speakerId: string; text: string }>;
 }
 
 export interface PolishTaskInput {
   rawText: string;
-  /** If already computed in 1 pass during transcription, returns immediately with 0 tokens */
   precomputedPolishedText?: string;
   preferredModelId?: string;
+  goal?: RoutingGoal;
   style?: 'rambler' | 'concise';
   signal?: AbortSignal;
 }
@@ -181,8 +264,8 @@ export interface TranslateTaskInput {
   targetLangCode: string;
   targetLangLabel: string;
   targetScriptName?: string;
-  sourceLangHint?: string;
   preferredModelId?: string;
+  goal?: RoutingGoal;
   signal?: AbortSignal;
 }
 
@@ -190,23 +273,81 @@ export interface SynthesizeTaskInput {
   systemPrompt: string;
   userContent: string;
   preferredModelId?: string;
+  goal?: RoutingGoal;
   signal?: AbortSignal;
 }
 
 export interface AnalyzeMediaTaskInput {
   media: YantraMediaDescriptor;
-  modality: Exclude<MediaModality, 'text'>;
+  modality: MediaModality;
   systemPrompt: string;
   userPrompt?: string;
+  preferredModelId?: string;
+  goal?: RoutingGoal;
+  signal?: AbortSignal;
+  onProgress?: (msg: string) => void;
+}
+
+export interface RambleTaskInput {
+  media: YantraMediaDescriptor;
+  mode?: 'polished_only' | 'dual';
+  goal?: RoutingGoal;
+  planId?: string;
+  style?: 'rambler' | 'concise';
+  languageHint?: string;
+  offlineMode?: boolean;
+  whisperSize?: 'base' | 'small';
   preferredModelId?: string;
   signal?: AbortSignal;
   onProgress?: (msg: string) => void;
 }
 
+export interface RambleTaskOutput {
+  polishedText: string;
+  rawText?: string;
+  strategy: ExecutionStrategy;
+  hopsExecuted: number;
+}
+
+export interface SmaranTaskInput {
+  media?: YantraMediaDescriptor;
+  text?: string;
+  cachedTranscript?: string;
+  includeShruti?: boolean;
+  systemPrompt?: string;
+  goal?: RoutingGoal;
+  planId?: string;
+  languageHint?: string;
+  offlineMode?: boolean;
+  preferredModelId?: string;
+  signal?: AbortSignal;
+  onProgress?: (msg: string) => void;
+}
+
+export interface SmaranTaskOutput {
+  summaryMarkdown: string;
+  shrutiText?: string;
+  skippedShruti: boolean;
+  usedCachedTranscript: boolean;
+  strategy: ExecutionStrategy;
+  hopsExecuted: number;
+}
+
 export interface YantraTaskRunner {
+  planCapability(input: PlanCapabilityInput): Promise<CapabilityPlanResult>;
+  captureRamble(input: RambleTaskInput): Promise<YantraTaskResult<RambleTaskOutput>>;
+  runSmaran(input: SmaranTaskInput): Promise<YantraTaskResult<SmaranTaskOutput>>;
   transcribe(input: TranscribeTaskInput): Promise<YantraTaskResult<TranscribeTaskOutput>>;
-  polish(input: PolishTaskInput): Promise<YantraTaskResult<{ polishedText: string; skippedSecondPass: boolean }>>;
-  translate(input: TranslateTaskInput): Promise<YantraTaskResult<{ translatedText: string; scriptVerified: boolean }>>;
-  synthesize(input: SynthesizeTaskInput): Promise<YantraTaskResult<{ markdownText: string }>>;
-  analyzeMedia(input: AnalyzeMediaTaskInput): Promise<YantraTaskResult<{ markdownText: string }>>;
+  polish(
+    input: PolishTaskInput
+  ): Promise<YantraTaskResult<{ polishedText: string; skippedSecondPass: boolean }>>;
+  translate(
+    input: TranslateTaskInput
+  ): Promise<YantraTaskResult<{ translatedText: string; scriptVerified: boolean }>>;
+  synthesize(
+    input: SynthesizeTaskInput
+  ): Promise<YantraTaskResult<{ markdownText: string }>>;
+  analyzeMedia(
+    input: AnalyzeMediaTaskInput
+  ): Promise<YantraTaskResult<{ markdownText: string }>>;
 }
