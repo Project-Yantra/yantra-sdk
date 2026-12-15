@@ -17,6 +17,7 @@ import {
   ByodStorage,
   KeyVaultUnlockModal as _KeyVaultUnlockModal,
   ModelRegistryPanel as _ModelRegistryPanel,
+  ProviderWalletState,
   RegistryModel,
   VaultManager,
   VaultPanel as _VaultPanel,
@@ -317,6 +318,8 @@ export const App: React.FC = () => {
   // Key Vault Modal state
   const [vaultModalOpen, setVaultModalOpen] = useState<boolean>(false);
   const [vaultModalReason, setVaultModalReason] = useState<string>('');
+  const [walletPopoverOpen, setWalletPopoverOpen] = useState<boolean>(false);
+  const [isRefreshingWallet, setIsRefreshingWallet] = useState<boolean>(false);
 
   // Tab 3: Extensible Multimodal Process Stages
   const [stages, setStages] = useState<ProcessStageDefinition[]>(() => loadProcessStages());
@@ -450,6 +453,81 @@ export const App: React.FC = () => {
     void stateTick;
     return workbenchVault.getWalletSummary();
   }, [stateTick]);
+
+  const providerWallets = useMemo(() => {
+    void stateTick;
+    return workbenchVault.getProviderWallets();
+  }, [stateTick]);
+
+  const recentLedger = useMemo(() => {
+    void stateTick;
+    return workbenchVault.listWalletLedger(6);
+  }, [stateTick]);
+
+  const keyedProviderIds = useMemo(() => {
+    void stateTick;
+    if (vaultStatus !== 'unlocked') return [];
+    return Array.from(
+      new Set([...workbenchVault.getConfiguredLabIds(), ...Object.keys(providerWallets)])
+    );
+  }, [stateTick, vaultStatus, providerWallets]);
+
+  function formatProviderTitle(labId: string, w?: ProviderWalletState): string {
+    const low = labId.toLowerCase();
+    if (low.includes('openrouter')) return 'OpenRouter';
+    if (low.includes('sarvam')) return 'Sarvam AI';
+    if (low.includes('google') || low.includes('gemini')) return 'Google Gemini';
+    if (low.includes('anthropic')) return 'Anthropic';
+    if (low.includes('openai')) return 'OpenAI';
+    if (low.includes('subq')) return 'SubQ';
+    const raw = (w?.label || labId || '').trim();
+    return !raw || /^sk-or-/i.test(raw) ? labId : raw;
+  }
+
+  function formatProviderPeek(w?: ProviderWalletState): { primary: string; secondary: string } {
+    if (!w) return { primary: 'Spend tracking', secondary: 'Set balance in Tab 2' };
+    if (w.exhausted) return { primary: '⚠ 0.00 (402)', secondary: 'Top up required' };
+    if (w.mode === 'live_api') {
+      const capTag = w.limitReset ? ` (${w.limitReset})` : '';
+      const primary =
+        typeof w.remainingUsd === 'number'
+          ? `$${w.remainingUsd.toFixed(4)} left${capTag}`
+          : w.isFreeTier
+          ? 'Free Tier'
+          : 'Pay-as-you-go';
+      const today =
+        typeof w.spentTodayUsd === 'number' ? ` · $${w.spentTodayUsd.toFixed(4)} today` : '';
+      return { primary, secondary: `$${w.spentTotalUsd.toFixed(4)} total${today}` };
+    }
+    if (w.mode === 'self_tracked' && typeof w.remainingInCurrency === 'number') {
+      const pol = w.resetPolicy === 'monthly_reset' ? ' · Monthly' : '';
+      if (w.currency === 'CREDITS') {
+        return {
+          primary: `${w.remainingInCurrency.toLocaleString()} credits left`,
+          secondary: `$${w.spentTotalUsd.toFixed(4)} spent${pol}`
+        };
+      }
+      if (w.currency === 'MINUTES') {
+        return {
+          primary: `${w.remainingInCurrency.toFixed(1)} min left`,
+          secondary: `$${w.spentTotalUsd.toFixed(4)} spent${pol}`
+        };
+      }
+      const sym = w.currency === 'INR' ? '₹' : '$';
+      const spent =
+        w.currency === 'INR'
+          ? `₹${(w.spentTotalUsd * 85).toFixed(2)} spent`
+          : `$${w.spentTotalUsd.toFixed(4)} spent`;
+      return {
+        primary: `${sym}${w.remainingInCurrency.toFixed(w.currency === 'INR' ? 2 : 4)} left`,
+        secondary: `${spent}${pol}`
+      };
+    }
+    return {
+      primary: `$${w.spentTotalUsd.toFixed(5)} spent`,
+      secondary: `~₹${(w.spentTotalUsd * 85).toFixed(2)} · no balance cap`
+    };
+  }
 
   const activeTestStage =
     stages.find((s) => s.id === activeTestStageId) || stages[0];
@@ -931,6 +1009,7 @@ export const App: React.FC = () => {
 
   return (
     <div
+      onClick={() => walletPopoverOpen && setWalletPopoverOpen(false)}
       style={{
         maxWidth: 1040,
         margin: '0 auto',
@@ -1010,26 +1089,213 @@ export const App: React.FC = () => {
             </span>
 
             {vaultStatus === 'unlocked' && (
-              <button
-                type="button"
-                onClick={() => setActiveTab('vault')}
-                title="Open Provider Wallets & Running Credit Ledger"
-                style={{
-                  fontFamily: YANTRA_THEME.monoFont,
-                  fontSize: 11,
-                  padding: '4px 9px',
-                  borderRadius: 6,
-                  border: `1px solid ${YANTRA_THEME.chandan}`,
-                  background: '#2C3035',
-                  color: YANTRA_THEME.chandan,
-                  cursor: 'pointer'
-                }}
-              >
-                {walletSummary.totalRemainingUsd !== null
-                  ? `WALLET: $${walletSummary.totalRemainingUsd.toFixed(2)} LEFT`
-                  : `SPEND: $${walletSummary.totalSpentUsd.toFixed(4)}`}
-                {` · ${walletSummary.ledgerCount} RUN${walletSummary.ledgerCount === 1 ? '' : 'S'}`}
-              </button>
+              <div style={{ position: 'relative' }} onClick={(e) => e.stopPropagation()}>
+                <button
+                  type="button"
+                  onClick={() => setWalletPopoverOpen((v) => !v)}
+                  title="Peek into per-provider balances, credits & recent runs"
+                  style={{
+                    fontFamily: YANTRA_THEME.monoFont,
+                    fontSize: 11,
+                    padding: '4px 9px',
+                    borderRadius: 6,
+                    border: `1px solid ${YANTRA_THEME.chandan}`,
+                    background: '#2C3035',
+                    color: YANTRA_THEME.chandan,
+                    cursor: 'pointer'
+                  }}
+                >
+                  CREDITS / WALLET
+                  {walletSummary.ledgerCount > 0
+                    ? ` · $${walletSummary.totalSpentUsd.toFixed(4)}`
+                    : ''}
+                  {' ▾'}
+                </button>
+
+                {walletPopoverOpen && (
+                  <div
+                    role="dialog"
+                    aria-label="Provider Wallets & Credits"
+                    style={{
+                      position: 'fixed',
+                      top: 66,
+                      right: 16,
+                      width: 'min(400px, calc(100vw - 24px))',
+                      maxHeight: 'calc(100vh - 88px)',
+                      overflowY: 'auto',
+                      overflowX: 'hidden',
+                      boxSizing: 'border-box',
+                      background: YANTRA_THEME.shweta,
+                      color: YANTRA_THEME.masi,
+                      border: `1px solid ${YANTRA_THEME.borderStrong}`,
+                      borderTop: `3px solid ${YANTRA_THEME.agni}`,
+                      borderRadius: 12,
+                      padding: 14,
+                      boxShadow: '0 14px 36px rgba(0, 0, 0, 0.28)',
+                      zIndex: 1100,
+                      display: 'grid',
+                      gridTemplateColumns: 'minmax(0, 1fr)',
+                      gap: 10
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 8,
+                        borderBottom: `1px solid ${YANTRA_THEME.borderSubtle}`,
+                        paddingBottom: 8
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 9.5, color: YANTRA_THEME.rudraksha }}>
+                          PROVIDER CREDITS &amp; BALANCES
+                        </div>
+                        <strong style={{ fontSize: 17 }}>Credit Passbook</strong>
+                      </div>
+                      <div style={{ display: 'inline-flex', gap: 5 }}>
+                        {workbenchVault.hasProviderKey('openrouter') && (
+                          <button
+                            type="button"
+                            style={{ ...btnStyle, padding: '4px 8px', fontSize: 12 }}
+                            disabled={isRefreshingWallet}
+                            onClick={() => {
+                              setIsRefreshingWallet(true);
+                              void workbenchVault
+                                .refreshOpenRouterWallet('openrouter')
+                                .then(bump)
+                                .catch(() => {})
+                                .finally(() => setIsRefreshingWallet(false));
+                            }}
+                            title="Refresh live OpenRouter balance"
+                          >
+                            {isRefreshingWallet ? '…' : '↻'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          style={{ ...btnStyle, padding: '4px 8px', fontSize: 12 }}
+                          onClick={() => {
+                            setWalletPopoverOpen(false);
+                            setActiveTab('vault');
+                          }}
+                        >
+                          Manage →
+                        </button>
+                        <button
+                          type="button"
+                          style={{ ...btnStyle, padding: '4px 8px', fontSize: 12 }}
+                          onClick={() => setWalletPopoverOpen(false)}
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    </div>
+
+                    {keyedProviderIds.length === 0 ? (
+                      <div style={{ fontSize: 13, color: YANTRA_THEME.rudraksha }}>
+                        No API keys saved yet. Open Tab 2 to add keys &amp; set balances.
+                      </div>
+                    ) : (
+                      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 7 }}>
+                        {keyedProviderIds.map((labId) => {
+                          const w = workbenchVault.getProviderWallet(labId);
+                          const parts = formatProviderPeek(w);
+                          const badgeBg = w?.exhausted
+                            ? '#9E2A1C'
+                            : w?.mode === 'live_api'
+                            ? '#1D6B42'
+                            : w?.mode === 'self_tracked'
+                            ? '#5C4033'
+                            : '#6D6860';
+                          return (
+                            <div
+                              key={labId}
+                              style={{
+                                padding: '8px 10px',
+                                borderRadius: 8,
+                                background: YANTRA_THEME.vibhuti,
+                                border: `1px solid ${w?.exhausted ? YANTRA_THEME.agniDark : YANTRA_THEME.border}`,
+                                display: 'grid',
+                                gridTemplateColumns: 'minmax(0, 1fr)',
+                                gap: 3
+                              }}
+                            >
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                                <strong style={{ fontSize: 14.5 }}>{formatProviderTitle(labId, w)}</strong>
+                                <span
+                                  style={{
+                                    fontFamily: YANTRA_THEME.monoFont,
+                                    fontSize: 9,
+                                    fontWeight: 700,
+                                    padding: '2px 6px',
+                                    borderRadius: 4,
+                                    background: badgeBg,
+                                    color: '#FFFFFF'
+                                  }}
+                                >
+                                  {w?.exhausted
+                                    ? '402'
+                                    : w?.mode === 'live_api'
+                                    ? 'LIVE'
+                                    : w?.currency === 'CREDITS'
+                                    ? 'CREDITS'
+                                    : w?.currency === 'MINUTES'
+                                    ? 'MINUTES'
+                                    : w?.mode === 'self_tracked'
+                                    ? 'TRACKED'
+                                    : 'SPEND'}
+                                </span>
+                              </div>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                                <span style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 11.5, fontWeight: 700 }}>
+                                  {parts.primary}
+                                </span>
+                                <span style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 10, color: YANTRA_THEME.rudraksha }}>
+                                  {parts.secondary}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {recentLedger.length > 0 && (
+                      <div style={{ borderTop: `1px solid ${YANTRA_THEME.borderSubtle}`, paddingTop: 8, display: 'grid', gap: 5 }}>
+                        <div style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 9.5, fontWeight: 700, color: YANTRA_THEME.rudraksha }}>
+                          RECENT RUNS ({walletSummary.ledgerCount} TOTAL)
+                        </div>
+                        {recentLedger.map((row) => (
+                          <div
+                            key={row.id}
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns: 'minmax(0, 1fr) auto',
+                              alignItems: 'center',
+                              gap: 10,
+                              padding: '4px 6px',
+                              borderRadius: 5,
+                              background: YANTRA_THEME.vibhuti,
+                              fontFamily: YANTRA_THEME.monoFont,
+                              fontSize: 10
+                            }}
+                          >
+                            <span
+                              title={`${row.appId} · ${row.capability} · ${row.modelId}`}
+                              style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                            >
+                              <strong>{row.capability}</strong> · {row.modelId}
+                            </span>
+                            <strong style={{ whiteSpace: 'nowrap' }}>${row.actualCostUsd.toFixed(5)}</strong>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             )}
 
             <button
