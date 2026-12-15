@@ -1,10 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CapabilityPlanOption,
+  CapabilityPlanResult,
+  CapabilityTaskKind,
   createYantraMediaStore,
   createYantraTaskRunner,
   MediaModality,
   preloadLocalOnnxModel,
   registerLocalOnnxLoader,
+  RoutingGoal,
   TaskAttemptTrace,
   YantraMediaDescriptor
 } from '@yantra-runtime';
@@ -45,6 +49,8 @@ const DESCRIPTORS_STORAGE_KEY = 'yantra_workbench_media_descriptors_v2';
 const CUSTOM_STAGES_STORAGE_KEY = 'yantra_workbench_process_stages_v2';
 
 export type ProcessContractKind =
+  | 'ramble_audio'
+  | 'smaran_audio'
   | 'transcribe'
   | 'polish'
   | 'translate'
@@ -63,6 +69,26 @@ export interface ProcessStageDefinition {
 }
 
 const DEFAULT_PROCESS_STAGES: ProcessStageDefinition[] = [
+  {
+    id: 'ramble_capture',
+    label: 'Ramble Capture (1-Pass Audio → Polished)',
+    modality: 'audio',
+    contractKind: 'ramble_audio',
+    description:
+      'Goal-driven CaaS Rambler: routes Audio → Clean Prose in 1 pass (native dual or multimodal) with 2-pass fallback.',
+    builtIn: true
+  },
+  {
+    id: 'smaran_direct',
+    label: 'Direct Smaran (Audio → Summary, Skips Shruti)',
+    modality: 'audio',
+    contractKind: 'smaran_audio',
+    description:
+      'Goal-driven CaaS Smaran: summarizes audio directly (or reuses cached Shruti) without paying for verbatim STT unless requested.',
+    defaultPrompt:
+      'Summarize into crisp executive highlights, key decisions, and numbered action items. Output clean Markdown with zero preamble.',
+    builtIn: true
+  },
   {
     id: 'transcription',
     label: 'Transcription (Shruti)',
@@ -197,7 +223,11 @@ function isModelEligibleForStage(m: RegistryModel, stage: ProcessStageDefinition
   }
   if (m.protocol === 'local') return false;
 
-  if (stage.contractKind === 'transcribe') {
+  if (
+    stage.contractKind === 'transcribe' ||
+    stage.contractKind === 'ramble_audio' ||
+    stage.contractKind === 'smaran_audio'
+  ) {
     return caps.includes('transcription') || caps.includes('audio');
   }
   if (stage.contractKind === 'translate') {
@@ -228,6 +258,8 @@ function TraceTable({ trace }: { trace: TaskAttemptTrace[] }) {
             <th style={{ padding: '6px 8px' }}>Reason</th>
             <th style={{ padding: '6px 8px' }}>Outcome</th>
             <th style={{ padding: '6px 8px' }}>ms</th>
+            <th style={{ padding: '6px 8px' }}>Tokens (in/out)</th>
+            <th style={{ padding: '6px 8px' }}>Cost</th>
             <th style={{ padding: '6px 8px' }}>Detail</th>
           </tr>
         </thead>
@@ -254,6 +286,16 @@ function TraceTable({ trace }: { trace: TaskAttemptTrace[] }) {
                 {row.outcome}
               </td>
               <td style={{ padding: '6px 8px' }}>{row.durationMs}</td>
+              <td style={{ padding: '6px 8px' }}>
+                {row.usageTokens
+                  ? `${row.usageTokens.inputTokens}/${row.usageTokens.outputTokens}`
+                  : '—'}
+              </td>
+              <td style={{ padding: '6px 8px' }}>
+                {typeof row.actualCostUsd === 'number'
+                  ? `$${row.actualCostUsd.toFixed(5)}`
+                  : '—'}
+              </td>
               <td style={{ padding: '6px 8px', color: YANTRA_THEME.rudraksha }}>
                 {row.detail || '—'}
               </td>
@@ -309,11 +351,18 @@ export const App: React.FC = () => {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
 
-  // Tab 4: Polymorphic Test Lab Execution state
-  const [activeTestStageId, setActiveTestStageId] = useState<string>('transcription');
+  // Tab 4: Polymorphic Test Lab Execution state + Block 1 CaaS Goal Planner
+  const [activeTestStageId, setActiveTestStageId] = useState<string>('ramble_capture');
+  const [routingGoal, setRoutingGoal] = useState<RoutingGoal>('cheapest');
+  const [rambleIncludeRaw, setRambleIncludeRaw] = useState<boolean>(false);
+  const [smaranIncludeShruti, setSmaranIncludeShruti] = useState<boolean>(false);
+  const [smaranUseCachedShruti, setSmaranUseCachedShruti] = useState<boolean>(true);
+  const [planResult, setPlanResult] = useState<CapabilityPlanResult | null>(null);
+  const [selectedPlanOverrideId, setSelectedPlanOverrideId] = useState<string>('');
   const [testTextInput, setTestTextInput] = useState<string>('');
   const [testCustomPrompt, setTestCustomPrompt] = useState<string>('');
   const [testDualPolishedCache, setTestDualPolishedCache] = useState<string>('');
+  const [testSecondaryOutput, setTestSecondaryOutput] = useState<string>('');
   const [usePrecomputed1Pass, setUsePrecomputed1Pass] = useState<boolean>(true);
   const [testLangCode, setTestLangCode] = useState<string>('auto');
   const [testDiarize, setTestDiarize] = useState<boolean>(false);
@@ -466,6 +515,77 @@ export const App: React.FC = () => {
     currentModalityAssets.find((d) => d.id === selectedAssetByModality[activeTestStage.modality]) ||
     currentModalityAssets[0];
 
+  function stageToCapabilityTask(kind: ProcessContractKind): CapabilityTaskKind {
+    if (kind === 'ramble_audio') return 'ramble';
+    if (kind === 'smaran_audio') return 'smaran';
+    if (kind === 'offline_whisper') return 'transcribe';
+    return kind;
+  }
+
+  function cacheTranscriptOnAsset(assetId: string, transcriptText: string) {
+    if (!assetId || !transcriptText.trim()) return;
+    setDescriptors((prev) =>
+      prev.map((d) => (d.id === assetId ? { ...d, cachedTranscript: transcriptText.trim() } : d))
+    );
+  }
+
+  // Live Pre-Flight CaaS Plan Estimator whenever stage, goal, roster, or input changes
+  useEffect(() => {
+    if (activeTab !== 'testlab' || !session) return;
+    let cancelled = false;
+    const mappedModelId = stageAssignments[activeTestStage.id]?.modelId || undefined;
+    const cachedText =
+      activeTestStage.contractKind === 'smaran_audio' && smaranUseCachedShruti
+        ? selectedAsset?.cachedTranscript || ''
+        : '';
+
+    void taskRunner
+      .planCapability({
+        task: stageToCapabilityTask(activeTestStage.contractKind),
+        goal: routingGoal,
+        media: activeTestStage.modality !== 'text' ? selectedAsset : undefined,
+        text: activeTestStage.modality === 'text' ? testTextInput : undefined,
+        cachedTranscript: cachedText || undefined,
+        includeRawTranscript:
+          activeTestStage.contractKind === 'ramble_audio'
+            ? rambleIncludeRaw
+            : activeTestStage.contractKind === 'smaran_audio'
+            ? smaranIncludeShruti
+            : undefined,
+        targetLangCode: testLangCode,
+        diarize: testDiarize,
+        offlineMode: activeTestStage.contractKind === 'offline_whisper',
+        preferredModelId: mappedModelId
+      })
+      .then((res) => {
+        if (!cancelled) {
+          setPlanResult(res);
+          setSelectedPlanOverrideId('');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setPlanResult(null);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeTab,
+    session,
+    stateTick,
+    activeTestStage.id,
+    routingGoal,
+    selectedAsset?.id,
+    selectedAsset?.cachedTranscript,
+    testTextInput,
+    rambleIncludeRaw,
+    smaranIncludeShruti,
+    smaranUseCachedShruti,
+    testLangCode,
+    testDiarize
+  ]);
+
   async function startRecording() {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -565,16 +685,84 @@ export const App: React.FC = () => {
     }
   }
 
+  function formatCostBadge(est?: number | null, actual?: number): string {
+    const parts: string[] = [];
+    if (typeof est === 'number') parts.push(`Est $${est.toFixed(5)}`);
+    if (typeof actual === 'number') parts.push(`Actual $${actual.toFixed(5)} (~₹${(actual * 85).toFixed(2)})`);
+    return parts.length > 0 ? ` · ${parts.join(' / ')}` : '';
+  }
+
   async function handleRunProcessStage(stage: ProcessStageDefinition) {
     if (testBusy) return;
     const mappedModelId = stageAssignments[stage.id]?.modelId || undefined;
+    const chosenPlanId = selectedPlanOverrideId || planResult?.selectedPlanId || undefined;
     setTestBusy(true);
-    setTestProgress(`Executing "${stage.label}" via generic YantraTaskRunner...`);
+    setTestProgress(`Executing "${stage.label}" (${routingGoal}) via YantraTaskRunner...`);
     setTestTrace([]);
     setTestMeta('');
+    setTestSecondaryOutput('');
 
     try {
-      if (stage.contractKind === 'transcribe' || stage.contractKind === 'offline_whisper') {
+      if (stage.contractKind === 'ramble_audio') {
+        if (!selectedAsset) {
+          throw new Error('Record or import an audio clip first.');
+        }
+        const res = await taskRunner.captureRamble({
+          media: selectedAsset,
+          mode: rambleIncludeRaw ? 'dual' : 'polished_only',
+          goal: routingGoal,
+          planId: chosenPlanId,
+          style: 'rambler',
+          languageHint: testLangCode,
+          preferredModelId: mappedModelId,
+          onProgress: setTestProgress
+        });
+        setTestOutput(res.data.polishedText);
+        setTestSecondaryOutput(res.data.rawText || '');
+        setTestTextInput(res.data.polishedText);
+        if (res.data.rawText) {
+          cacheTranscriptOnAsset(selectedAsset.id, res.data.rawText);
+        }
+        setTestMeta(
+          `${stage.label} → ${res.displayLabel} [${res.data.strategy} · ${res.data.hopsExecuted} hop]${formatCostBadge(
+            res.estimatedCostUsd,
+            res.actualCostUsd
+          )}`
+        );
+        setTestTrace(res.trace);
+        setTestProgress('Completed.');
+      } else if (stage.contractKind === 'smaran_audio') {
+        if (!selectedAsset) {
+          throw new Error('Record or import an audio clip first.');
+        }
+        const res = await taskRunner.runSmaran({
+          media: selectedAsset,
+          cachedTranscript: smaranUseCachedShruti ? selectedAsset.cachedTranscript : undefined,
+          includeShruti: smaranIncludeShruti,
+          systemPrompt: testCustomPrompt.trim() || stage.defaultPrompt,
+          goal: routingGoal,
+          planId: chosenPlanId,
+          languageHint: testLangCode,
+          preferredModelId: mappedModelId,
+          onProgress: setTestProgress
+        });
+        setTestOutput(res.data.summaryMarkdown);
+        setTestSecondaryOutput(res.data.shrutiText || '');
+        if (res.data.shrutiText && !res.data.usedCachedTranscript) {
+          cacheTranscriptOnAsset(selectedAsset.id, res.data.shrutiText);
+        }
+        setTestMeta(
+          `${stage.label} → ${res.displayLabel} [${res.data.strategy} · ${
+            res.data.usedCachedTranscript
+              ? 'Reused Cached Shruti'
+              : res.data.skippedShruti
+              ? 'Skipped Shruti'
+              : 'Shruti Included'
+          }]${formatCostBadge(res.estimatedCostUsd, res.actualCostUsd)}`
+        );
+        setTestTrace(res.trace);
+        setTestProgress('Completed.');
+      } else if (stage.contractKind === 'transcribe' || stage.contractKind === 'offline_whisper') {
         if (!selectedAsset) {
           throw new Error('Record or import an audio clip first.');
         }
@@ -582,6 +770,7 @@ export const App: React.FC = () => {
         const res = await taskRunner.transcribe({
           media: selectedAsset,
           preferredModelId: mappedModelId,
+          goal: routingGoal,
           languageHint: testLangCode,
           diarize: testDiarize,
           offlineMode: isOffline,
@@ -589,6 +778,7 @@ export const App: React.FC = () => {
         });
         setTestOutput(res.data.rawText);
         setTestDualPolishedCache(res.data.polishedText || '');
+        cacheTranscriptOnAsset(selectedAsset.id, res.data.rawText);
         setTestTextInput(res.data.polishedText || res.data.rawText);
         setTestMeta(
           `${stage.label} → ${res.displayLabel} [${res.wireProtocol}]${
@@ -605,6 +795,7 @@ export const App: React.FC = () => {
           rawText: testTextInput,
           precomputedPolishedText: usePrecomputed1Pass ? testDualPolishedCache : undefined,
           preferredModelId: mappedModelId,
+          goal: routingGoal,
           style: 'rambler'
         });
         setTestOutput(res.data.polishedText);
@@ -627,7 +818,8 @@ export const App: React.FC = () => {
           targetLangCode: langSpec.code,
           targetLangLabel: langSpec.label,
           targetScriptName: langSpec.script,
-          preferredModelId: mappedModelId
+          preferredModelId: mappedModelId,
+          goal: routingGoal
         });
         setTestOutput(res.data.translatedText);
         setTestMeta(
@@ -649,6 +841,7 @@ export const App: React.FC = () => {
             stage.defaultPrompt ||
             `Analyze this ${stage.modality} asset and return structured Markdown.`,
           preferredModelId: mappedModelId,
+          goal: routingGoal,
           onProgress: setTestProgress
         });
         setTestOutput(res.data.markdownText);
@@ -666,7 +859,8 @@ export const App: React.FC = () => {
             stage.defaultPrompt ||
             `You are executing the "${stage.label}" process stage. Output clean Markdown with zero preamble.`,
           userContent: testTextInput,
-          preferredModelId: mappedModelId
+          preferredModelId: mappedModelId,
+          goal: routingGoal
         });
         setTestOutput(res.data.markdownText);
         setTestMeta(`${stage.label} → ${res.displayLabel} [${res.wireProtocol}]`);
@@ -1339,9 +1533,151 @@ export const App: React.FC = () => {
               />
             )}
 
+            {/* BLOCK 1: CaaS Goal Selector (Economy / Fast / Best) + Pre-Flight Plan Cards */}
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 8,
+                border: `1px solid ${YANTRA_THEME.border}`,
+                background: YANTRA_THEME.vibhuti,
+                display: 'grid',
+                gap: 10
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <div>
+                  <div style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 10, letterSpacing: '0.1em', color: YANTRA_THEME.rudraksha }}>
+                    CAAS GOAL ROUTING · PRE-FLIGHT TOKEN &amp; COST ESTIMATOR
+                  </div>
+                  <div style={{ fontSize: 13.5, color: YANTRA_THEME.rudraksha }}>
+                    {planResult?.workloadSummary || 'Select an input or unlock provider keys to preview candidate execution plans.'}
+                    {planResult?.openRouterFreeOnlyActive ? ' · OR Free-Only Active (402 Guard)' : ''}
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {(
+                    [
+                      { id: 'cheapest', label: 'Economy (Cheapest)' },
+                      { id: 'fastest', label: 'Fast (Lowest Latency)' },
+                      { id: 'best_quality', label: 'Best Quality' }
+                    ] as Array<{ id: RoutingGoal; label: string }>
+                  ).map((g) => {
+                    const active = routingGoal === g.id;
+                    return (
+                      <button
+                        key={g.id}
+                        type="button"
+                        onClick={() => {
+                          setRoutingGoal(g.id);
+                          setSelectedPlanOverrideId('');
+                        }}
+                        style={{
+                          padding: '6px 11px',
+                          borderRadius: 999,
+                          border: `1px solid ${active ? YANTRA_THEME.agniDark : YANTRA_THEME.borderStrong}`,
+                          background: active ? YANTRA_THEME.agni : YANTRA_THEME.shweta,
+                          color: active ? '#FFFFFF' : YANTRA_THEME.masi,
+                          fontFamily: YANTRA_THEME.serifFont,
+                          fontSize: 13,
+                          fontWeight: 600,
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {g.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {planResult && planResult.plans.length > 0 && (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 8 }}>
+                  {planResult.plans.map((p: CapabilityPlanOption) => {
+                    const isSelected = (selectedPlanOverrideId || planResult.selectedPlanId) === p.id;
+                    const costText =
+                      p.pricingConfidence === 'free'
+                        ? '$0.00 (Free)'
+                        : p.estimatedCostUsd !== null
+                        ? `~$${p.estimatedCostUsd.toFixed(5)} (~₹${(p.estimatedCostInr ?? 0).toFixed(2)})`
+                        : 'Unlisted Price';
+
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => setSelectedPlanOverrideId(p.id)}
+                        style={{
+                          textAlign: 'left',
+                          padding: '10px 12px',
+                          borderRadius: 8,
+                          border: isSelected
+                            ? `2px solid ${YANTRA_THEME.agni}`
+                            : `1px solid ${YANTRA_THEME.border}`,
+                          background: YANTRA_THEME.shweta,
+                          color: YANTRA_THEME.masi,
+                          cursor: 'pointer',
+                          display: 'grid',
+                          gap: 4
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                          <strong style={{ fontSize: 14 }}>{p.label}</strong>
+                          <span
+                            style={{
+                              fontFamily: YANTRA_THEME.monoFont,
+                              fontSize: 10,
+                              padding: '2px 5px',
+                              borderRadius: 4,
+                              background: isSelected ? YANTRA_THEME.agni : YANTRA_THEME.vibhuti,
+                              color: isSelected ? '#FFFFFF' : YANTRA_THEME.masi
+                            }}
+                          >
+                            {p.hops} HOP{p.hops === 1 ? '' : 'S'}
+                          </span>
+                        </div>
+                        <div style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 11.5, color: YANTRA_THEME.masi }}>
+                          {costText} · ~{p.estimatedLatencySec}s
+                        </div>
+                        <div style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 10.5, color: YANTRA_THEME.rudraksha }}>
+                          Pred Tokens: {p.predictedInputTokens} in / {p.predictedOutputTokens} out
+                          {p.steps.some((s) => s.routingModifier)
+                            ? ` · OR ${p.steps.map((s) => s.routingModifier).filter(Boolean).join(',')}`
+                            : ''}
+                        </div>
+                        <div style={{ fontSize: 12.5, color: YANTRA_THEME.rudraksha }}>
+                          {p.tradeoffNote}
+                        </div>
+                        {p.recommendedFor.length > 0 && (
+                          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 2 }}>
+                            {p.recommendedFor.map((tag) => (
+                              <span
+                                key={tag}
+                                style={{
+                                  fontFamily: YANTRA_THEME.monoFont,
+                                  fontSize: 9.5,
+                                  padding: '1px 5px',
+                                  borderRadius: 4,
+                                  background: YANTRA_THEME.vibhuti,
+                                  border: `1px solid ${YANTRA_THEME.chandan}`
+                                }}
+                              >
+                                {tag.toUpperCase()}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             {/* Stage-Specific Prompt / Options & Run Button */}
             {(activeTestStage.contractKind === 'synthesize' ||
-              activeTestStage.contractKind === 'analyze_media') && (
+              activeTestStage.contractKind === 'analyze_media' ||
+              activeTestStage.contractKind === 'smaran_audio') && (
               <textarea
                 style={{ ...inputStyle, minHeight: 60 }}
                 value={testCustomPrompt}
@@ -1351,7 +1687,9 @@ export const App: React.FC = () => {
             )}
 
             <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-              {(activeTestStage.contractKind === 'transcribe' ||
+              {(activeTestStage.contractKind === 'ramble_audio' ||
+                activeTestStage.contractKind === 'smaran_audio' ||
+                activeTestStage.contractKind === 'transcribe' ||
                 activeTestStage.contractKind === 'offline_whisper' ||
                 activeTestStage.contractKind === 'translate') && (
                 <select
@@ -1368,6 +1706,40 @@ export const App: React.FC = () => {
                     </option>
                   ))}
                 </select>
+              )}
+
+              {activeTestStage.contractKind === 'ramble_audio' && (
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13.5 }}>
+                  <input
+                    type="checkbox"
+                    checked={rambleIncludeRaw}
+                    onChange={(e) => setRambleIncludeRaw(e.target.checked)}
+                  />
+                  Dual mode (also return verbatim Shruti)
+                </label>
+              )}
+
+              {activeTestStage.contractKind === 'smaran_audio' && (
+                <>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13.5 }}>
+                    <input
+                      type="checkbox"
+                      checked={smaranIncludeShruti}
+                      onChange={(e) => setSmaranIncludeShruti(e.target.checked)}
+                    />
+                    Demand verbatim Shruti alongside Smaran
+                  </label>
+                  {selectedAsset?.cachedTranscript && (
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13.5 }}>
+                      <input
+                        type="checkbox"
+                        checked={smaranUseCachedShruti}
+                        onChange={(e) => setSmaranUseCachedShruti(e.target.checked)}
+                      />
+                      Reuse cached Shruti (skip audio upload)
+                    </label>
+                  )}
+                </>
               )}
 
               {activeTestStage.contractKind === 'transcribe' && (
@@ -1428,6 +1800,15 @@ export const App: React.FC = () => {
                   VERIFIED OUTPUT
                 </div>
                 <textarea style={{ ...inputStyle, minHeight: 120 }} readOnly value={testOutput} />
+              </div>
+            )}
+
+            {testSecondaryOutput && (
+              <div style={{ display: 'grid', gap: 6 }}>
+                <div style={{ fontFamily: YANTRA_THEME.monoFont, fontSize: 11, fontWeight: 700 }}>
+                  SECONDARY OUTPUT (VERBATIM SHRUTI · CACHED ON CLIP)
+                </div>
+                <textarea style={{ ...inputStyle, minHeight: 88 }} readOnly value={testSecondaryOutput} />
               </div>
             )}
 
