@@ -48,6 +48,8 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   const [editingWalletLab, setEditingWalletLab] = useState<string>('');
   const [walletDraftAmount, setWalletDraftAmount] = useState<string>('');
   const [walletDraftCurrency, setWalletDraftCurrency] = useState<WalletCurrency>('USD');
+  const [walletDraftUsdPerUnit, setWalletDraftUsdPerUnit] = useState<string>('');
+  const [walletDraftResetPolicy, setWalletDraftResetPolicy] = useState<'prepaid' | 'monthly_reset'>('prepaid');
   const [tick, setTick] = useState(0);
 
   useEffect(() => {
@@ -211,24 +213,36 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
     if (!w) return 'Not set (tracking spend only)';
     if (w.exhausted) return '⚠ 0.00 · Quota Exhausted (HTTP 402)';
     if (w.mode === 'live_api') {
+      const resetSuffix = w.limitReset ? ` (${w.limitReset} cap)` : '';
       if (w.isFreeTier && (w.remainingUsd === undefined || w.remainingUsd === null)) {
         return `Free Tier · $${w.spentTotalUsd.toFixed(4)} used`;
       }
       const rem =
         typeof w.remainingUsd === 'number'
-          ? `$${w.remainingUsd.toFixed(4)} left`
+          ? `$${w.remainingUsd.toFixed(4)} left${resetSuffix}`
           : 'Pay-as-you-go';
       const today =
         typeof w.spentTodayUsd === 'number' ? ` · $${w.spentTodayUsd.toFixed(4)} today` : '';
       return `${rem} · $${w.spentTotalUsd.toFixed(4)} used${today}`;
     }
     if (w.mode === 'self_tracked' && typeof w.remainingInCurrency === 'number') {
+      const policySuffix = w.resetPolicy === 'monthly_reset' ? ' · Monthly Reset' : '';
+      if (w.currency === 'CREDITS') {
+        const eq =
+          typeof w.remainingUsd === 'number' ? ` (~$${w.remainingUsd.toFixed(2)})` : '';
+        return `${w.remainingInCurrency.toLocaleString()} credits left${eq} · $${w.spentTotalUsd.toFixed(4)} spent${policySuffix}`;
+      }
+      if (w.currency === 'MINUTES') {
+        const eq =
+          typeof w.remainingUsd === 'number' ? ` (~$${w.remainingUsd.toFixed(2)})` : '';
+        return `${w.remainingInCurrency.toFixed(1)} min left${eq} · $${w.spentTotalUsd.toFixed(4)} spent${policySuffix}`;
+      }
       const sym = w.currency === 'INR' ? '₹' : '$';
       const spentStr =
         w.currency === 'INR'
           ? `₹${(w.spentTotalUsd * 85).toFixed(2)}`
           : `$${w.spentTotalUsd.toFixed(4)}`;
-      return `${sym}${w.remainingInCurrency.toFixed(2)} left · ${spentStr} spent`;
+      return `${sym}${w.remainingInCurrency.toFixed(2)} left · ${spentStr} spent${policySuffix}`;
     }
     return `$${w.spentTotalUsd.toFixed(5)} (~₹${(w.spentTotalUsd * 85).toFixed(2)}) spent`;
   };
@@ -259,13 +273,23 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       return;
     }
     try {
+      const parsedRate = Number(walletDraftUsdPerUnit);
+      const usdPerUnit =
+        (walletDraftCurrency === 'CREDITS' || walletDraftCurrency === 'MINUTES') &&
+        Number.isFinite(parsedRate) &&
+        parsedRate > 0
+          ? parsedRate
+          : undefined;
       vaultManager.setProviderWalletBudget(labId, {
         currency: walletDraftCurrency,
         startingBalance: parsed,
         label: resolveProviderLabel(labId),
+        usdPerUnit,
+        resetPolicy: walletDraftResetPolicy,
       });
       setEditingWalletLab('');
       setWalletDraftAmount('');
+      setWalletDraftUsdPerUnit('');
       if (keyVaultCfg.provider === 'google-drive' || keyVaultCfg.provider === 'onedrive') {
         await vaultManager.saveOwnerVault(
           keyVaultCfg.provider,
@@ -754,6 +778,10 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                               ? String(w.remainingInCurrency)
                               : ''
                           );
+                          setWalletDraftUsdPerUnit(
+                            typeof w?.usdPerUnit === 'number' ? String(w.usdPerUnit) : ''
+                          );
+                          setWalletDraftResetPolicy(w?.resetPolicy || 'prepaid');
                         }}
                       >
                         {w?.mode === 'self_tracked' ? 'Update Balance / Top-Up' : 'Set Starting Balance'}
@@ -762,38 +790,77 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                   )}
 
                   {isOwner && isEditingThis && (
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginTop: 4 }}>
-                      <select
-                        value={walletDraftCurrency}
-                        onChange={(e) => setWalletDraftCurrency(e.target.value as WalletCurrency)}
-                        style={{ ...inputStyle, width: 76, background: YANTRA_THEME.shweta }}
-                      >
-                        <option value="INR">INR ₹</option>
-                        <option value="USD">USD $</option>
-                      </select>
-                      <input
-                        type="number"
-                        step="0.01"
-                        min="0"
-                        value={walletDraftAmount}
-                        onChange={(e) => setWalletDraftAmount(e.target.value)}
-                        placeholder={walletDraftCurrency === 'INR' ? 'e.g. 100' : 'e.g. 10'}
-                        style={{ ...inputStyle, flex: 1, minWidth: 90, background: YANTRA_THEME.shweta }}
-                      />
-                      <button
-                        type="button"
-                        style={{ ...primaryBtnStyle, padding: '6px 10px', fontSize: 12.5 }}
-                        onClick={() => void handleSaveWalletBudget(labId)}
-                      >
-                        Save
-                      </button>
-                      <button
-                        type="button"
-                        style={{ ...btnStyle, padding: '6px 9px', fontSize: 12.5 }}
-                        onClick={() => setEditingWalletLab('')}
-                      >
-                        Cancel
-                      </button>
+                    <div style={{ display: 'grid', gap: 6, marginTop: 4 }}>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                        <select
+                          value={walletDraftCurrency}
+                          onChange={(e) => setWalletDraftCurrency(e.target.value as WalletCurrency)}
+                          style={{ ...inputStyle, width: 102, background: YANTRA_THEME.shweta }}
+                        >
+                          <option value="USD">USD $</option>
+                          <option value="INR">INR ₹</option>
+                          <option value="CREDITS">Credits</option>
+                          <option value="MINUTES">Minutes</option>
+                        </select>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          value={walletDraftAmount}
+                          onChange={(e) => setWalletDraftAmount(e.target.value)}
+                          placeholder={
+                            walletDraftCurrency === 'CREDITS'
+                              ? 'e.g. 10000'
+                              : walletDraftCurrency === 'MINUTES'
+                              ? 'e.g. 120'
+                              : walletDraftCurrency === 'INR'
+                              ? 'e.g. 500'
+                              : 'e.g. 10'
+                          }
+                          style={{ ...inputStyle, flex: 1, minWidth: 90, background: YANTRA_THEME.shweta }}
+                        />
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                        {(walletDraftCurrency === 'CREDITS' || walletDraftCurrency === 'MINUTES') && (
+                          <input
+                            type="number"
+                            step="0.00001"
+                            min="0"
+                            value={walletDraftUsdPerUnit}
+                            onChange={(e) => setWalletDraftUsdPerUnit(e.target.value)}
+                            placeholder={
+                              walletDraftCurrency === 'CREDITS'
+                                ? 'USD / credit (e.g. 0.0002)'
+                                : 'USD / min (e.g. 0.006)'
+                            }
+                            style={{ ...inputStyle, flex: 1, minWidth: 130, background: YANTRA_THEME.shweta }}
+                          />
+                        )}
+                        <select
+                          value={walletDraftResetPolicy}
+                          onChange={(e) =>
+                            setWalletDraftResetPolicy(e.target.value as 'prepaid' | 'monthly_reset')
+                          }
+                          style={{ ...inputStyle, width: 122, background: YANTRA_THEME.shweta }}
+                        >
+                          <option value="prepaid">Prepaid</option>
+                          <option value="monthly_reset">Monthly Reset</option>
+                        </select>
+                        <button
+                          type="button"
+                          style={{ ...primaryBtnStyle, padding: '6px 10px', fontSize: 12.5 }}
+                          onClick={() => void handleSaveWalletBudget(labId)}
+                        >
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          style={{ ...btnStyle, padding: '6px 9px', fontSize: 12.5 }}
+                          onClick={() => setEditingWalletLab('')}
+                        >
+                          Cancel
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -870,6 +937,10 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                           ? `$${row.predictedCostUsd.toFixed(5)} → `
                           : ''}
                         <strong>${row.actualCostUsd.toFixed(5)}</strong>
+                        {typeof row.nativeUnitsSpent === 'number' &&
+                        (row.nativeUnit === 'CREDITS' || row.nativeUnit === 'MINUTES')
+                          ? ` (${row.nativeUnitsSpent.toFixed(1)} ${row.nativeUnit === 'CREDITS' ? 'cr' : 'm'})`
+                          : ''}
                       </td>
                       <td style={{ padding: '6px 8px' }}>
                         {typeof row.inputTokens === 'number' || typeof row.outputTokens === 'number'
