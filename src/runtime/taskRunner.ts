@@ -1696,8 +1696,24 @@ export function createYantraTaskRunner(
     };
   }
 
-  function pickPlanIdForGoal(plans: CapabilityPlanOption[], goal: RoutingGoal): string {
+  function pickPlanIdForGoal(
+    plans: CapabilityPlanOption[],
+    goal: RoutingGoal,
+    preferred?: { modelId?: string; llmModelId?: string; strict?: boolean }
+  ): string {
     if (plans.length === 0) return '';
+    if (preferred?.strict && (preferred.llmModelId || preferred.modelId)) {
+      const wantLlm = preferred.llmModelId?.trim();
+      const wantMain = preferred.modelId?.trim();
+      if (wantLlm) {
+        const matchLlm = plans.find((p) => p.steps.some((s) => s.modelId === wantLlm));
+        if (matchLlm) return matchLlm.id;
+      }
+      if (wantMain) {
+        const matchMain = plans.find((p) => p.steps.some((s) => s.modelId === wantMain));
+        if (matchMain) return matchMain.id;
+      }
+    }
     if (goal === 'cheapest') {
       const sorted = [...plans].sort(compareByCheapest);
       return sorted[0].id;
@@ -1853,12 +1869,15 @@ export function createYantraTaskRunner(
           }
 
           // Option 3: 2-Pass Chained (STT → Reasoning LLM)
-          const sttCandidates = await listKeyedCandidates(['stt'], undefined, false, 'best_quality');
-          const llmCandidates = await listKeyedCandidates(['polish', 'text'], undefined, false, goal);
+          const sttCandidates = await listKeyedCandidates(['stt', 'multimodal_audio'], input.preferredModelId, false, 'best_quality');
+          const llmPreferred = input.preferredLlmModelId || input.preferredModelId;
+          const llmCandidates = await listKeyedCandidates(['polish', 'text'], llmPreferred, false, goal);
           if (sttCandidates.length > 0 && llmCandidates.length > 0) {
             const stt = sttCandidates[0];
             const llm =
-              goal === 'best_quality'
+              llmPreferred && llmCandidates[0].model.id === llmPreferred
+                ? llmCandidates[0]
+                : goal === 'best_quality'
                 ? [...llmCandidates].sort(
                     (a, b) => estimateModelQualityScore(b.model) - estimateModelQualityScore(a.model)
                   )[0]
@@ -1919,7 +1938,11 @@ export function createYantraTaskRunner(
         return {
           task: 'ramble',
           goal,
-          selectedPlanId: pickPlanIdForGoal(plans, goal),
+          selectedPlanId: pickPlanIdForGoal(plans, goal, {
+            modelId: input.preferredModelId,
+            llmModelId: input.preferredLlmModelId,
+            strict: input.strictPreferredModel
+          }),
           plans,
           workloadSummary: `${audioSec}s audio · ~${estSpokenRawTokens} spoken tokens → ~${estPolishedTokens} polished tokens`,
           openRouterFreeOnlyActive: openRouterFreeOnly
@@ -1932,7 +1955,7 @@ export function createYantraTaskRunner(
         // Shortcut: Cached Shruti transcript already exists!
         if (cachedText) {
           const textIn = estimateTextTokens(cachedText) + 120;
-          const llms = await listKeyedCandidates(['text'], input.preferredModelId, false, goal);
+          const llms = await listKeyedCandidates(['text'], input.preferredLlmModelId || input.preferredModelId, false, goal);
           for (const t of llms.slice(0, 3)) {
             const est = estimateCostUsdForStep(t.model, { textInputTokens: textIn, outputTokens: estSummaryTokens });
             plans.push({
@@ -1972,7 +1995,11 @@ export function createYantraTaskRunner(
           return {
             task: 'smaran',
             goal,
-            selectedPlanId: pickPlanIdForGoal(plans, goal),
+            selectedPlanId: pickPlanIdForGoal(plans, goal, {
+              modelId: input.preferredModelId,
+              llmModelId: input.preferredLlmModelId,
+              strict: input.strictPreferredModel
+            }),
             plans,
             workloadSummary: `Cached transcript (${textIn} input tokens) → ~${estSummaryTokens} summary tokens`,
             openRouterFreeOnlyActive: openRouterFreeOnly
@@ -2024,8 +2051,8 @@ export function createYantraTaskRunner(
         }
 
         // 2-Pass Fallback (Shruti STT → Smaran LLM)
-        const sttCandidates = await listKeyedCandidates(['stt'], undefined, false, 'best_quality');
-        const llmCandidates = await listKeyedCandidates(['text'], undefined, false, goal);
+        const sttCandidates = await listKeyedCandidates(['stt', 'multimodal_audio'], input.preferredModelId, false, 'best_quality');
+        const llmCandidates = await listKeyedCandidates(['text'], input.preferredLlmModelId || input.preferredModelId, false, goal);
         if (sttCandidates.length > 0 && llmCandidates.length > 0) {
           const stt = sttCandidates[0];
           const llm = llmCandidates[0];
@@ -2076,7 +2103,11 @@ export function createYantraTaskRunner(
         return {
           task: 'smaran',
           goal,
-          selectedPlanId: pickPlanIdForGoal(plans, goal),
+          selectedPlanId: pickPlanIdForGoal(plans, goal, {
+            modelId: input.preferredModelId,
+            llmModelId: input.preferredLlmModelId,
+            strict: input.strictPreferredModel
+          }),
           plans,
           workloadSummary: `${audioSec}s audio · ${demandShruti ? 'Shruti + Smaran' : 'Direct Smaran (Skips Shruti)'}`,
           openRouterFreeOnlyActive: openRouterFreeOnly
@@ -2160,7 +2191,11 @@ export function createYantraTaskRunner(
       return {
         task: input.task,
         goal,
-        selectedPlanId: pickPlanIdForGoal(plans, goal),
+        selectedPlanId: pickPlanIdForGoal(plans, goal, {
+          modelId: input.preferredModelId,
+          llmModelId: input.preferredLlmModelId,
+          strict: input.strictPreferredModel
+        }),
         plans,
         workloadSummary: usesAudio
           ? `${audioSec}s audio · ~${outTokens} predicted output tokens`
@@ -2181,7 +2216,9 @@ export function createYantraTaskRunner(
         media: input.media,
         includeRawTranscript: wantDual,
         offlineMode: isOffline,
-        preferredModelId: input.preferredModelId
+        preferredModelId: input.preferredModelId,
+        preferredLlmModelId: input.preferredLlmModelId,
+        strictPreferredModel: input.strictPreferredModel
       });
 
       if (planResult.plans.length === 0) {
@@ -2431,7 +2468,9 @@ export function createYantraTaskRunner(
         cachedTranscript: cachedText || undefined,
         includeRawTranscript: demandShruti,
         offlineMode: input.offlineMode,
-        preferredModelId: input.preferredModelId
+        preferredModelId: input.preferredModelId,
+        preferredLlmModelId: input.preferredLlmModelId,
+        strictPreferredModel: input.strictPreferredModel
       });
 
       if (planResult.plans.length === 0) {

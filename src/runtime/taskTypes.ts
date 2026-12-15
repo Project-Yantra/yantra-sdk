@@ -216,6 +216,10 @@ export interface PlanCapabilityInput {
   diarize?: boolean;
   offlineMode?: boolean;
   preferredModelId?: string;
+  /** Optional explicit LLM model preference for 2-pass Ramble/Smaran (e.g. OpenRouter model) */
+  preferredLlmModelId?: string;
+  /** When true, prioritize the plan that uses preferredModelId / preferredLlmModelId over cost-only sorting */
+  strictPreferredModel?: boolean;
 }
 
 export interface CapabilityPlanResult {
@@ -293,6 +297,8 @@ export interface RambleTaskInput {
   offlineMode?: boolean;
   whisperSize?: 'base' | 'small';
   preferredModelId?: string;
+  preferredLlmModelId?: string;
+  strictPreferredModel?: boolean;
   signal?: AbortSignal;
   onProgress?: (msg: string) => void;
 }
@@ -315,6 +321,8 @@ export interface SmaranTaskInput {
   languageHint?: string;
   offlineMode?: boolean;
   preferredModelId?: string;
+  preferredLlmModelId?: string;
+  strictPreferredModel?: boolean;
   signal?: AbortSignal;
   onProgress?: (msg: string) => void;
 }
