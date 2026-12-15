@@ -387,11 +387,16 @@ export const App: React.FC = () => {
           });
       }
     };
+    const onWalletUpdated = () => bump();
     window.addEventListener('yantra:auth-updated', onAuthUpdated);
+    window.addEventListener('yantra:wallet-updated', onWalletUpdated);
     if (workbenchAuth.getSession()) {
       onAuthUpdated();
     }
-    return () => window.removeEventListener('yantra:auth-updated', onAuthUpdated);
+    return () => {
+      window.removeEventListener('yantra:auth-updated', onAuthUpdated);
+      window.removeEventListener('yantra:wallet-updated', onWalletUpdated);
+    };
   }, []);
 
   useEffect(() => {
@@ -416,7 +421,8 @@ export const App: React.FC = () => {
     () =>
       createYantraTaskRunner({
         vaultManager: workbenchVault,
-        mediaStore
+        mediaStore,
+        appId: 'yantra-workbench'
       }),
     [mediaStore]
   );
@@ -440,6 +446,10 @@ export const App: React.FC = () => {
 
   const session = workbenchAuth.getSession();
   const vaultStatus = workbenchVault.getKeyVaultStatus();
+  const walletSummary = useMemo(() => {
+    void stateTick;
+    return workbenchVault.getWalletSummary();
+  }, [stateTick]);
 
   const activeTestStage =
     stages.find((s) => s.id === activeTestStageId) || stages[0];
@@ -871,6 +881,7 @@ export const App: React.FC = () => {
       setTestProgress(`Error: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setTestBusy(false);
+      bump();
     }
   }
 
@@ -997,6 +1008,29 @@ export const App: React.FC = () => {
             >
               VAULT: {vaultStatus.toUpperCase()} · {runnableModels.length} RUNNABLE
             </span>
+
+            {vaultStatus === 'unlocked' && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('vault')}
+                title="Open Provider Wallets & Running Credit Ledger"
+                style={{
+                  fontFamily: YANTRA_THEME.monoFont,
+                  fontSize: 11,
+                  padding: '4px 9px',
+                  borderRadius: 6,
+                  border: `1px solid ${YANTRA_THEME.chandan}`,
+                  background: '#2C3035',
+                  color: YANTRA_THEME.chandan,
+                  cursor: 'pointer'
+                }}
+              >
+                {walletSummary.totalRemainingUsd !== null
+                  ? `WALLET: $${walletSummary.totalRemainingUsd.toFixed(2)} LEFT`
+                  : `SPEND: $${walletSummary.totalSpentUsd.toFixed(4)}`}
+                {` · ${walletSummary.ledgerCount} RUN${walletSummary.ledgerCount === 1 ? '' : 'S'}`}
+              </button>
+            )}
 
             <button
               type="button"
