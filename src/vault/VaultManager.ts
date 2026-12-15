@@ -2967,7 +2967,13 @@ export class VaultManager {
 
   public setProviderWalletBudget(
     labId: string,
-    opts: { currency?: WalletCurrency; startingBalance: number; label?: string }
+    opts: {
+      currency?: WalletCurrency;
+      startingBalance: number;
+      label?: string;
+      usdPerUnit?: number;
+      resetPolicy?: 'prepaid' | 'monthly_reset';
+    }
   ): ProviderWalletState {
     if (this.activeRole !== 'owner' || !this.activeVault) {
       throw new Error('Unlock your owner Key Vault to set a provider wallet balance.');
@@ -2978,10 +2984,19 @@ export class VaultManager {
     const currency: WalletCurrency =
       opts.currency || (this.providerKeysMatch(key, 'sarvam') ? 'INR' : 'USD');
     const cleanBalance = Math.max(0, Number(opts.startingBalance) || 0);
-    const remainingUsd =
-      currency === 'INR'
-        ? Number((cleanBalance / this.INR_PER_USD).toFixed(6))
-        : Number(cleanBalance.toFixed(6));
+    const cleanUsdPerUnit =
+      typeof opts.usdPerUnit === 'number' && Number.isFinite(opts.usdPerUnit) && opts.usdPerUnit > 0
+        ? opts.usdPerUnit
+        : existing?.usdPerUnit;
+
+    let remainingUsd: number | undefined;
+    if (currency === 'USD') {
+      remainingUsd = Number(cleanBalance.toFixed(6));
+    } else if (currency === 'INR') {
+      remainingUsd = Number((cleanBalance / this.INR_PER_USD).toFixed(6));
+    } else if (cleanUsdPerUnit) {
+      remainingUsd = Number((cleanBalance * cleanUsdPerUnit).toFixed(6));
+    }
     const now = new Date().toISOString();
 
     const updated: ProviderWalletState = {
@@ -2992,6 +3007,8 @@ export class VaultManager {
       startingBalance: cleanBalance,
       remainingInCurrency: Number(cleanBalance.toFixed(4)),
       remainingUsd,
+      usdPerUnit: currency === 'CREDITS' || currency === 'MINUTES' ? cleanUsdPerUnit : undefined,
+      resetPolicy: opts.resetPolicy || existing?.resetPolicy || 'prepaid',
       spentTotalUsd: existing?.spentTotalUsd || 0,
       exhausted: cleanBalance <= 0,
       exhaustedReason: cleanBalance <= 0 ? 'zero_balance' : undefined,
@@ -3058,6 +3075,7 @@ export class VaultManager {
         label?: string;
         limit?: number | null;
         limit_remaining?: number | null;
+        limit_reset?: string | null;
         usage?: number;
         usage_daily?: number;
         is_free_tier?: boolean;
@@ -3069,12 +3087,39 @@ export class VaultManager {
     if (!this.activeVault.wallets) this.activeVault.wallets = {};
     const key = this.resolveWalletKey(labId);
     const now = new Date().toISOString();
-    const remainingUsd =
+    let remainingUsd =
       typeof data.limit_remaining === 'number'
         ? Number(data.limit_remaining.toFixed(6))
         : undefined;
-    const spentTotalUsd =
+    let spentTotalUsd =
       typeof data.usage === 'number' ? Number(data.usage.toFixed(6)) : 0;
+
+    // If per-key limit is uncapped, opportunistically probe /api/v1/credits (works for owner/management keys, 403 ignored for standard keys)
+    if (remainingUsd === undefined) {
+      try {
+        const crRes = await fetch('https://openrouter.ai/api/v1/credits', {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${apiKey.trim()}` },
+        });
+        if (crRes.ok) {
+          const crJson = (await crRes.json()) as {
+            data?: { total_credits?: number; total_usage?: number };
+          };
+          if (
+            typeof crJson?.data?.total_credits === 'number' &&
+            typeof crJson?.data?.total_usage === 'number'
+          ) {
+            remainingUsd = Number(
+              Math.max(0, crJson.data.total_credits - crJson.data.total_usage).toFixed(6)
+            );
+            spentTotalUsd = Number(crJson.data.total_usage.toFixed(6));
+          }
+        }
+      } catch {
+        // ignore if /api/v1/credits is not permitted for this key
+      }
+    }
+
     const spentTodayUsd =
       typeof data.usage_daily === 'number' ? Number(data.usage_daily.toFixed(6)) : undefined;
     const isFreeTier = Boolean(data.is_free_tier);
@@ -3094,6 +3139,7 @@ export class VaultManager {
       spentTotalUsd,
       spentTodayUsd,
       creditLimitUsd: data.limit ?? null,
+      limitReset: data.limit_reset ?? null,
       isFreeTier,
       exhausted,
       exhaustedReason: exhausted ? 'openrouter_credits' : undefined,
@@ -3124,21 +3170,41 @@ export class VaultManager {
     const isLocal = providerKey === 'local';
 
     let balanceAfterUsd: number | undefined;
+    let derivedNativeUnitsSpent = input.nativeUnitsSpent;
+    let derivedNativeUnit = input.nativeUnit;
+
     if (!isLocal) {
       const existing = this.activeVault.wallets[providerKey];
       const currency: WalletCurrency =
         existing?.currency || (this.providerKeysMatch(providerKey, 'sarvam') ? 'INR' : 'USD');
+      derivedNativeUnit = derivedNativeUnit || currency;
       const nextSpent = Number(((existing?.spentTotalUsd || 0) + costUsd).toFixed(6));
 
       let nextRemainingUsd = existing?.remainingUsd;
       let nextRemainingInCur = existing?.remainingInCurrency;
 
-      if (typeof nextRemainingUsd === 'number') {
+      if (currency === 'CREDITS' || currency === 'MINUTES') {
+        const unitBurn =
+          typeof derivedNativeUnitsSpent === 'number' && derivedNativeUnitsSpent > 0
+            ? derivedNativeUnitsSpent
+            : existing?.usdPerUnit && existing.usdPerUnit > 0 && costUsd > 0
+            ? Number((costUsd / existing.usdPerUnit).toFixed(4))
+            : 0;
+        derivedNativeUnitsSpent = unitBurn > 0 ? unitBurn : derivedNativeUnitsSpent;
+        if (typeof nextRemainingInCur === 'number' && unitBurn > 0) {
+          nextRemainingInCur = Math.max(0, Number((nextRemainingInCur - unitBurn).toFixed(4)));
+          if (existing?.usdPerUnit && existing.usdPerUnit > 0) {
+            nextRemainingUsd = Number((nextRemainingInCur * existing.usdPerUnit).toFixed(6));
+          }
+        }
+      } else if (typeof nextRemainingUsd === 'number') {
         nextRemainingUsd = Math.max(0, Number((nextRemainingUsd - costUsd).toFixed(6)));
         nextRemainingInCur =
           currency === 'INR'
             ? Number((nextRemainingUsd * this.INR_PER_USD).toFixed(4))
             : nextRemainingUsd;
+        derivedNativeUnitsSpent =
+          currency === 'INR' ? Number((costUsd * this.INR_PER_USD).toFixed(4)) : costUsd;
       }
 
       const updatedWallet: ProviderWalletState = {
@@ -3149,18 +3215,21 @@ export class VaultManager {
         startingBalance: existing?.startingBalance,
         remainingUsd: nextRemainingUsd,
         remainingInCurrency: nextRemainingInCur,
+        usdPerUnit: existing?.usdPerUnit,
+        resetPolicy: existing?.resetPolicy,
         spentTotalUsd: nextSpent,
         spentTodayUsd:
           typeof existing?.spentTodayUsd === 'number'
             ? Number((existing.spentTodayUsd + costUsd).toFixed(6))
             : undefined,
         creditLimitUsd: existing?.creditLimitUsd,
+        limitReset: existing?.limitReset,
         isFreeTier: existing?.isFreeTier,
         exhausted:
           existing?.exhausted ||
           (existing?.mode === 'self_tracked' &&
-            typeof nextRemainingUsd === 'number' &&
-            nextRemainingUsd <= 0),
+            ((typeof nextRemainingInCur === 'number' && nextRemainingInCur <= 0) ||
+              (typeof nextRemainingUsd === 'number' && nextRemainingUsd <= 0))),
         exhaustedReason: existing?.exhaustedReason,
         lastSyncedAt: existing?.lastSyncedAt,
         updatedAt: now,
@@ -3184,6 +3253,8 @@ export class VaultManager {
       outputTokens: input.outputTokens,
       durationMs: input.durationMs,
       balanceAfterUsd,
+      nativeUnitsSpent: derivedNativeUnitsSpent,
+      nativeUnit: derivedNativeUnit,
       note: input.note,
     };
 
