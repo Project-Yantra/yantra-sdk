@@ -10,6 +10,7 @@ import {
   LiveVoiceAdapter,
   OrchestrationHarness,
   ScopedMemoryManager,
+  SecretPasskeyInput,
   VaultManager,
   YANTRA_THEME,
   YantraAuth,
@@ -515,12 +516,12 @@ export const Gate1PrimitivesPanel: React.FC<Gate1PrimitivesPanelProps> = ({
             <div style={{ fontSize: 13, color: YANTRA_THEME.mutedText }}>
               Uses your unlocked Tab-2 Google Gemini key automatically (or paste a session override key below).
             </div>
-            <input
-              type="password"
-              style={inputStyle}
-              placeholder="Optional session key override (leave blank to use Tab 2 Key Vault or dry-run)"
+            <SecretPasskeyInput
+              secretId="workbench-gate1-gemini-override"
+              label="Optional Session Gemini Key (Eye Toggle + Biometric Passkey)"
+              placeholder="Leave blank to use unlocked Tab-2 Key Vault or deterministic dry-run"
               value={overrideApiKey}
-              onChange={(e) => setOverrideApiKey(e.target.value)}
+              onChange={setOverrideApiKey}
             />
             <textarea
               rows={3}

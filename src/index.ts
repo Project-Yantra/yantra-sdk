@@ -66,3 +66,7 @@ export * from './models/liveVoiceAdapter.js';
 export * from './memory/index.js';
 export * from './harness/index.js';
 export * from './scaffolder/index.js';
+export * from './vault/PasskeySecretStore.js';
+export * from './ui/SecretPasskeyInput.js';
+export * from './vault/KoshVaultBridge.js';
+export * from './canvas/MultiCanvasWorkbookEngine.js';
