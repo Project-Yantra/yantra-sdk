@@ -1,0 +1,93 @@
+name: Build & Deploy Yantra SDK Workbench
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-workbench
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-unpack uploaded Gate overlay ZIP if present
+        run: |
+          shopt -s nullglob
+          ZIPS=(yantra-sdk-gate1-*.zip *-overlay.zip)
+          if [ ${#ZIPS[@]} -gt 0 ]; then
+            if [ -f docs/oauth-config.json ]; then
+              cp docs/oauth-config.json /tmp/oauth-config.backup.json
+            fi
+            for z in "${ZIPS[@]}"; do
+              echo "Unpacking $z..."
+              unzip -o "$z" -d . -x ".github/*"
+              git rm -f "$z" || rm -f "$z"
+            done
+            if [ -f /tmp/oauth-config.backup.json ]; then
+              cp /tmp/oauth-config.backup.json docs/oauth-config.json
+            fi
+            git checkout -- .github/workflows/ || true
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            if ! git diff --cached --quiet; then
+              git commit -m "chore: auto-unpack uploaded gate overlay [skip ci]"
+              git push origin HEAD:main
+            fi
+          fi
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install root SDK dependencies
+        run: npm install
+
+      - name: Build Yantra SDK library
+        run: npm run build
+
+      - name: Install & Build Workbench test harness
+        working-directory: workbench
+        run: |
+          npm install
+          npm run build
+
+      - name: Preserve docs/oauth-config.json on GitHub Pages
+        run: |
+          if [ -f docs/oauth-config.json ]; then
+            cp docs/oauth-config.json workbench/dist/oauth-config.json
+          fi
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Workbench artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: workbench/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Wait for artifact index consistency
+        run: sleep 10
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
