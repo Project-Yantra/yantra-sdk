@@ -59,3 +59,10 @@ export function createYantraEnvelope<T>(
 export * from './slice-b.exports';
 export * from './sketch/index.js';
 export * from './sticky/index.js';
+export * from './personas/agentPersonas.js';
+export * from './persistence/index.js';
+export * from './models/decision2Adapter.js';
+export * from './models/liveVoiceAdapter.js';
+export * from './memory/index.js';
+export * from './harness/index.js';
+export * from './scaffolder/index.js';

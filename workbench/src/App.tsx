@@ -25,6 +25,8 @@ import {
   YantraAuth,
   YantraSealMark as _YantraSealMark
 } from '@yantra-sdk';
+import { Gate1PrimitivesPanel } from './panels/Gate1PrimitivesPanel';
+import { AppScaffolderPanel } from './panels/AppScaffolderPanel';
 
 const AuthGatePanel = _AuthGatePanel as unknown as React.FC<Record<string, unknown>>;
 const ModelRegistryPanel = _ModelRegistryPanel as unknown as React.FC<Record<string, unknown>>;
@@ -308,7 +310,7 @@ function TraceTable({ trace }: { trace: TaskAttemptTrace[] }) {
   );
 }
 
-type WorkbenchTab = 'registry' | 'vault' | 'process' | 'testlab';
+type WorkbenchTab = 'registry' | 'vault' | 'process' | 'testlab' | 'gate1' | 'scaffolder';
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<WorkbenchTab>('registry');
@@ -1338,7 +1340,9 @@ export const App: React.FC = () => {
               { id: 'registry', label: '1. Model Registry (Kosh)' },
               { id: 'vault', label: '2. Key Vault & API Keys' },
               { id: 'process', label: '3. Process Map (Multimodal)' },
-              { id: 'testlab', label: '4. Live Test Lab' }
+              { id: 'testlab', label: '4. Live Test Lab' },
+              { id: 'gate1', label: '5. Gate 1 Primitives Lab' },
+              { id: 'scaffolder', label: '6. Instantiate App (Scaffolder)' }
             ] as Array<{ id: WorkbenchTab; label: string }>
           ).map((tab) => {
             const active = activeTab === tab.id;
@@ -2116,6 +2120,18 @@ export const App: React.FC = () => {
           </section>
         </div>
       )}
+
+      {/* TAB 5: Gate 1 Primitives Verification Lab */}
+      {activeTab === 'gate1' && (
+        <Gate1PrimitivesPanel
+          auth={workbenchAuth}
+          vaultManager={workbenchVault}
+          onWalletActivity={bump}
+        />
+      )}
+
+      {/* TAB 6: Drag-and-Drop App Scaffolder */}
+      {activeTab === 'scaffolder' && <AppScaffolderPanel />}
 
         </>
       )}
