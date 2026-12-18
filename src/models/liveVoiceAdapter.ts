@@ -79,6 +79,12 @@ export type NonBlockingToolHandler = (
 
 export type FallbackUtteranceHandler = (spokenText: string) => Promise<string>;
 
+export type SpokenTurnCompletedHandler = (params: {
+  userText: string;
+  agentText: string;
+  hadToolCall: boolean;
+}) => void;
+
 interface SpeechRecognitionLike {
   continuous: boolean;
   interimResults: boolean;
@@ -164,6 +170,10 @@ export class LiveVoiceAdapter {
   private pendingSilentContext: string | null = null;
   private toolHandler?: NonBlockingToolHandler;
   private fallbackHandler?: FallbackUtteranceHandler;
+  private spokenTurnCompletedHandler?: SpokenTurnCompletedHandler;
+  private persistentMemoryBlock = '';
+  private sessionResumptionHandle: string | null = null;
+  private turnHadToolCall = false;
   private transcriptNormalizer?: TranscriptNormalizerFn;
   private toolDeclarations: LiveToolDeclaration[] = [];
   private systemPromptExtra = '';
@@ -242,7 +252,6 @@ export class LiveVoiceAdapter {
       this.localeConfig.voiceEngine,
       this.localeConfig.sarvamSpeaker,
       String(this.localeConfig.multilingualRoomAutoDetect),
-      String(this.localeConfig.geoDictionInstruction.length),
     ].join('|');
   }
 
@@ -274,11 +283,19 @@ export class LiveVoiceAdapter {
   public setHandlers(opts: {
     toolHandler?: NonBlockingToolHandler;
     fallbackHandler?: FallbackUtteranceHandler;
+    spokenTurnCompletedHandler?: SpokenTurnCompletedHandler;
     transcriptNormalizer?: TranscriptNormalizerFn;
     toolDeclarations?: LiveToolDeclaration[];
     systemContext?: string;
+    persistentMemory?: string;
     localeConfig?: Partial<VoiceLocaleRuntimeConfig>;
   }): void {
+    if (opts.spokenTurnCompletedHandler) {
+      this.spokenTurnCompletedHandler = opts.spokenTurnCompletedHandler;
+    }
+    if (opts.persistentMemory !== undefined) {
+      this.persistentMemoryBlock = opts.persistentMemory;
+    }
     if (opts.toolHandler) this.toolHandler = opts.toolHandler;
     if (opts.fallbackHandler) this.fallbackHandler = opts.fallbackHandler;
     if (opts.transcriptNormalizer) this.transcriptNormalizer = opts.transcriptNormalizer;
@@ -945,7 +962,10 @@ export class LiveVoiceAdapter {
     this.state.activeLocaleTag = this.localeConfig.bcp47LanguageCode || 'en-IN';
     this.state.multilingualRoomActive = Boolean(this.localeConfig.multilingualRoomAutoDetect);
     if (opts.systemContext) this.systemPromptExtra = opts.systemContext;
-    if (opts.silentMemoryPacket) this.pendingSilentContext = opts.silentMemoryPacket;
+    if (opts.silentMemoryPacket) {
+      this.pendingSilentContext = opts.silentMemoryPacket;
+      this.persistentMemoryBlock = opts.silentMemoryPacket;
+    }
     this.emit();
 
     const apiKey = this.resolveGoogleKey(opts.overrideApiKey);
@@ -1020,6 +1040,12 @@ export class LiveVoiceAdapter {
           generationConfig,
           inputAudioTranscription: {},
           outputAudioTranscription: {},
+          contextWindowCompression: {
+            slidingWindow: {},
+          },
+          ...(this.sessionResumptionHandle
+            ? { sessionResumption: { handle: this.sessionResumptionHandle } }
+            : {}),
           systemInstruction: {
             parts: [
               {
@@ -1027,8 +1053,18 @@ export class LiveVoiceAdapter {
                   this.localeConfig.geoDictionInstruction ||
                     `You are ${this.state.persona.name}, candid executive AI infrastructure co-architect.`,
                   'Keep spoken responses natural, warm, and concise (2 to 3 sentences).',
-                  'Whenever the user asks to change city, GPU count, cooling/DLC, network fabric, runtime quantization, branch an option tab, or open a deep-dive numbers walkthrough, call update_anchor_deal immediately and speak back the updated summary.',
+                  'TOOL EXECUTION REQUIREMENT: Do not merely claim you changed a project parameter, built an alternative configuration, edited the Master Catalog, or saved a standing rule—invoke the matching tool (update_anchor_deal, create_alternative_and_compare, manage_master_catalog_sku, or remember_architectural_rule) BEFORE speaking your confirmation so the visual screen and deterministic math update immediately.',
                   this.systemPromptExtra,
+                  this.persistentMemoryBlock
+                    ? `[PERSISTENT ARCHITECT & DEAL MEMORY — HONOR ACROSS SESSIONS]: ${this.persistentMemoryBlock}`
+                    : '',
+                  this.state.recentTranscript.filter((t) => !t.silent).length > 0
+                    ? `[RECENT CONVERSATION CONTINUITY]: ${this.state.recentTranscript
+                        .filter((t) => !t.silent)
+                        .slice(-12)
+                        .map((t) => `${t.speaker.toUpperCase()}: ${t.text}`)
+                        .join(' | ')}`
+                    : '',
                 ]
                   .filter(Boolean)
                   .join(' '),
@@ -1059,6 +1095,11 @@ export class LiveVoiceAdapter {
         msg = JSON.parse(rawText) as Record<string, unknown>;
       } catch {
         return;
+      }
+
+      const sru = msg.sessionResumptionUpdate as { newHandle?: string; resumable?: boolean } | undefined;
+      if (sru?.newHandle) {
+        this.sessionResumptionHandle = sru.newHandle;
       }
 
       if (msg.setupComplete !== undefined) {
@@ -1125,10 +1166,10 @@ export class LiveVoiceAdapter {
         }
 
         if (sc.turnComplete) {
-          if (this.pendingInputTranscript.trim()) {
-            const rawIn = this.pendingInputTranscript.trim();
+          const capturedUserIn = this.pendingInputTranscript.trim();
+          if (capturedUserIn) {
             this.pendingInputTranscript = '';
-            this.pushTranscriptAndNormalize('user', rawIn);
+            this.pushTranscriptAndNormalize('user', capturedUserIn);
           }
           const finalReply = this.pendingOutputTranscript.trim();
           if (finalReply) {
@@ -1141,6 +1182,19 @@ export class LiveVoiceAdapter {
             );
             if (useSarvamHybrid && !this.state.paused) {
               void this.synthesizeSarvamBulbulSpeech(finalReply);
+            }
+          }
+          const didTool = this.turnHadToolCall;
+          this.turnHadToolCall = false;
+          if ((capturedUserIn || finalReply) && this.spokenTurnCompletedHandler) {
+            try {
+              this.spokenTurnCompletedHandler({
+                userText: capturedUserIn,
+                agentText: finalReply,
+                hadToolCall: didTool,
+              });
+            } catch {
+              // ignore callback errors
             }
           }
           if (this.state.autoPauseAfterTurn && this.state.listeningEnabled) {
@@ -1172,6 +1226,7 @@ export class LiveVoiceAdapter {
         | undefined;
 
       if (tc && Array.isArray(tc.functionCalls) && tc.functionCalls.length > 0) {
+        this.turnHadToolCall = true;
         const responses: Array<Record<string, unknown>> = [];
         for (let i = 0; i < tc.functionCalls.length; i++) {
           const fc = tc.functionCalls[i];
