@@ -242,6 +242,7 @@ export class LiveVoiceAdapter {
       this.localeConfig.voiceEngine,
       this.localeConfig.sarvamSpeaker,
       String(this.localeConfig.multilingualRoomAutoDetect),
+      String(this.localeConfig.geoDictionInstruction.length),
     ].join('|');
   }
 
@@ -970,8 +971,11 @@ export class LiveVoiceAdapter {
 
     this.activeSocketSignature = this.computeSocketSignature();
 
+    // ALWAYS send speechConfig.languageCode (e.g. en-IN, fr-FR, de-DE) on primary attempts!
+    // Omitting languageCode causes Gemini Live voices to revert to US English (en-US).
     await this.openGeminiLiveWebSocket(apiKey, [
-      { model: 'gemini-live-1', includeLanguageCode: !this.localeConfig.multilingualRoomAutoDetect },
+      { model: 'gemini-live-1', includeLanguageCode: true },
+      { model: 'gemini-3.8-live', includeLanguageCode: true },
       { model: 'gemini-live-1', includeLanguageCode: false },
       { model: 'gemini-2.5-flash-native-audio-preview-12-2025', includeLanguageCode: false },
     ]);
@@ -981,13 +985,12 @@ export class LiveVoiceAdapter {
     apiKey: string,
     attempts: Array<{ model: string; includeLanguageCode: boolean }>
   ): Promise<void> {
-    const current = attempts[0] || { model: 'gemini-live-1', includeLanguageCode: false };
-    // When Multilingual Room is ON, always use Gemini Live native audio so non-Indian languages speak natively
+    const current = attempts[0] || { model: 'gemini-live-1', includeLanguageCode: true };
     const useSarvamHybrid =
-      !this.localeConfig.multilingualRoomAutoDetect &&
       this.localeConfig.voiceEngine === 'sarvam_bulbul' &&
       Boolean(this.resolveSarvamKey());
 
+    this.activeSocketSignature = this.computeSocketSignature();
     const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(apiKey)}`;
 
     const sock = new WebSocket(wsUrl);
@@ -995,29 +998,28 @@ export class LiveVoiceAdapter {
     this.setupDone = false;
 
     sock.onopen = () => {
-      const generationConfig: Record<string, unknown> = useSarvamHybrid
-        ? { responseModalities: ['TEXT'] }
-        : {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              ...(current.includeLanguageCode && this.localeConfig.bcp47LanguageCode
-                ? { languageCode: this.localeConfig.bcp47LanguageCode }
-                : {}),
-              voiceConfig: {
-                prebuiltVoiceConfig: {
-                  voiceName: this.state.persona.voiceId || 'Orus',
-                },
-              },
+      // gemini-live-1 & gemini-3.8-live require responseModalities: ['AUDIO'].
+      // Even in Sarvam Bulbul hybrid mode we request AUDIO + outputAudioTranscription (muting raw Gemini PCM on client).
+      const generationConfig: Record<string, unknown> = {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          ...(current.includeLanguageCode && this.localeConfig.bcp47LanguageCode
+            ? { languageCode: this.localeConfig.bcp47LanguageCode }
+            : {}),
+          voiceConfig: {
+            prebuiltVoiceConfig: {
+              voiceName: this.state.persona.voiceId || 'Orus',
             },
-          };
+          },
+        },
+      };
 
       const setupPayload: Record<string, unknown> = {
         setup: {
           model: `models/${current.model}`,
           generationConfig,
-          // Open {} enables automatic language detection across 88 languages without 400 wordTimestamp errors
           inputAudioTranscription: {},
-          ...(useSarvamHybrid ? {} : { outputAudioTranscription: {} }),
+          outputAudioTranscription: {},
           systemInstruction: {
             parts: [
               {

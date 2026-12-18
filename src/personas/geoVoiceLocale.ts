@@ -20,6 +20,7 @@ export interface DealAdvisorProfileConfig {
   voiceId: string;
   countryCode: GeoCountryCode;
   countryAutoFromCity: boolean;
+  countryManualOverride?: boolean;
   languageMode: LanguageRegisterMode;
   multilingualRoomAutoDetect: boolean;
   voiceEngine: VoiceEngineChoice;
@@ -333,11 +334,11 @@ export const GEO_LOCALE_PROFILES: Record<GeoCountryCode, GeoLocaleProfile> = {
   },
   FR: {
     code: 'FR',
-    label: 'France (Français / European English)',
+    label: 'France (Français / French-Accented English)',
     shortLabel: 'France',
     shortTag: 'FR · fr-FR',
     defaultCurrency: 'EUR',
-    englishBcp47: 'en-GB',
+    englishBcp47: 'fr-FR',
     nativeBcp47: 'fr-FR',
     nativeLanguageLabel: 'Français (French)',
     supportsHinglish: false,
@@ -358,11 +359,11 @@ export const GEO_LOCALE_PROFILES: Record<GeoCountryCode, GeoLocaleProfile> = {
   },
   DE: {
     code: 'DE',
-    label: 'Germany & DACH (Deutsch / European English)',
+    label: 'Germany & DACH (Deutsch / German-Accented English)',
     shortLabel: 'DACH',
     shortTag: 'DE · de-DE',
     defaultCurrency: 'EUR',
-    englishBcp47: 'en-GB',
+    englishBcp47: 'de-DE',
     nativeBcp47: 'de-DE',
     nativeLanguageLabel: 'Deutsch (German)',
     supportsHinglish: false,
@@ -378,11 +379,11 @@ export const GEO_LOCALE_PROFILES: Record<GeoCountryCode, GeoLocaleProfile> = {
   },
   ES: {
     code: 'ES',
-    label: 'Spain & Iberia (Español / European English)',
+    label: 'Spain & Iberia (Español / Spanish-Accented English)',
     shortLabel: 'Iberia',
     shortTag: 'ES · es-ES',
     defaultCurrency: 'EUR',
-    englishBcp47: 'en-GB',
+    englishBcp47: 'es-ES',
     nativeBcp47: 'es-ES',
     nativeLanguageLabel: 'Español (Spanish)',
     supportsHinglish: false,
@@ -534,13 +535,13 @@ export function resolveEffectivePersonaAndLocale(
         : true,
   };
 
-  if (merged.countryAutoFromCity) {
+  // Unless user explicitly pinned a manual country override, always sync country with deal city!
+  if (merged.countryAutoFromCity || !merged.countryManualOverride) {
     merged.countryCode = inferCountryFromSiteCity(siteCity);
+    merged.countryAutoFromCity = true;
   }
   const geo = GEO_LOCALE_PROFILES[merged.countryCode] || GEO_LOCALE_PROFILES.IN;
 
-  // Check if current preset belongs to another country; if user hasn't pinned a custom name,
-  // auto-switch to the active country's lead persona!
   const matchedInRegistry = findPersonaInGlobalRegistry(merged.presetId);
   const belongsToCurrentCountry = geo.regionalPersonas.some((p) => p.id === merged.presetId);
 
@@ -554,6 +555,10 @@ export function resolveEffectivePersonaAndLocale(
     if (activeDef.defaultSarvamSpeaker) {
       merged.sarvamSpeaker = activeDef.defaultSarvamSpeaker;
     }
+  } else if (belongsToCurrentCountry && activeDef) {
+    // Always use the canonical preset voiceId for the selected regional persona
+    merged.voiceId = activeDef.voiceId;
+    merged.gender = activeDef.gender;
   }
 
   if (!geo.supportsHinglish && merged.languageMode === 'hinglish_codemix') {
@@ -581,16 +586,16 @@ export function resolveEffectivePersonaAndLocale(
           (merged.gender === 'female' ? geo.defaultFemaleVoice : geo.defaultMaleVoice),
       });
 
-  // Ensure ALL Indian personas use grounded regional voice rather than American 'Puck'
   const resolvedVoice =
     merged.countryCode === 'IN' && (!merged.voiceId || merged.voiceId === 'Puck')
       ? activeDef?.voiceId ||
         (merged.gender === 'female' ? geo.defaultFemaleVoice : geo.defaultMaleVoice)
       : merged.voiceId || basePersona.voiceId;
 
-  const finalName = merged.customNamePinned && merged.customName.trim()
-    ? merged.customName.trim()
-    : basePersona.name;
+  const finalName =
+    merged.customNamePinned && merged.customName.trim()
+      ? merged.customName.trim()
+      : basePersona.name;
 
   const persona: AgentPersonaConfig = {
     ...basePersona,
@@ -629,7 +634,18 @@ export function buildGeoDictionSystemInstruction(params: {
 }): string {
   const { profile, geo, persona, financialsUnlocked, financialAudienceMode, displayCurrency } =
     params;
+
+  const accentAnchorByCountry: Record<GeoCountryCode, string> = {
+    IN: 'VOCAL ACCENT & PROSODY REQUIREMENT: You MUST speak with a natural, authentic Indian English accent, Indian vowel/consonant phonetics, and C-suite Mumbai/Bengaluru/Delhi cadence (en-IN). Do NOT use an American or British accent.',
+    FR: 'VOCAL ACCENT & PROSODY REQUIREMENT: You MUST speak with an authentic French vocal accent and Paris executive cadence (fr-FR)—never an American accent.',
+    DE: 'VOCAL ACCENT & PROSODY REQUIREMENT: You MUST speak with an authentic German/DACH vocal accent and Munich/Zurich executive cadence (de-DE)—never an American accent.',
+    ES: 'VOCAL ACCENT & PROSODY REQUIREMENT: You MUST speak with an authentic Spanish/Iberian vocal accent and Madrid executive cadence (es-ES)—never an American accent.',
+    AE_SG: 'VOCAL ACCENT & PROSODY REQUIREMENT: Speak with a crisp international Singapore / Gulf executive accent (en-GB), avoiding American drawl.',
+    GLOBAL: 'VOCAL ACCENT & PROSODY REQUIREMENT: Speak in clear global executive English.',
+  };
+
   const lines: string[] = [
+    accentAnchorByCountry[geo.code] || accentAnchorByCountry.IN,
     `You are ${persona.name}, executive AI infrastructure co-architect (${persona.toneSummary}).`,
     `Active Deal Region: ${geo.label}.`,
     geo.dictionGuidance,
@@ -639,11 +655,17 @@ export function buildGeoDictionSystemInstruction(params: {
     lines.push(geo.hinglishGuidance);
   } else if (profile.languageMode === 'native_local') {
     lines.push(geo.nativeLanguageGuidance);
+  } else if (geo.code === 'FR' || geo.code === 'DE' || geo.code === 'ES') {
+    lines.push(
+      `Default to crisp English spoken with your natural ${geo.shortLabel} accent unless the user speaks ${geo.nativeLanguageLabel}, in which case reply in fluent ${geo.nativeLanguageLabel}.`
+    );
   }
 
   if (profile.multilingualRoomAutoDetect) {
     lines.push(
-      'MULTILINGUAL ROOM HOSPITALITY & AUTO-SWITCH: Multiple stakeholders may speak in the room across different languages (such as Hindi, Marathi, Tamil, Telugu, Bengali, Punjabi, Assamese, French, German, Spanish, Mandarin, or Japanese). Whenever a speaker addresses you or interjects in another language, immediately pause your previous thread, greet and acknowledge them warmly in that exact language, respond concisely to their point in their language, and incorporate any architectural requirement they stated.'
+      `MULTILINGUAL ROOM HOSPITALITY: Keep your baseline ${geo.shortLabel} accent (${
+        profile.languageMode === 'native_local' ? geo.nativeBcp47 : geo.englishBcp47
+      }) by default. Whenever someone in the room addresses you in another language (Hindi, Marathi, Tamil, Telugu, Bengali, Punjabi, Assamese, French, German, Spanish, Mandarin, Japanese, etc.), immediately pause, greet them warmly in their spoken language, and answer their point in that language.`
     );
   }
 
