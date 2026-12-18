@@ -35,30 +35,44 @@ export interface DiscoveredDriveVault {
   id: string;
   name: string;
   modifiedTime?: string;
+  inDesignatedFolder?: boolean;
 }
 
 interface EncryptedVaultEnvelope {
-  format: 'yantra-vault' | 'yantra-invite';
-  version: '2.0';
+  format?: string;
+  version?: string;
   salt: string;
   iv: string;
   ciphertext: string;
-  createdAt: string;
+  createdAt?: string;
+  envelope?: {
+    salt: string;
+    iv: string;
+    ciphertext: string;
+  };
 }
 
-interface DecryptedVaultPayload {
-  version: '2.0';
-  ownerEmail: string;
-  updatedAt: string;
-  labKeys: Record<
+interface RawDecryptedVaultPayload {
+  version?: string;
+  ownerEmail?: string;
+  updatedAt?: string;
+  labKeys?: Record<
     string,
-    {
-      labId: string;
-      apiKey: string;
-      customBaseUrl?: string;
-      customProtocol?: string;
-      updatedAt: string;
-    }
+    | string
+    | {
+        labId?: string;
+        apiKey?: string;
+        key?: string;
+        token?: string;
+        customBaseUrl?: string;
+        customProtocol?: string;
+        updatedAt?: string;
+      }
+  >;
+  keys?: Record<string, string | { apiKey?: string; key?: string }>;
+  standaloneModelKeys?: Record<
+    string,
+    { apiKey?: string; baseUrl?: string; protocol?: string }
   >;
 }
 
@@ -71,7 +85,7 @@ const PBKDF2_ITERATIONS = 250000;
 const FALLBACK_MODELS: RegistryModelItem[] = [
   {
     id: 'gemini-live-1',
-    label: 'Gemini Live 1 (Bidirectional Voice + Silent Seed)',
+    label: 'Gemini Live 1 (Native Bidirectional Audio & Tools)',
     providerId: 'google',
     providerName: 'Google Gemini',
     protocol: 'google-gemini',
@@ -114,8 +128,8 @@ const FALLBACK_MODELS: RegistryModelItem[] = [
     enabled: true,
   },
   {
-    id: 'gemini-2.5-flash',
-    label: 'Gemini 2.5 Flash (Low-Latency Synthesis)',
+    id: 'gemini-3.5-flash-lite',
+    label: 'Gemini 3.5 Flash-Lite (Fast Low-Latency Synthesis)',
     providerId: 'google',
     providerName: 'Google Gemini',
     protocol: 'google-gemini',
@@ -159,6 +173,20 @@ const FALLBACK_MODELS: RegistryModelItem[] = [
   },
 ];
 
+function canonicalizeProviderId(rawId: string): string {
+  const low = (rawId || '').trim().toLowerCase();
+  if (low === 'gemini' || low === 'google-gemini' || low === 'google_ai' || low === 'aistudio') {
+    return 'google';
+  }
+  if (low.indexOf('openrouter') >= 0) return 'openrouter';
+  if (low.indexOf('anthropic') >= 0 || low.indexOf('claude') >= 0) return 'anthropic';
+  if (low.indexOf('sarvam') >= 0) return 'sarvam';
+  if (low.indexOf('openai') >= 0) return 'openai';
+  if (low.indexOf('groq') >= 0) return 'groq';
+  if (low.indexOf('deepseek') >= 0) return 'deepseek';
+  return low || 'custom';
+}
+
 function bytesToB64(bytes: Uint8Array): string {
   let bin = '';
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
@@ -166,7 +194,8 @@ function bytesToB64(bytes: Uint8Array): string {
 }
 
 function b64ToBuffer(b64: string): ArrayBuffer {
-  const bin = atob(b64);
+  const clean = b64.trim().replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(clean);
   const buf = new ArrayBuffer(bin.length);
   const out = new Uint8Array(buf);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
@@ -197,16 +226,18 @@ async function deriveVaultKey(passphrase: string, saltBuf: ArrayBuffer): Promise
 export class KoshVaultBridge implements VaultBridgeLike {
   private readonly catalogUrl: string;
   private unlocked = false;
-  private vaultSource: 'ephemeral' | 'local_encrypted' | 'google_drive' = 'ephemeral';
+  private vaultSource: 'locked' | 'ephemeral' | 'local_encrypted' | 'google_drive' = 'locked';
   private activeDriveVaultFileId: string | null = null;
-  private activeVaultName = 'Runtime Session Vault';
+  private activeVaultName = 'Vault Locked';
   private keys = new Map<string, string>();
   private walletCapUsd = 10.0;
   private spentUsd = 0;
   private ledger: LedgerRecord[] = [];
   private catalogModels: RegistryModelItem[] = [...FALLBACK_MODELS];
-  private catalogVersion = '2.0.0-fallback';
+  private catalogVersion = '2.0.0-builtin';
   private catalogSyncedAt: string | null = null;
+  private catalogPromise: Promise<RegistryModelItem[]> | null = null;
+  private cachedDriveVaults: DiscoveredDriveVault[] = [];
   private selectedModelIds: Set<string>;
   private processMap: Record<ProcessSlotId, string> = {
     live_voice: 'gemini-live-1',
@@ -215,8 +246,11 @@ export class KoshVaultBridge implements VaultBridgeLike {
     tts_briefing: 'gemini-live-1',
   };
 
-  constructor(opts: { catalogUrl?: string } = {}) {
+  constructor(opts: { catalogUrl?: string; walletCapUsd?: number } = {}) {
     this.catalogUrl = opts.catalogUrl || DEFAULT_KOSH_CATALOG_URL;
+    if (opts.walletCapUsd && opts.walletCapUsd > 0) {
+      this.walletCapUsd = opts.walletCapUsd;
+    }
     this.selectedModelIds = new Set(FALLBACK_MODELS.map((m) => m.id));
     this.restoreRoutingPreferences();
   }
@@ -237,7 +271,7 @@ export class KoshVaultBridge implements VaultBridgeLike {
         }
       }
     } catch {
-      // ignore local storage restrictions
+      // ignore storage errors
     }
   }
 
@@ -254,23 +288,40 @@ export class KoshVaultBridge implements VaultBridgeLike {
     }
   }
 
+  public setWalletCap(capUsd: number): void {
+    if (capUsd > 0) this.walletCapUsd = capUsd;
+  }
+
   public async fetchKoshCatalog(forceRefresh = false): Promise<RegistryModelItem[]> {
     if (this.catalogSyncedAt && !forceRefresh) {
-      return [...this.catalogModels];
+      return this.catalogModels;
     }
-    try {
-      const resp = await fetch(`${this.catalogUrl}?t=${Date.now()}`, { cache: 'no-store' });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const raw = (await resp.json()) as {
-        schemaVersion?: string;
-        version?: string;
-        providers?: Array<{
-          id: string;
-          name: string;
-          baseUrl?: string;
-          protocol?: string;
-          families?: Array<{
-            capabilities?: string[];
+    if (this.catalogPromise && !forceRefresh) {
+      return this.catalogPromise;
+    }
+
+    this.catalogPromise = (async () => {
+      try {
+        const resp = await fetch(`${this.catalogUrl}?t=${Date.now()}`, { cache: 'no-store' });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const raw = (await resp.json()) as {
+          schemaVersion?: string;
+          version?: string;
+          providers?: Array<{
+            id: string;
+            name: string;
+            baseUrl?: string;
+            protocol?: string;
+            families?: Array<{
+              capabilities?: string[];
+              models?: Array<{
+                id: string;
+                name?: string;
+                tier?: string;
+                active?: boolean;
+                capabilities?: string[];
+              }>;
+            }>;
             models?: Array<{
               id: string;
               name?: string;
@@ -279,132 +330,129 @@ export class KoshVaultBridge implements VaultBridgeLike {
               capabilities?: string[];
             }>;
           }>;
-          models?: Array<{
+          labs?: Array<{
             id: string;
-            name?: string;
-            tier?: string;
-            active?: boolean;
-            capabilities?: string[];
+            name: string;
+            baseUrl?: string;
+            protocol?: string;
+            models?: Array<{
+              id: string;
+              label?: string;
+              tier?: string;
+              enabled?: boolean;
+              capabilities?: string[];
+            }>;
           }>;
-        }>;
-        labs?: Array<{
-          id: string;
-          name: string;
-          baseUrl?: string;
-          protocol?: string;
-          models?: Array<{
-            id: string;
-            label?: string;
-            tier?: string;
-            enabled?: boolean;
-            capabilities?: string[];
-          }>;
-        }>;
-      };
+        };
 
-      const normalized: RegistryModelItem[] = [];
-      const seen = new Set<string>();
+        const normalized: RegistryModelItem[] = [];
+        const seen = new Set<string>();
 
-      if (Array.isArray(raw.providers)) {
-        for (let i = 0; i < raw.providers.length; i++) {
-          const p = raw.providers[i];
-          const baseUrl = p.baseUrl || this.defaultBaseUrl(p.id);
-          const protocol = p.protocol || this.defaultProtocol(p.id);
-          if (Array.isArray(p.families)) {
-            for (let f = 0; f < p.families.length; f++) {
-              const fam = p.families[f];
-              const famModels = fam.models || [];
-              for (let m = 0; m < famModels.length; m++) {
-                const mod = famModels[m];
-                if (seen.has(mod.id)) continue;
+        // Always keep primary Live / Decision models at the top of the list
+        for (let i = 0; i < FALLBACK_MODELS.length; i++) {
+          const fb = FALLBACK_MODELS[i];
+          normalized.push(fb);
+          seen.add(fb.id);
+        }
+
+        if (Array.isArray(raw.providers)) {
+          for (let i = 0; i < raw.providers.length; i++) {
+            const p = raw.providers[i];
+            const normProv = canonicalizeProviderId(p.id);
+            const baseUrl = p.baseUrl || this.defaultBaseUrl(normProv);
+            const protocol = p.protocol || this.defaultProtocol(normProv);
+            if (Array.isArray(p.families)) {
+              for (let f = 0; f < p.families.length; f++) {
+                const fam = p.families[f];
+                const famModels = fam.models || [];
+                for (let m = 0; m < famModels.length; m++) {
+                  const mod = famModels[m];
+                  if (!mod?.id || seen.has(mod.id)) continue;
+                  seen.add(mod.id);
+                  normalized.push({
+                    id: mod.id,
+                    label: mod.name || mod.id,
+                    providerId: normProv,
+                    providerName: p.name,
+                    protocol,
+                    baseUrl,
+                    tier: mod.tier || 'standard',
+                    capabilities: mod.capabilities || fam.capabilities || ['chat'],
+                    enabled: mod.active !== false,
+                  });
+                }
+              }
+            }
+            if (Array.isArray(p.models)) {
+              for (let m = 0; m < p.models.length; m++) {
+                const mod = p.models[m];
+                if (!mod?.id || seen.has(mod.id)) continue;
                 seen.add(mod.id);
                 normalized.push({
                   id: mod.id,
                   label: mod.name || mod.id,
-                  providerId: p.id,
+                  providerId: normProv,
                   providerName: p.name,
                   protocol,
                   baseUrl,
                   tier: mod.tier || 'standard',
-                  capabilities: mod.capabilities || fam.capabilities || ['chat'],
+                  capabilities: mod.capabilities || ['chat'],
                   enabled: mod.active !== false,
                 });
               }
             }
           }
-          if (Array.isArray(p.models)) {
-            for (let m = 0; m < p.models.length; m++) {
-              const mod = p.models[m];
-              if (seen.has(mod.id)) continue;
+        } else if (Array.isArray(raw.labs)) {
+          for (let i = 0; i < raw.labs.length; i++) {
+            const lab = raw.labs[i];
+            const normProv = canonicalizeProviderId(lab.id);
+            const models = lab.models || [];
+            for (let m = 0; m < models.length; m++) {
+              const mod = models[m];
+              if (!mod?.id || seen.has(mod.id)) continue;
               seen.add(mod.id);
               normalized.push({
                 id: mod.id,
-                label: mod.name || mod.id,
-                providerId: p.id,
-                providerName: p.name,
-                protocol,
-                baseUrl,
+                label: mod.label || mod.id,
+                providerId: normProv,
+                providerName: lab.name,
+                protocol: lab.protocol || this.defaultProtocol(normProv),
+                baseUrl: lab.baseUrl || this.defaultBaseUrl(normProv),
                 tier: mod.tier || 'standard',
                 capabilities: mod.capabilities || ['chat'],
-                enabled: mod.active !== false,
+                enabled: mod.enabled !== false,
               });
             }
           }
         }
-      } else if (Array.isArray(raw.labs)) {
-        for (let i = 0; i < raw.labs.length; i++) {
-          const lab = raw.labs[i];
-          const models = lab.models || [];
-          for (let m = 0; m < models.length; m++) {
-            const mod = models[m];
-            if (seen.has(mod.id)) continue;
-            seen.add(mod.id);
-            normalized.push({
-              id: mod.id,
-              label: mod.label || mod.id,
-              providerId: lab.id,
-              providerName: lab.name,
-              protocol: lab.protocol || this.defaultProtocol(lab.id),
-              baseUrl: lab.baseUrl || this.defaultBaseUrl(lab.id),
-              tier: mod.tier || 'standard',
-              capabilities: mod.capabilities || ['chat'],
-              enabled: mod.enabled !== false,
-            });
-          }
-        }
-      }
 
-      for (let i = 0; i < FALLBACK_MODELS.length; i++) {
-        const fb = FALLBACK_MODELS[i];
-        if (!seen.has(fb.id)) {
-          normalized.push(fb);
-          seen.add(fb.id);
-        }
+        this.catalogModels = normalized;
+        this.catalogVersion = raw.schemaVersion || raw.version || '2.0.0-live';
+        this.catalogSyncedAt = new Date().toISOString();
+      } catch {
+        this.catalogSyncedAt = new Date().toISOString();
+      } finally {
+        this.catalogPromise = null;
       }
+      return this.catalogModels;
+    })();
 
-      this.catalogModels = normalized;
-      this.catalogVersion = raw.schemaVersion || raw.version || '2.0.0-live';
-      this.catalogSyncedAt = new Date().toISOString();
-    } catch {
-      // Offline fallback remains active
-    }
-    return [...this.catalogModels];
+    return this.catalogPromise;
   }
 
   private defaultBaseUrl(providerId: string): string {
-    const low = providerId.toLowerCase();
-    if (low === 'google' || low === 'gemini') return 'https://generativelanguage.googleapis.com/v1beta';
+    const low = canonicalizeProviderId(providerId);
+    if (low === 'google') return 'https://generativelanguage.googleapis.com/v1beta';
     if (low === 'openrouter') return 'https://openrouter.ai/api/v1';
     if (low === 'anthropic') return 'https://api.anthropic.com/v1';
     if (low === 'sarvam') return 'https://api.sarvam.ai';
     if (low === 'groq') return 'https://api.groq.com/openai/v1';
-    if (low === 'mistral') return 'https://api.mistral.ai/v1';
     return 'https://api.openai.com/v1';
   }
 
   private defaultProtocol(providerId: string): string {
-    const low = providerId.toLowerCase();
-    if (low === 'google' || low === 'gemini') return 'google-gemini';
+    const low = canonicalizeProviderId(providerId);
+    if (low === 'google') return 'google-gemini';
     if (low === 'anthropic') return 'anthropic';
     if (low === 'sarvam') return 'sarvam';
     return 'openai-compatible';
@@ -418,7 +466,9 @@ export class KoshVaultBridge implements VaultBridgeLike {
       walletCapUsd?: number;
     } = {}
   ): void {
-    this.unlocked = true;
+    if (opts.walletCapUsd !== undefined && opts.walletCapUsd > 0) {
+      this.walletCapUsd = opts.walletCapUsd;
+    }
     if (opts.googleApiKey !== undefined) {
       this.setProviderKey('google', opts.googleApiKey);
     }
@@ -431,24 +481,37 @@ export class KoshVaultBridge implements VaultBridgeLike {
         this.setProviderKey(entries[i][0], entries[i][1]);
       }
     }
-    if (opts.walletCapUsd !== undefined && opts.walletCapUsd > 0) {
-      this.walletCapUsd = opts.walletCapUsd;
+    if (this.keys.size > 0) {
+      this.unlocked = true;
+      if (this.vaultSource === 'locked') {
+        this.vaultSource = 'ephemeral';
+        this.activeVaultName = 'Session Key Vault';
+      }
     }
   }
 
   public setProviderKey(providerId: string, apiKey: string): void {
-    this.unlocked = true;
-    const norm = providerId.toLowerCase() === 'gemini' ? 'google' : providerId.toLowerCase();
-    const cleaned = apiKey.trim();
+    const norm = canonicalizeProviderId(providerId);
+    const cleaned = (apiKey || '').trim();
     if (cleaned) {
       this.keys.set(norm, cleaned);
+      this.unlocked = true;
+      if (this.vaultSource === 'locked') {
+        this.vaultSource = 'ephemeral';
+        this.activeVaultName = 'Session Key Vault';
+      }
     } else {
       this.keys.delete(norm);
+      if (this.keys.size === 0 && this.vaultSource === 'ephemeral') {
+        this.unlocked = false;
+        this.vaultSource = 'locked';
+        this.activeVaultName = 'Vault Locked';
+      }
     }
   }
 
   public isModelRunnable(model: RegistryModelItem): boolean {
-    if (!this.unlocked) return false;
+    if (!this.unlocked || this.keys.size === 0) return false;
     const direct = this.getProviderKey(model.providerId);
     if (direct) return true;
     if (this.getProviderKey('openrouter') && model.protocol !== 'sarvam') return true;
@@ -467,18 +530,18 @@ export class KoshVaultBridge implements VaultBridgeLike {
   public async saveEncryptedVaultEnvelope(
     passphrase: string,
     ownerEmail = 'architect@workspace'
-  ): Promise<EncryptedVaultEnvelope> {
+  ): Promise<{ format: 'yantra-vault'; version: '2.0'; salt: string; iv: string; ciphertext: string; createdAt: string }> {
     const cleanPass = passphrase.trim();
     if (cleanPass.length < 4) {
       throw new Error('Vault passphrase must be at least 4 characters.');
     }
-    const labKeys: DecryptedVaultPayload['labKeys'] = {};
+    const labKeys: Record<string, { labId: string; apiKey: string; updatedAt: string }> = {};
     const now = new Date().toISOString();
     this.keys.forEach((apiKey, labId) => {
       labKeys[labId] = { labId, apiKey, updatedAt: now };
     });
 
-    const payload: DecryptedVaultPayload = {
+    const payload = {
       version: '2.0',
       ownerEmail,
       updatedAt: now,
@@ -496,9 +559,9 @@ export class KoshVaultBridge implements VaultBridgeLike {
     new Uint8Array(plainBuf).set(encoded);
 
     const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv.buffer }, key, plainBuf);
-    const envelope: EncryptedVaultEnvelope = {
-      format: 'yantra-vault',
-      version: '2.0',
+    const envelope = {
+      format: 'yantra-vault' as const,
+      version: '2.0' as const,
       salt: bytesToB64(salt),
       iv: bytesToB64(iv),
       ciphertext: bytesToB64(new Uint8Array(ciphertext)),
@@ -508,8 +571,9 @@ export class KoshVaultBridge implements VaultBridgeLike {
     if (typeof window !== 'undefined') {
       try {
         window.localStorage.setItem(LOCAL_ENCRYPTED_VAULT_KEY, JSON.stringify(envelope));
+        this.unlocked = true;
         this.vaultSource = 'local_encrypted';
-        this.activeVaultName = 'Local Encrypted Vault (.yantra-vault)';
+        this.activeVaultName = 'Local Encrypted Vault';
       } catch {
         // ignore storage quota errors
       }
@@ -520,66 +584,157 @@ export class KoshVaultBridge implements VaultBridgeLike {
   public async unlockFromEncryptedEnvelope(
     envelopeJsonOrObj: string | EncryptedVaultEnvelope,
     passphrase: string,
-    sourceLabel = 'Encrypted Vault'
+    sourceLabel = 'Cloud Key Vault'
   ): Promise<string[]> {
-    const env =
+    const rawEnv =
       typeof envelopeJsonOrObj === 'string'
         ? (JSON.parse(envelopeJsonOrObj) as EncryptedVaultEnvelope)
         : envelopeJsonOrObj;
 
-    const key = await deriveVaultKey(passphrase.trim(), b64ToBuffer(env.salt));
+    const saltStr = rawEnv.salt || rawEnv.envelope?.salt || '';
+    const ivStr = rawEnv.iv || rawEnv.envelope?.iv || '';
+    const ctStr = rawEnv.ciphertext || rawEnv.envelope?.ciphertext || '';
+    if (!saltStr || !ivStr || !ctStr) {
+      throw new Error('Selected file is not a valid .yantra-vault encrypted envelope.');
+    }
+
+    const key = await deriveVaultKey(passphrase.trim(), b64ToBuffer(saltStr));
     let decryptedBuf: ArrayBuffer;
     try {
       decryptedBuf = await crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: b64ToBuffer(env.iv) },
+        { name: 'AES-GCM', iv: b64ToBuffer(ivStr) },
         key,
-        b64ToBuffer(env.ciphertext)
+        b64ToBuffer(ctStr)
       );
     } catch {
-      throw new Error('Incorrect Key Vault passphrase or corrupted vault file.');
+      throw new Error('Incorrect Key Vault passphrase.');
     }
 
-    const decoded = JSON.parse(new TextDecoder().decode(decryptedBuf)) as DecryptedVaultPayload;
-    const loadedLabs: string[] = [];
-    const entries = Object.entries(decoded.labKeys || {});
-    for (let i = 0; i < entries.length; i++) {
-      const [labId, item] = entries[i];
-      if (item && item.apiKey) {
-        const norm = labId.toLowerCase() === 'gemini' ? 'google' : labId.toLowerCase();
-        this.keys.set(norm, item.apiKey.trim());
-        loadedLabs.push(norm);
+    const decoded = JSON.parse(new TextDecoder().decode(decryptedBuf)) as RawDecryptedVaultPayload;
+    this.keys.clear();
+    const loadedSet = new Set<string>();
+
+    const ingestRecord = (rawProvider: string, entry: unknown) => {
+      if (!entry) return;
+      let secret = '';
+      if (typeof entry === 'string') {
+        secret = entry.trim();
+      } else if (typeof entry === 'object') {
+        const obj = entry as { apiKey?: string; key?: string; token?: string };
+        secret = (obj.apiKey || obj.key || obj.token || '').trim();
+      }
+      if (secret) {
+        const norm = canonicalizeProviderId(rawProvider);
+        this.keys.set(norm, secret);
+        loadedSet.add(norm);
+      }
+    };
+
+    if (decoded.labKeys && typeof decoded.labKeys === 'object') {
+      const entries = Object.entries(decoded.labKeys);
+      for (let i = 0; i < entries.length; i++) {
+        ingestRecord(entries[i][0], entries[i][1]);
       }
     }
+    if (decoded.keys && typeof decoded.keys === 'object') {
+      const entries = Object.entries(decoded.keys);
+      for (let i = 0; i < entries.length; i++) {
+        ingestRecord(entries[i][0], entries[i][1]);
+      }
+    }
+    if (decoded.standaloneModelKeys && typeof decoded.standaloneModelKeys === 'object') {
+      const entries = Object.entries(decoded.standaloneModelKeys);
+      for (let i = 0; i < entries.length; i++) {
+        const [modelId, spec] = entries[i];
+        if (spec?.apiKey) {
+          const guessed =
+            spec.protocol === 'google-gemini' || modelId.indexOf('gemini') >= 0
+              ? 'google'
+              : modelId.indexOf('/') >= 0
+                ? 'openrouter'
+                : modelId;
+          ingestRecord(guessed, spec.apiKey);
+        }
+      }
+    }
+
+    // Auto- detect provider by key prefix if a custom key slot was used
+    this.keys.forEach((val, keyId) => {
+      if (keyId === 'custom') {
+        if (val.indexOf('AIza') === 0 && !this.keys.has('google')) {
+          this.keys.set('google', val);
+          loadedSet.add('google');
+        } else if (val.indexOf('sk-or-') === 0 && !this.keys.has('openrouter')) {
+          this.keys.set('openrouter', val);
+          loadedSet.add('openrouter');
+        }
+      }
+    });
+
     this.unlocked = true;
     this.activeVaultName = sourceLabel;
-    return loadedLabs;
+    return Array.from(loadedSet);
   }
 
   public async unlockLocalEncryptedVault(passphrase: string): Promise<string[]> {
     if (typeof window === 'undefined') throw new Error('Browser storage unavailable.');
     const raw = window.localStorage.getItem(LOCAL_ENCRYPTED_VAULT_KEY);
     if (!raw) throw new Error('No local encrypted vault saved on this device yet.');
-    const labs = await this.unlockFromEncryptedEnvelope(
-      raw,
-      passphrase,
-      'Local Encrypted Vault (.yantra-vault)'
-    );
+    const labs = await this.unlockFromEncryptedEnvelope(raw, passphrase, 'Local Encrypted Vault');
     this.vaultSource = 'local_encrypted';
     return labs;
   }
 
+  public getCachedDriveVaults(): DiscoveredDriveVault[] {
+    return [...this.cachedDriveVaults];
+  }
+
   public async discoverDriveVaults(accessToken: string): Promise<DiscoveredDriveVault[]> {
     if (!accessToken || accessToken === 'sandbox-local-token') return [];
+
+    // 1. Check designated YantraVault folder first (matching Yantra SDK VaultManager)
+    let designatedFolderId = '';
+    try {
+      const fq = encodeURIComponent(
+        "mimeType = 'application/vnd.google-apps.folder' and name = 'YantraVault' and trashed = false"
+      );
+      const fResp = await fetch(
+        `https://www.googleapis.com/drive/v3/files?q=${fq}&fields=files(id,name)`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+      if (fResp.ok) {
+        const fBody = (await fResp.json()) as { files?: Array<{ id: string }> };
+        designatedFolderId = fBody.files?.[0]?.id || '';
+      }
+    } catch {
+      // continue to global scan
+    }
+
     const q = encodeURIComponent("name contains '.yantra-vault' and trashed = false");
     const resp = await fetch(
-      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime desc`,
+      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,modifiedTime,parents)&orderBy=modifiedTime desc`,
       { headers: { Authorization: `Bearer ${accessToken}` } }
     );
     if (!resp.ok) {
       throw new Error(`Google Drive vault scan failed (${resp.status}).`);
     }
-    const body = (await resp.json()) as { files?: DiscoveredDriveVault[] };
-    return body.files || [];
+    const body = (await resp.json()) as {
+      files?: Array<{ id: string; name: string; modifiedTime?: string; parents?: string[] }>;
+    };
+    const rawFiles = body.files || [];
+    const sorted: DiscoveredDriveVault[] = rawFiles
+      .map((f) => ({
+        id: f.id,
+        name: f.name,
+        modifiedTime: f.modifiedTime,
+        inDesignatedFolder: Boolean(
+          designatedFolderId && Array.isArray(f.parents) && f.parents.indexOf(designatedFolderId) >= 0
+        ),
+      }))
+      .sort((a, b) => Number(Boolean(b.inDesignatedFolder)) - Number(Boolean(a.inDesignatedFolder)));
+
+    this.cachedDriveVaults = sorted;
+    return sorted;
   }
 
   public async unlockDriveVaultFile(
@@ -596,7 +751,7 @@ export class KoshVaultBridge implements VaultBridgeLike {
       throw new Error(`Unable to download vault file from Google Drive (${resp.status}).`);
     }
     const text = await resp.text();
-    const labs = await this.unlockFromEncryptedEnvelope(text, passphrase, `Drive: ${fileName}`);
+    const labs = await this.unlockFromEncryptedEnvelope(text, passphrase, fileName);
     this.vaultSource = 'google_drive';
     this.activeDriveVaultFileId = fileId;
     return labs;
@@ -675,13 +830,16 @@ export class KoshVaultBridge implements VaultBridgeLike {
     }
     const saved = (await saveResp.json()) as { id: string };
     this.activeDriveVaultFileId = saved.id;
+    this.unlocked = true;
     this.vaultSource = 'google_drive';
-    this.activeVaultName = `Drive: ${fileName}`;
+    this.activeVaultName = fileName;
     return saved.id;
   }
 
   public lockAndWipe(): void {
     this.unlocked = false;
+    this.vaultSource = 'locked';
+    this.activeVaultName = 'Vault Locked';
     this.keys.clear();
   }
 
@@ -691,8 +849,7 @@ export class KoshVaultBridge implements VaultBridgeLike {
 
   public getProviderKey(providerId: string): string {
     if (!this.unlocked) return '';
-    const norm = providerId.toLowerCase() === 'gemini' ? 'google' : providerId.toLowerCase();
-    return this.keys.get(norm) || '';
+    return this.keys.get(canonicalizeProviderId(providerId)) || '';
   }
 
   public getConfiguredProviders(): string[] {
@@ -700,8 +857,11 @@ export class KoshVaultBridge implements VaultBridgeLike {
   }
 
   public toggleModelSelected(modelId: string, selected: boolean): void {
-    if (selected) this.selectedModelIds.add(modelId);
-    else this.selectedModelIds.delete(modelId);
+    if (selected) {
+      this.selectedModelIds.add(modelId);
+    } else if (this.selectedModelIds.size > 1) {
+      this.selectedModelIds.delete(modelId);
+    }
     this.persistRoutingPreferences();
   }
 
@@ -745,6 +905,7 @@ export class KoshVaultBridge implements VaultBridgeLike {
       note: input.note,
     };
     this.ledger.unshift(entry);
+    if (this.ledger.length > 50) this.ledger.length = 50;
     return entry;
   }
 
@@ -753,53 +914,61 @@ export class KoshVaultBridge implements VaultBridgeLike {
     userPrompt: string;
     appId?: string;
   }): Promise<string | null> {
-    if (!this.unlocked) return null;
-    const modelId = this.processMap.deep_synthesis;
+    if (!this.unlocked || this.keys.size === 0) return null;
+    const requestedId = this.processMap.deep_synthesis;
+    const resolvedId =
+      requestedId === 'gemini-2.5-flash' ? 'gemini-3.5-flash-lite' : requestedId;
     const modelSpec =
-      this.catalogModels.find((m) => m.id === modelId) ||
+      this.catalogModels.find((m) => m.id === resolvedId) ||
       FALLBACK_MODELS.find((m) => m.id === 'gemini-2.5-pro')!;
-    const key =
-      this.getProviderKey(modelSpec.providerId) ||
-      (this.getProviderKey('openrouter') ? this.getProviderKey('openrouter') : '');
+    const directKey = this.getProviderKey(modelSpec.providerId);
+    const orKey = this.getProviderKey('openrouter');
+    const key = directKey || orKey;
     if (!key) return null;
 
-    const useOpenRouter =
-      !this.getProviderKey(modelSpec.providerId) && Boolean(this.getProviderKey('openrouter'));
+    const useOpenRouter = !directKey && Boolean(orKey);
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
     try {
       if (!useOpenRouter && modelSpec.protocol === 'google-gemini') {
-        const url = `${modelSpec.baseUrl}/models/${encodeURIComponent(modelSpec.id)}:generateContent?key=${encodeURIComponent(key)}`;
-        const resp = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: params.systemPrompt }] },
-            contents: [{ role: 'user', parts: [{ text: params.userPrompt }] }],
-            generationConfig: { temperature: 0.35, maxOutputTokens: 420 },
-          }),
-        });
-        if (!resp.ok) return null;
-        const data = (await resp.json()) as {
-          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-        };
-        const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
-        if (!text) return null;
-        const dt = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
-        const inTok = Math.ceil((params.systemPrompt.length + params.userPrompt.length) / 4);
-        const outTok = Math.ceil(text.length / 4);
-        this.recordWalletLedgerEntry({
-          appId: params.appId || 'app-shell',
-          capability: 'deep_synthesis',
-          providerId: 'google',
-          modelId: modelSpec.id,
-          actualCostUsd: Number(((inTok * 1.25 + outTok * 5.0) / 1_000_000).toFixed(6)),
-          inputTokens: inTok,
-          outputTokens: outTok,
-          durationMs: dt,
-          note: 'Live Kosh synthesis',
-        });
-        return text;
+        const candidateModels = [modelSpec.id, 'gemini-2.5-pro', 'gemini-3.5-flash-lite'];
+        for (let c = 0; c < candidateModels.length; c++) {
+          const cid = candidateModels[c];
+          const url = `${modelSpec.baseUrl}/models/${encodeURIComponent(cid)}:generateContent?key=${encodeURIComponent(key)}`;
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: params.systemPrompt }] },
+              contents: [{ role: 'user', parts: [{ text: params.userPrompt }] }],
+              generationConfig: { temperature: 0.35, maxOutputTokens: 420 },
+            }),
+          });
+          if (!resp.ok) continue;
+          const data = (await resp.json()) as {
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+          };
+          const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
+          if (!text) continue;
+          const dt = Math.round(
+            (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0
+          );
+          const inTok = Math.ceil((params.systemPrompt.length + params.userPrompt.length) / 4);
+          const outTok = Math.ceil(text.length / 4);
+          this.recordWalletLedgerEntry({
+            appId: params.appId || 'anchor',
+            capability: 'deep_synthesis',
+            providerId: 'google',
+            modelId: cid,
+            actualCostUsd: Number(((inTok * 1.25 + outTok * 5.0) / 1_000_000).toFixed(6)),
+            inputTokens: inTok,
+            outputTokens: outTok,
+            durationMs: dt,
+            note: 'Live Kosh synthesis',
+          });
+          return text;
+        }
+        return null;
       }
 
       const baseUrl = useOpenRouter ? 'https://openrouter.ai/api/v1' : modelSpec.baseUrl;
@@ -829,11 +998,13 @@ export class KoshVaultBridge implements VaultBridgeLike {
       };
       const text = data.choices?.[0]?.message?.content?.trim() || '';
       if (!text) return null;
-      const dt = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+      const dt = Math.round(
+        (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0
+      );
       const inTok = Math.ceil((params.systemPrompt.length + params.userPrompt.length) / 4);
       const outTok = Math.ceil(text.length / 4);
       this.recordWalletLedgerEntry({
-        appId: params.appId || 'app-shell',
+        appId: params.appId || 'anchor',
         capability: 'deep_synthesis',
         providerId: useOpenRouter ? 'openrouter' : modelSpec.providerId,
         modelId: targetModel,
@@ -851,6 +1022,7 @@ export class KoshVaultBridge implements VaultBridgeLike {
 
   public getSnapshot(): {
     unlocked: boolean;
+    isKeyed: boolean;
     vaultSource: string;
     activeVaultName: string;
     configuredProviders: string[];
@@ -865,11 +1037,13 @@ export class KoshVaultBridge implements VaultBridgeLike {
     processMap: Record<ProcessSlotId, string>;
     ledger: LedgerRecord[];
   } {
+    const providers = this.getConfiguredProviders();
     return {
       unlocked: this.unlocked,
+      isKeyed: this.unlocked && providers.length > 0,
       vaultSource: this.vaultSource,
       activeVaultName: this.activeVaultName,
-      configuredProviders: this.getConfiguredProviders(),
+      configuredProviders: providers,
       hasGoogleKey: this.keys.has('google'),
       hasLocalEncryptedVault: this.hasLocalEncryptedVault(),
       walletCapUsd: this.walletCapUsd,
