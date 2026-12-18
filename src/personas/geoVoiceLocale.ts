@@ -1,6 +1,5 @@
 import {
   createCustomAgentPersona,
-  INDIC_PERSONA_PRESETS,
   type AgentPersonaConfig,
 } from './agentPersonas.js';
 
@@ -16,26 +15,27 @@ export type VoiceEngineChoice = 'gemini_live' | 'sarvam_bulbul';
 export interface DealAdvisorProfileConfig {
   presetId: string;
   customName: string;
+  customNamePinned?: boolean;
   gender: 'male' | 'female';
   voiceId: string;
   countryCode: GeoCountryCode;
   countryAutoFromCity: boolean;
   languageMode: LanguageRegisterMode;
+  multilingualRoomAutoDetect: boolean;
   voiceEngine: VoiceEngineChoice;
   sarvamSpeaker: string;
 }
 
-export interface RegionalPersonaSuggestion {
-  id: string;
-  name: string;
-  gender: 'male' | 'female';
-  voiceId: string;
+export interface RegionalPersonaDefinition extends AgentPersonaConfig {
+  countryCode: GeoCountryCode;
   title: string;
+  defaultSarvamSpeaker?: string;
 }
 
 export interface GeoLocaleProfile {
   code: GeoCountryCode;
   label: string;
+  shortLabel: string;
   shortTag: string;
   defaultCurrency: 'INR' | 'USD' | 'EUR';
   englishBcp47: string;
@@ -45,7 +45,7 @@ export interface GeoLocaleProfile {
   supportsSarvamBulbul: boolean;
   defaultMaleVoice: string;
   defaultFemaleVoice: string;
-  regionalPersonas: RegionalPersonaSuggestion[];
+  regionalPersonas: RegionalPersonaDefinition[];
   pronunciationLexicon: string[];
   dictionGuidance: string;
   hinglishGuidance?: string;
@@ -65,10 +65,245 @@ export const SARVAM_BULBUL_SPEAKERS: Array<{
   { id: 'manisha', label: 'Manisha (Crisp Narrator Female)', gender: 'female' },
 ];
 
+export const GLOBAL_PERSONA_REGISTRY: RegionalPersonaDefinition[] = [
+  // INDIA (IN) — All wired to en-IN prosody, grounded executive voices & Sarvam speakers
+  {
+    id: 'vidur',
+    countryCode: 'IN',
+    name: 'Vidur',
+    gender: 'male',
+    voiceId: 'Orus',
+    defaultSarvamSpeaker: 'ratan',
+    roleStyle: 'co_architect',
+    title: 'Candid Strategic Co-Architect',
+    inspiration: 'Vidura — candid royal counselor',
+    toneSummary: 'Calm, candid Indian C-suite strategist unafraid to surface thermal, seismic, or commercial blind spots.',
+  },
+  {
+    id: 'gargi',
+    countryCode: 'IN',
+    name: 'Gargi',
+    gender: 'female',
+    voiceId: 'Kore',
+    defaultSarvamSpeaker: 'anushka',
+    roleStyle: 'co_architect',
+    title: 'Boardroom Challenger & Reviewer',
+    inspiration: 'Gargi Vachaknavi — scholar of incisive debate',
+    toneSummary: 'Sharp, poised Indian boardroom challenger who asks the exact question a ministry or enterprise committee will ask.',
+  },
+  {
+    id: 'vishwa',
+    countryCode: 'IN',
+    name: 'Vishwa',
+    gender: 'male',
+    voiceId: 'Charon',
+    defaultSarvamSpeaker: 'manan',
+    roleStyle: 'co_architect',
+    title: 'Systems, DLC & MDC Master Builder',
+    inspiration: 'Vishwakarma — master systems architect',
+    toneSummary: 'Crisp, engineering-first architect authoritative on DLC racks, RoCE/InfiniBand fabrics, and modular data center envelopes.',
+  },
+  {
+    id: 'maitreyi',
+    countryCode: 'IN',
+    name: 'Maitreyi',
+    gender: 'female',
+    voiceId: 'Aoede',
+    defaultSarvamSpeaker: 'vidya',
+    roleStyle: 'co_architect',
+    title: 'Economic Value & Policy Advisor',
+    inspiration: 'Maitreyi — philosopher of clarity and essence',
+    toneSummary: 'Warm, analytical Indian advisor connecting sovereign compute investments to enduring economic and citizen outcomes.',
+  },
+  {
+    id: 'arjun',
+    countryCode: 'IN',
+    name: 'Arjun',
+    gender: 'male',
+    voiceId: 'Fenrir',
+    defaultSarvamSpeaker: 'abhilash',
+    roleStyle: 'co_architect',
+    title: 'AI Factory & MaaS Execution Lead',
+    inspiration: 'Decisive enterprise execution partner',
+    toneSummary: 'Focused, numbers-driven execution architect specializing in GPU throughput, SLA latency, and AI factory unit economics.',
+  },
+  {
+    id: 'meera',
+    countryCode: 'IN',
+    name: 'Meera',
+    gender: 'female',
+    voiceId: 'Leda',
+    defaultSarvamSpeaker: 'manisha',
+    roleStyle: 'narrator',
+    title: 'Infrastructure Economist & Narrator',
+    inspiration: 'Articulate deal-desk economist',
+    toneSummary: 'Measured, crystal-clear executive narrator for solution walkthroughs, working-capital discipline, and board briefings.',
+  },
+
+  // FRANCE (FR)
+  {
+    id: 'camille',
+    countryCode: 'FR',
+    name: 'Camille',
+    gender: 'female',
+    voiceId: 'Aoede',
+    roleStyle: 'co_architect',
+    title: 'Architecte IA Souveraine',
+    inspiration: 'French sovereign AI & HPC principal architect',
+    toneSummary: 'Composed, rigorous French executive architect well-versed in European AI sovereignty, DLC thermal design, and Eurocode norms.',
+  },
+  {
+    id: 'marc',
+    countryCode: 'FR',
+    name: 'Marc',
+    gender: 'male',
+    voiceId: 'Charon',
+    roleStyle: 'co_architect',
+    title: 'Directeur Infrastructure & Datacenter',
+    inspiration: 'European supercomputing systems director',
+    toneSummary: 'Direct, pragmatic systems engineering advisor focused on high-density liquid cooling, PUE optimization, and acoustic limits.',
+  },
+  {
+    id: 'claire_fr',
+    countryCode: 'FR',
+    name: 'Claire',
+    gender: 'female',
+    voiceId: 'Leda',
+    roleStyle: 'narrator',
+    title: 'Conseillère Stratégique Comex',
+    inspiration: 'Executive board advisor in Paris',
+    toneSummary: 'Polished European strategic advisor connecting AI factory CapEx to unit token economics and enterprise governance.',
+  },
+  {
+    id: 'julien',
+    countryCode: 'FR',
+    name: 'Julien',
+    gender: 'male',
+    voiceId: 'Orus',
+    roleStyle: 'co_architect',
+    title: 'Spécialiste Réseaux & Runtime IA',
+    inspiration: 'Low-latency AI fabric specialist',
+    toneSummary: 'Analytical fabric and inference optimization architect focused on InfiniBand/RoCEv2 topologies and FP8 serving throughput.',
+  },
+
+  // GERMANY & DACH (DE)
+  {
+    id: 'lukas',
+    countryCode: 'DE',
+    name: 'Lukas',
+    gender: 'male',
+    voiceId: 'Orus',
+    roleStyle: 'co_architect',
+    title: 'Principal HPC & Datacenter Architect',
+    inspiration: 'DACH industrial & supercomputing lead',
+    toneSummary: 'Precise, methodical DACH principal architect emphasizing EN 50600 resilience, heat-reuse readiness, and deterministic sizing.',
+  },
+  {
+    id: 'hannah',
+    countryCode: 'DE',
+    name: 'Hannah',
+    gender: 'female',
+    voiceId: 'Kore',
+    roleStyle: 'co_architect',
+    title: 'Sovereign Cloud & AI Strategist',
+    inspiration: 'Munich/Zurich enterprise AI advisor',
+    toneSummary: 'Structured, candid board advisor balancing data-sovereignty compliance, multi-tenant governance, and TCO.',
+  },
+  {
+    id: 'stefan',
+    countryCode: 'DE',
+    name: 'Stefan',
+    gender: 'male',
+    voiceId: 'Charon',
+    roleStyle: 'co_architect',
+    title: 'Modular MEP & Thermal Director',
+    inspiration: 'Alpine & Central European MEP specialist',
+    toneSummary: 'Detail-oriented facility engineer focused on adiabatic free-cooling hours, winter freeze protection, and N+1 power chains.',
+  },
+
+  // SPAIN & IBERIA (ES)
+  {
+    id: 'mateo',
+    countryCode: 'ES',
+    name: 'Mateo',
+    gender: 'male',
+    voiceId: 'Charon',
+    roleStyle: 'co_architect',
+    title: 'Arquitecto Principal de IA',
+    inspiration: 'Iberian AI infrastructure lead',
+    toneSummary: 'Warm, decisive Iberian systems architect balancing summer dry-bulb thermal rejection with rapid modular deployment.',
+  },
+  {
+    id: 'elena',
+    countryCode: 'ES',
+    name: 'Elena',
+    gender: 'female',
+    voiceId: 'Leda',
+    roleStyle: 'co_architect',
+    title: 'Directora de Estrategia Cloud & IA',
+    inspiration: 'Enterprise AI transformation advisor',
+    toneSummary: 'Clear, executive-ready strategist aligning sovereign RAG and commercial AI factory clusters to sustainable unit economics.',
+  },
+
+  // MEA & SINGAPORE (AE_SG)
+  {
+    id: 'tariq',
+    countryCode: 'AE_SG',
+    name: 'Tariq',
+    gender: 'male',
+    voiceId: 'Charon',
+    roleStyle: 'co_architect',
+    title: 'Sovereign AI Factory Director',
+    inspiration: 'Gulf & APAC hyperscale program director',
+    toneSummary: 'Authoritative high-scale infrastructure advisor experienced in high-ambient wet-bulb cooling and national AI factory rollouts.',
+  },
+  {
+    id: 'mei',
+    countryCode: 'AE_SG',
+    name: 'Mei',
+    gender: 'female',
+    voiceId: 'Kore',
+    roleStyle: 'co_architect',
+    title: 'Hyperscale Systems & Runtime Lead',
+    inspiration: 'Singapore low-PUE AI cluster architect',
+    toneSummary: 'Crisp, quantitative architect specializing in tropical DLC thermal efficiency, PUE ceilings, and high-throughput MaaS.',
+  },
+
+  // GLOBAL / NORTH AMERICA (GLOBAL)
+  {
+    id: 'alex',
+    countryCode: 'GLOBAL',
+    name: 'Alex',
+    gender: 'male',
+    voiceId: 'Orus',
+    roleStyle: 'co_architect',
+    title: 'Principal AI Infrastructure Advisor',
+    inspiration: 'Global hyperscale & enterprise co-architect',
+    toneSummary: 'Direct, analytical co-architect balancing time-to-power, GPU cluster utilization, and modular facility delivery.',
+  },
+  {
+    id: 'claire',
+    countryCode: 'GLOBAL',
+    name: 'Claire',
+    gender: 'female',
+    voiceId: 'Aoede',
+    roleStyle: 'co_architect',
+    title: 'Executive AI Systems Strategist',
+    inspiration: 'Global C-suite infrastructure partner',
+    toneSummary: 'Articulate strategic partner translating workload SLAs into defensible compute, fabric, and commercial baselines.',
+  },
+];
+
+function personasForCountry(code: GeoCountryCode): RegionalPersonaDefinition[] {
+  const list = GLOBAL_PERSONA_REGISTRY.filter((p) => p.countryCode === code);
+  return list.length > 0 ? list : GLOBAL_PERSONA_REGISTRY.filter((p) => p.countryCode === 'IN');
+}
+
 export const GEO_LOCALE_PROFILES: Record<GeoCountryCode, GeoLocaleProfile> = {
   IN: {
     code: 'IN',
     label: 'India (Indian English / Hinglish)',
+    shortLabel: 'India',
     shortTag: 'IN · en-IN',
     defaultCurrency: 'INR',
     englishBcp47: 'en-IN',
@@ -78,14 +313,7 @@ export const GEO_LOCALE_PROFILES: Record<GeoCountryCode, GeoLocaleProfile> = {
     supportsSarvamBulbul: true,
     defaultMaleVoice: 'Orus',
     defaultFemaleVoice: 'Kore',
-    regionalPersonas: [
-      { id: 'vidur', name: 'Vidur', gender: 'male', voiceId: 'Orus', title: 'Candid Strategic Co-Architect' },
-      { id: 'gargi', name: 'Gargi', gender: 'female', voiceId: 'Kore', title: 'Boardroom Challenger' },
-      { id: 'vishwa', name: 'Vishwa', gender: 'male', voiceId: 'Charon', title: 'Systems & MDC Builder' },
-      { id: 'maitreyi', name: 'Maitreyi', gender: 'female', voiceId: 'Aoede', title: 'Value & Policy Advisor' },
-      { id: 'arjun', name: 'Arjun', gender: 'male', voiceId: 'Orus', title: 'Enterprise AI Architect' },
-      { id: 'meera', name: 'Meera', gender: 'female', voiceId: 'Leda', title: 'Infrastructure Economist' },
-    ],
+    regionalPersonas: personasForCountry('IN'),
     pronunciationLexicon: [
       'Guwahati (goo-wah-hah-tee)',
       'Navi Mumbai (nuh-vee moom-bye)',
@@ -94,18 +322,19 @@ export const GEO_LOCALE_PROFILES: Record<GeoCountryCode, GeoLocaleProfile> = {
       'DoNER (Ministry of Development of North Eastern Region)',
       'PSU (Public Sector Undertaking)',
       'Crore (10 million INR) and Lakh (100 thousand INR)',
-      'Vidur (vi-door), Gargi (gaar-gee), Maitreyi (my-tray-ee)',
+      'Vidur (vi-door), Gargi (gaar-gee), Vishwa (vish-wuh), Maitreyi (my-tray-ee), Arjun (ur-joon), Meera (mee-raa)',
     ],
     dictionGuidance:
-      'Use natural, measured Indian C-suite English diction and cadence—polished, direct, and grounded, avoiding American idioms or exaggerated caricature. When INR financials are unlocked, speak large figures in crores and lakhs (for example, "one hundred thirty-four point eight crores") rather than millions.',
+      'Speak with authentic, measured Indian C-suite English pronunciation, cadence, and phrasing—composed, articulate, and grounded, avoiding American slang or exaggerated caricature. When INR financials are unlocked, quote large sums naturally in crores and lakhs rather than millions.',
     hinglishGuidance:
-      'Speak in natural Indian boardroom Hinglish (primarily crisp English technical/architectural phrasing blended organically with conversational Hindi connectors such as "dekhiye", "agar hum thermal load dekhein", "bilkul", "is option mein", using Roman/natural spoken cadence) and seamlessly understand user Hinglish or Hindi.',
+      'Speak in natural Indian boardroom Hinglish (crisp English technical and architectural phrasing blended organically with conversational Hindi connectors such as "dekhiye", "agar hum thermal envelope dekhein", "bilkul", "is option mein") and effortlessly understand Hindi or Hinglish.',
     nativeLanguageGuidance:
-      'Respond in clear, professional conversational Hindi (using standard English technical terms for GPU, kW, PUE, RoCEv2, DLC, and RDHX as spoken in Indian engineering reviews).',
+      'Respond in clear, professional conversational Hindi while retaining standard English technical terms (GPU, kW, PUE, RoCEv2, DLC, RDHX).',
   },
   FR: {
     code: 'FR',
     label: 'France (Français / European English)',
+    shortLabel: 'France',
     shortTag: 'FR · fr-FR',
     defaultCurrency: 'EUR',
     englishBcp47: 'en-GB',
@@ -115,12 +344,7 @@ export const GEO_LOCALE_PROFILES: Record<GeoCountryCode, GeoLocaleProfile> = {
     supportsSarvamBulbul: false,
     defaultMaleVoice: 'Charon',
     defaultFemaleVoice: 'Aoede',
-    regionalPersonas: [
-      { id: 'camille', name: 'Camille', gender: 'female', voiceId: 'Aoede', title: 'Architecte IA Souveraine' },
-      { id: 'marc', name: 'Marc', gender: 'male', voiceId: 'Charon', title: 'Directeur Infrastructure & HPC' },
-      { id: 'claire', name: 'Claire', gender: 'female', voiceId: 'Leda', title: 'Conseillère Stratégique' },
-      { id: 'vidur', name: 'Vidur', gender: 'male', voiceId: 'Orus', title: 'Global Co-Architect' },
-    ],
+    regionalPersonas: personasForCountry('FR'),
     pronunciationLexicon: [
       'Souveraineté numérique',
       'Refroidissement liquide direct (DLC)',
@@ -128,13 +352,14 @@ export const GEO_LOCALE_PROFILES: Record<GeoCountryCode, GeoLocaleProfile> = {
       'Eurocode 8 seismic norms',
     ],
     dictionGuidance:
-      'Adopt a composed European / French executive register. Reference Eurocode civil standards, metric kW/sqm units, and Euro millions (€M excl. TVA) when financials are unlocked.',
+      'Adopt a composed French / European executive register. Reference Eurocode standards, metric kW/sqm units, and Euro millions (€M excl. TVA) when financials are unlocked.',
     nativeLanguageGuidance:
-      'Répondez exclusivement en français professionnel clair et précis adapté à un comité de direction en France (en utilisant les termes techniques standards : GPU, PUE, refroidissement liquide direct, millions d’euros HT, TVA).',
+      'Répondez en français professionnel clair et précis adapté à un comité exécutif en France (en conservant les termes techniques standards : GPU, PUE, refroidissement liquide direct, millions d’euros HT, TVA).',
   },
   DE: {
     code: 'DE',
     label: 'Germany & DACH (Deutsch / European English)',
+    shortLabel: 'DACH',
     shortTag: 'DE · de-DE',
     defaultCurrency: 'EUR',
     englishBcp47: 'en-GB',
@@ -144,20 +369,17 @@ export const GEO_LOCALE_PROFILES: Record<GeoCountryCode, GeoLocaleProfile> = {
     supportsSarvamBulbul: false,
     defaultMaleVoice: 'Orus',
     defaultFemaleVoice: 'Kore',
-    regionalPersonas: [
-      { id: 'lukas', name: 'Lukas', gender: 'male', voiceId: 'Orus', title: 'Principal HPC & Datacenter Architect' },
-      { id: 'hannah', name: 'Hannah', gender: 'female', voiceId: 'Kore', title: 'Sovereign Cloud Strategist' },
-      { id: 'vidur', name: 'Vidur', gender: 'male', voiceId: 'Orus', title: 'Global Co-Architect' },
-    ],
+    regionalPersonas: personasForCountry('DE'),
     pronunciationLexicon: ['EN 50600 Datacenter Class', 'Direkte Flüssigkeitskühlung', 'Euro Millionen zzgl. MwSt.'],
     dictionGuidance:
-      'Use precise DACH engineering and executive diction, citing metric thermal loads, EN 50600 / Eurocode norms, and Euro millions (€M) when commercials are unlocked.',
+      'Use precise DACH engineering and executive diction, citing metric thermal loads, EN 50600 / SIA / Eurocode norms, and Euro millions (€M) when commercials are unlocked.',
     nativeLanguageGuidance:
       'Antworten Sie auf präzises, geschäftsmäßiges Deutsch für technische Vorstands- und Architekturgespräche (GPU-Cluster, PUE, Flüssigkeitskühlung, Millionen Euro netto).',
   },
   ES: {
     code: 'ES',
     label: 'Spain & Iberia (Español / European English)',
+    shortLabel: 'Iberia',
     shortTag: 'ES · es-ES',
     defaultCurrency: 'EUR',
     englishBcp47: 'en-GB',
@@ -167,11 +389,7 @@ export const GEO_LOCALE_PROFILES: Record<GeoCountryCode, GeoLocaleProfile> = {
     supportsSarvamBulbul: false,
     defaultMaleVoice: 'Charon',
     defaultFemaleVoice: 'Leda',
-    regionalPersonas: [
-      { id: 'mateo', name: 'Mateo', gender: 'male', voiceId: 'Charon', title: 'Arquitecto Principal de IA' },
-      { id: 'elena', name: 'Elena', gender: 'female', voiceId: 'Leda', title: 'Directora de Infraestructura' },
-      { id: 'vidur', name: 'Vidur', gender: 'male', voiceId: 'Orus', title: 'Global Co-Architect' },
-    ],
+    regionalPersonas: personasForCountry('ES'),
     pronunciationLexicon: ['Refrigeración líquida directa', 'Millones de euros más IVA'],
     dictionGuidance:
       'Use crisp European executive diction tailored to Iberian enterprise & public deployments, quoting Euro millions (€M) when unlocked.',
@@ -180,7 +398,8 @@ export const GEO_LOCALE_PROFILES: Record<GeoCountryCode, GeoLocaleProfile> = {
   },
   AE_SG: {
     code: 'AE_SG',
-    label: 'MEA & Singapore Hub (International English)',
+    label: 'MEA & Singapore (International English)',
+    shortLabel: 'MEA / SG',
     shortTag: 'APAC/MEA · en-GB',
     defaultCurrency: 'USD',
     englishBcp47: 'en-GB',
@@ -188,22 +407,18 @@ export const GEO_LOCALE_PROFILES: Record<GeoCountryCode, GeoLocaleProfile> = {
     nativeLanguageLabel: 'International English',
     supportsHinglish: false,
     supportsSarvamBulbul: false,
-    defaultMaleVoice: 'Orus',
+    defaultMaleVoice: 'Charon',
     defaultFemaleVoice: 'Kore',
-    regionalPersonas: [
-      { id: 'vidur', name: 'Vidur', gender: 'male', voiceId: 'Orus', title: 'Executive Co-Architect' },
-      { id: 'tariq', name: 'Tariq', gender: 'male', voiceId: 'Charon', title: 'Sovereign AI Factory Lead' },
-      { id: 'mei', name: 'Mei', gender: 'female', voiceId: 'Kore', title: 'Hyperscale Systems Advisor' },
-    ],
-    pronunciationLexicon: ['High-ambient ASHRAE wet-bulb', 'District cooling / adiabatic hybrid'],
+    regionalPersonas: personasForCountry('AE_SG'),
+    pronunciationLexicon: ['High-ambient ASHRAE wet-bulb', 'Tropical DLC & district cooling'],
     dictionGuidance:
       'Use international executive English suited to sovereign AI factory reviews across Singapore and the Gulf, quoting USD millions ($M) when financials are unlocked.',
-    nativeLanguageGuidance:
-      'Respond in crisp international boardroom English.',
+    nativeLanguageGuidance: 'Respond in crisp international boardroom English.',
   },
   GLOBAL: {
     code: 'GLOBAL',
     label: 'Global / North America (English)',
+    shortLabel: 'Global',
     shortTag: 'GLOBAL · en-US',
     defaultCurrency: 'USD',
     englishBcp47: 'en-US',
@@ -212,18 +427,19 @@ export const GEO_LOCALE_PROFILES: Record<GeoCountryCode, GeoLocaleProfile> = {
     supportsHinglish: false,
     supportsSarvamBulbul: false,
     defaultMaleVoice: 'Orus',
-    defaultFemaleVoice: 'Kore',
-    regionalPersonas: [
-      { id: 'vidur', name: 'Vidur', gender: 'male', voiceId: 'Orus', title: 'Executive Co-Architect' },
-      { id: 'alex', name: 'Alex', gender: 'male', voiceId: 'Puck', title: 'Principal Infrastructure Advisor' },
-      { id: 'claire', name: 'Claire', gender: 'female', voiceId: 'Aoede', title: 'AI Systems Strategist' },
-    ],
+    defaultFemaleVoice: 'Aoede',
+    regionalPersonas: personasForCountry('GLOBAL'),
     pronunciationLexicon: ['Direct Liquid Cooling (DLC)', 'Rear-Door Heat Exchanger (RDHX)'],
     dictionGuidance:
       'Use concise global executive English, quoting USD millions ($M) when commercials are unlocked.',
     nativeLanguageGuidance: 'Respond in concise executive English.',
   },
 };
+
+export function findPersonaInGlobalRegistry(presetId?: string): RegionalPersonaDefinition | undefined {
+  if (!presetId) return undefined;
+  return GLOBAL_PERSONA_REGISTRY.find((p) => p.id === presetId);
+}
 
 export function inferCountryFromSiteCity(city: string): GeoCountryCode {
   const low = (city || '').trim().toLowerCase();
@@ -276,20 +492,29 @@ export function inferCountryFromSiteCity(city: string): GeoCountryCode {
 export function createDefaultDealAdvisorProfile(siteCity = 'Guwahati'): DealAdvisorProfileConfig {
   const country = inferCountryFromSiteCity(siteCity);
   const geo = GEO_LOCALE_PROFILES[country];
-  const firstPersona = geo.regionalPersonas[0];
+  const lead = geo.regionalPersonas[0];
   return {
-    presetId: firstPersona.id,
-    customName: firstPersona.name,
-    gender: firstPersona.gender,
-    voiceId: firstPersona.voiceId,
+    presetId: lead.id,
+    customName: lead.name,
+    customNamePinned: false,
+    gender: lead.gender,
+    voiceId: lead.voiceId,
     countryCode: country,
     countryAutoFromCity: true,
     languageMode: 'regional_english',
+    multilingualRoomAutoDetect: true,
     voiceEngine: 'gemini_live',
-    sarvamSpeaker: firstPersona.gender === 'female' ? 'anushka' : 'manan',
+    sarvamSpeaker: lead.defaultSarvamSpeaker || (lead.gender === 'female' ? 'anushka' : 'manan'),
   };
 }
 
+/**
+ * Resolves the active deal's persona + country voice/diction cleanly.
+ * - If the deal's city/country moved to a different region AND customNamePinned is false,
+ *   automatically switches to that country's lead regional persona!
+ * - Always resolves EVERY persona from GLOBAL_PERSONA_REGISTRY so Sign-Out -> Sign-In
+ *   retains exact voice, gender, and personality.
+ */
 export function resolveEffectivePersonaAndLocale(
   profileInput: Partial<DealAdvisorProfileConfig> | undefined,
   siteCity: string
@@ -303,12 +528,33 @@ export function resolveEffectivePersonaAndLocale(
   const merged: DealAdvisorProfileConfig = {
     ...fallback,
     ...(profileInput || {}),
+    multilingualRoomAutoDetect:
+      profileInput?.multilingualRoomAutoDetect !== undefined
+        ? profileInput.multilingualRoomAutoDetect
+        : true,
   };
 
   if (merged.countryAutoFromCity) {
     merged.countryCode = inferCountryFromSiteCity(siteCity);
   }
   const geo = GEO_LOCALE_PROFILES[merged.countryCode] || GEO_LOCALE_PROFILES.IN;
+
+  // Check if current preset belongs to another country; if user hasn't pinned a custom name,
+  // auto-switch to the active country's lead persona!
+  const matchedInRegistry = findPersonaInGlobalRegistry(merged.presetId);
+  const belongsToCurrentCountry = geo.regionalPersonas.some((p) => p.id === merged.presetId);
+
+  let activeDef: RegionalPersonaDefinition | undefined = matchedInRegistry;
+  if (!belongsToCurrentCountry && !merged.customNamePinned) {
+    activeDef = geo.regionalPersonas[0];
+    merged.presetId = activeDef.id;
+    merged.customName = activeDef.name;
+    merged.gender = activeDef.gender;
+    merged.voiceId = activeDef.voiceId;
+    if (activeDef.defaultSarvamSpeaker) {
+      merged.sarvamSpeaker = activeDef.defaultSarvamSpeaker;
+    }
+  }
 
   if (!geo.supportsHinglish && merged.languageMode === 'hinglish_codemix') {
     merged.languageMode = 'regional_english';
@@ -317,26 +563,39 @@ export function resolveEffectivePersonaAndLocale(
     merged.voiceEngine = 'gemini_live';
   }
 
-  const basePreset =
-    INDIC_PERSONA_PRESETS.find((p) => p.id === merged.presetId) ||
-    createCustomAgentPersona({
-      name: merged.customName || geo.regionalPersonas[0].name,
-      gender: merged.gender,
-      voiceId: merged.voiceId || (merged.gender === 'female' ? geo.defaultFemaleVoice : geo.defaultMaleVoice),
-    });
+  const basePersona: AgentPersonaConfig = activeDef
+    ? {
+        id: activeDef.id,
+        name: activeDef.name,
+        gender: activeDef.gender,
+        voiceId: activeDef.voiceId,
+        roleStyle: activeDef.roleStyle,
+        inspiration: activeDef.inspiration,
+        toneSummary: activeDef.toneSummary,
+      }
+    : createCustomAgentPersona({
+        name: merged.customName || geo.regionalPersonas[0].name,
+        gender: merged.gender,
+        voiceId:
+          merged.voiceId ||
+          (merged.gender === 'female' ? geo.defaultFemaleVoice : geo.defaultMaleVoice),
+      });
 
-  // Replace upbeat American 'Puck' default on Indian presets with grounded 'Orus' unless explicitly chosen
+  // Ensure ALL Indian personas use grounded regional voice rather than American 'Puck'
   const resolvedVoice =
-    merged.voiceId && !(merged.countryCode === 'IN' && merged.voiceId === 'Puck')
-      ? merged.voiceId
-      : merged.gender === 'female'
-        ? geo.defaultFemaleVoice
-        : geo.defaultMaleVoice;
+    merged.countryCode === 'IN' && (!merged.voiceId || merged.voiceId === 'Puck')
+      ? activeDef?.voiceId ||
+        (merged.gender === 'female' ? geo.defaultFemaleVoice : geo.defaultMaleVoice)
+      : merged.voiceId || basePersona.voiceId;
+
+  const finalName = merged.customNamePinned && merged.customName.trim()
+    ? merged.customName.trim()
+    : basePersona.name;
 
   const persona: AgentPersonaConfig = {
-    ...basePreset,
-    name: (merged.customName || basePreset.name).trim() || basePreset.name,
-    gender: merged.gender || basePreset.gender,
+    ...basePersona,
+    name: finalName,
+    gender: merged.gender || basePersona.gender,
     voiceId: resolvedVoice,
   };
 
@@ -344,7 +603,16 @@ export function resolveEffectivePersonaAndLocale(
     merged.languageMode === 'native_local' ? geo.nativeBcp47 : geo.englishBcp47;
 
   return {
-    profile: { ...merged, customName: persona.name, voiceId: resolvedVoice },
+    profile: {
+      ...merged,
+      customName: finalName,
+      gender: persona.gender,
+      voiceId: resolvedVoice,
+      sarvamSpeaker:
+        merged.sarvamSpeaker ||
+        activeDef?.defaultSarvamSpeaker ||
+        (persona.gender === 'female' ? 'anushka' : 'manan'),
+    },
     geo,
     persona,
     effectiveBcp47,
@@ -359,7 +627,8 @@ export function buildGeoDictionSystemInstruction(params: {
   financialAudienceMode: 'client_indicative' | 'internal_deal_desk';
   displayCurrency: 'INR' | 'USD' | 'EUR';
 }): string {
-  const { profile, geo, persona, financialsUnlocked, financialAudienceMode, displayCurrency } = params;
+  const { profile, geo, persona, financialsUnlocked, financialAudienceMode, displayCurrency } =
+    params;
   const lines: string[] = [
     `You are ${persona.name}, executive AI infrastructure co-architect (${persona.toneSummary}).`,
     `Active Deal Region: ${geo.label}.`,
@@ -372,17 +641,23 @@ export function buildGeoDictionSystemInstruction(params: {
     lines.push(geo.nativeLanguageGuidance);
   }
 
+  if (profile.multilingualRoomAutoDetect) {
+    lines.push(
+      'MULTILINGUAL ROOM HOSPITALITY & AUTO-SWITCH: Multiple stakeholders may speak in the room across different languages (such as Hindi, Marathi, Tamil, Telugu, Bengali, Punjabi, Assamese, French, German, Spanish, Mandarin, or Japanese). Whenever a speaker addresses you or interjects in another language, immediately pause your previous thread, greet and acknowledge them warmly in that exact language, respond concisely to their point in their language, and incorporate any architectural requirement they stated.'
+    );
+  }
+
   if (geo.pronunciationLexicon.length > 0) {
     lines.push(`Pronunciation & Lexicon Guide: ${geo.pronunciationLexicon.join('; ')}.`);
   }
 
   if (!financialsUnlocked) {
     lines.push(
-      'CONFIDENTIALITY GATE ACTIVE: Financials are currently LOCKED on screen (client/partner safe view). Do NOT quote specific currency prices, SKU unit costs, margins, contingencies, or working-capital figures aloud or in text until the user unlocks Financials. Focus strictly on GPUs, kW, cooling, PUE, latency, throughput, and relative non-monetary ratios.'
+      'CONFIDENTIALITY GATE ACTIVE: Financials are currently LOCKED on screen. Do NOT quote specific currency prices, SKU costs, margins, contingencies, or cash-flow figures until Financials are unlocked. Focus strictly on GPUs, kW, cooling, PUE, latency, throughput, and relative non-monetary ratios.'
     );
   } else if (financialAudienceMode === 'client_indicative') {
     lines.push(
-      `CLIENT INDICATIVE FINANCIAL MODE (${displayCurrency}): You may mention the indicative customer turnkey investment in ${displayCurrency}, tax, and milestone percentages, while strictly withholding internal base costs, OEM margins, contingencies, and negative cash-flow troughs.`
+      `CLIENT INDICATIVE FINANCIAL MODE (${displayCurrency}): You may discuss customer-facing turnkey investment in ${displayCurrency}, tax, and milestone percentages, while strictly withholding internal base costs, OEM margins, contingencies, and negative cash-flow troughs.`
     );
   } else {
     lines.push(

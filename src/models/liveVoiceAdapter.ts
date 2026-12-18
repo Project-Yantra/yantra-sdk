@@ -13,8 +13,11 @@ export interface NonBlockingToolCall {
 }
 
 export interface LiveTranscriptTurn {
+  id: string;
   speaker: 'user' | 'agent' | 'system';
   text: string;
+  rawOriginalText?: string;
+  detectedLanguage?: string | null;
   silent?: boolean;
 }
 
@@ -28,17 +31,29 @@ export interface VoiceLocaleRuntimeConfig {
   bcp47LanguageCode: string;
   voiceEngine: 'gemini_live' | 'sarvam_bulbul';
   sarvamSpeaker: string;
+  multilingualRoomAutoDetect: boolean;
   geoDictionInstruction: string;
 }
+
+export type TranscriptNormalizerFn = (
+  rawText: string,
+  speaker: 'user' | 'agent'
+) => Promise<{
+  englishText: string;
+  detectedLanguage: string | null;
+  wasTranslated: boolean;
+}>;
 
 export interface LiveSessionSnapshot {
   connected: boolean;
   connecting: boolean;
+  paused: boolean;
   listeningEnabled: boolean;
   autoPauseAfterTurn: boolean;
   transportMode: 'live_socket' | 'sarvam_hybrid' | 'browser_speech' | 'local_simulation';
   activeModelId: 'gemini-live-1' | 'gemini-live-duplex-1' | 'browser-web-speech';
   activeLocaleTag: string;
+  multilingualRoomActive: boolean;
   interactionMode: RoomInteractionMode;
   visionWatchActive: boolean;
   rapidDuplexDebateActive: boolean;
@@ -143,9 +158,13 @@ export class LiveVoiceAdapter {
   private lastFrameSentAt = 0;
   private ws: WebSocket | null = null;
   private setupDone = false;
+  private intentionalClose = false;
+  private activeSocketSignature = '';
+  private hotSwapTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingSilentContext: string | null = null;
   private toolHandler?: NonBlockingToolHandler;
   private fallbackHandler?: FallbackUtteranceHandler;
+  private transcriptNormalizer?: TranscriptNormalizerFn;
   private toolDeclarations: LiveToolDeclaration[] = [];
   private systemPromptExtra = '';
   private pttHeld = false;
@@ -153,6 +172,7 @@ export class LiveVoiceAdapter {
     bcp47LanguageCode: 'en-IN',
     voiceEngine: 'gemini_live',
     sarvamSpeaker: 'manan',
+    multilingualRoomAutoDetect: true,
     geoDictionInstruction: '',
   };
 
@@ -167,6 +187,7 @@ export class LiveVoiceAdapter {
   private pendingOutputTranscript = '';
 
   private listeners = new Set<(snap: LiveSessionSnapshot) => void>();
+  private micLevelListeners = new Set<(level: number) => void>();
 
   constructor(opts: {
     vaultManager?: VaultBridgeLike;
@@ -174,21 +195,25 @@ export class LiveVoiceAdapter {
     initialPersona: AgentPersonaConfig;
     toolHandler?: NonBlockingToolHandler;
     fallbackHandler?: FallbackUtteranceHandler;
+    transcriptNormalizer?: TranscriptNormalizerFn;
     toolDeclarations?: LiveToolDeclaration[];
   }) {
     this.vault = opts.vaultManager;
     this.appId = opts.appId || 'anchor';
     this.toolHandler = opts.toolHandler;
     this.fallbackHandler = opts.fallbackHandler;
+    this.transcriptNormalizer = opts.transcriptNormalizer;
     this.toolDeclarations = opts.toolDeclarations || [];
     this.state = {
       connected: false,
       connecting: false,
+      paused: false,
       listeningEnabled: false,
       autoPauseAfterTurn: false,
       transportMode: 'local_simulation',
       activeModelId: 'gemini-live-1',
       activeLocaleTag: 'en-IN',
+      multilingualRoomActive: true,
       interactionMode: 'hands_free',
       visionWatchActive: false,
       rapidDuplexDebateActive: false,
@@ -208,31 +233,61 @@ export class LiveVoiceAdapter {
     };
   }
 
+  private computeSocketSignature(): string {
+    return [
+      this.state.persona.id,
+      this.state.persona.name,
+      this.state.persona.voiceId,
+      this.localeConfig.bcp47LanguageCode,
+      this.localeConfig.voiceEngine,
+      this.localeConfig.sarvamSpeaker,
+      String(this.localeConfig.multilingualRoomAutoDetect),
+    ].join('|');
+  }
+
+  /**
+   * Cleanly hot-swaps the BidiGenerateContent WebSocket whenever persona, voiceId, or locale changes.
+   * Prevents the silent hang caused by mid-session clientContent turnComplete:false messages!
+   */
+  private scheduleHotSwapIfConnected(): void {
+    if (!this.state.connected && !this.state.connecting) return;
+    if (this.state.transportMode === 'local_simulation') return;
+    const nextSig = this.computeSocketSignature();
+    if (nextSig === this.activeSocketSignature) return;
+
+    if (this.hotSwapTimer) clearTimeout(this.hotSwapTimer);
+    const keepListening = this.state.listeningEnabled && !this.state.paused;
+    const wasPaused = this.state.paused;
+    this.hotSwapTimer = setTimeout(() => {
+      this.hotSwapTimer = null;
+      void this.startInteractiveVoiceSession({
+        startListening: keepListening,
+      }).then(() => {
+        if (wasPaused) {
+          this.pauseConversation();
+        }
+      });
+    }, 140);
+  }
+
   public setHandlers(opts: {
     toolHandler?: NonBlockingToolHandler;
     fallbackHandler?: FallbackUtteranceHandler;
+    transcriptNormalizer?: TranscriptNormalizerFn;
     toolDeclarations?: LiveToolDeclaration[];
     systemContext?: string;
     localeConfig?: Partial<VoiceLocaleRuntimeConfig>;
   }): void {
     if (opts.toolHandler) this.toolHandler = opts.toolHandler;
     if (opts.fallbackHandler) this.fallbackHandler = opts.fallbackHandler;
+    if (opts.transcriptNormalizer) this.transcriptNormalizer = opts.transcriptNormalizer;
     if (opts.toolDeclarations) this.toolDeclarations = opts.toolDeclarations;
     if (opts.systemContext !== undefined) this.systemPromptExtra = opts.systemContext;
     if (opts.localeConfig) {
-      const prevLang = this.localeConfig.bcp47LanguageCode;
       this.localeConfig = { ...this.localeConfig, ...opts.localeConfig };
       this.state.activeLocaleTag = this.localeConfig.bcp47LanguageCode;
-      if (
-        this.state.connected &&
-        this.setupDone &&
-        opts.localeConfig.bcp47LanguageCode &&
-        opts.localeConfig.bcp47LanguageCode !== prevLang
-      ) {
-        this.sendContextUpdate(
-          `Updated active regional voice & diction register: ${this.localeConfig.bcp47LanguageCode}. ${this.localeConfig.geoDictionInstruction}`
-        );
-      }
+      this.state.multilingualRoomActive = Boolean(this.localeConfig.multilingualRoomAutoDetect);
+      this.scheduleHotSwapIfConnected();
     }
   }
 
@@ -240,6 +295,20 @@ export class LiveVoiceAdapter {
     this.listeners.add(listener);
     listener(this.getSnapshot());
     return () => this.listeners.delete(listener);
+  }
+
+  /**
+   * Zero-lag DOM meter subscription — updates CSS width directly without React re-renders!
+   */
+  public subscribeMicLevel(listener: (level: number) => void): () => void {
+    this.micLevelListeners.add(listener);
+    listener(this.state.micLevel);
+    return () => this.micLevelListeners.delete(listener);
+  }
+
+  private emitMicLevel(level: number): void {
+    this.state.micLevel = level;
+    this.micLevelListeners.forEach((fn) => fn(level));
   }
 
   private emit(): void {
@@ -252,14 +321,12 @@ export class LiveVoiceAdapter {
   }
 
   public setPersona(persona: AgentPersonaConfig): void {
-    const changedName = this.state.persona.name !== persona.name;
+    const prevSig = `${this.state.persona.id}|${this.state.persona.name}|${this.state.persona.voiceId}`;
+    const nextSig = `${persona.id}|${persona.name}|${persona.voiceId}`;
     this.state.persona = cloneSnap(persona);
-    if (this.state.connected && this.setupDone && changedName) {
-      this.sendContextUpdate(
-        `Your active deal co-architect persona is now ${persona.name} (${persona.toneSummary}).`
-      );
-    } else {
-      this.emit();
+    this.emit();
+    if (prevSig !== nextSig) {
+      this.scheduleHotSwapIfConnected();
     }
   }
 
@@ -268,15 +335,73 @@ export class LiveVoiceAdapter {
     this.emit();
   }
 
+  private sendAudioStreamEndSignal(): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.setupDone) {
+      try {
+        this.ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
+      } catch {
+        // ignore closed socket
+      }
+    }
+  }
+
   /**
-   * Explicit Microphone Listening ON / OFF Toggle.
-   * Stops continuous hot-mic streaming immediately when turned OFF while keeping the session warm.
+   * Dedicated PAUSE button: halts BOTH microphone transmission (flushing audioStreamEnd)
+   * AND stops playing advisor audio immediately while keeping the conversation warm.
    */
+  public pauseConversation(): void {
+    if (!this.state.connected) return;
+    this.state.paused = true;
+    this.state.listeningEnabled = false;
+    this.state.micTransmitting = false;
+    this.emitMicLevel(0);
+    this.sendAudioStreamEndSignal();
+    this.stopAllScheduledPlayback();
+    if (typeof window !== 'undefined' && window.speechSynthesis) {
+      window.speechSynthesis.cancel();
+    }
+    if (this.micStream) {
+      this.micStream.getAudioTracks().forEach((t) => {
+        t.enabled = false;
+      });
+    }
+    if (this.speechRec) {
+      try {
+        this.speechRec.stop();
+      } catch {
+        // ignore
+      }
+    }
+    this.emit();
+  }
+
+  public async resumeConversation(): Promise<void> {
+    this.state.paused = false;
+    if (!this.state.connected && !this.state.connecting) {
+      await this.startInteractiveVoiceSession({ startListening: true });
+      return;
+    }
+    if (
+      this.state.transportMode !== 'browser_speech' &&
+      this.state.transportMode !== 'local_simulation' &&
+      (!this.ws || this.ws.readyState !== WebSocket.OPEN)
+    ) {
+      await this.startInteractiveVoiceSession({ startListening: true });
+      return;
+    }
+    await this.setListeningEnabled(true);
+  }
+
   public async setListeningEnabled(enabled: boolean): Promise<void> {
+    if (enabled) {
+      this.state.paused = false;
+    }
     this.state.listeningEnabled = enabled;
+
     if (!enabled) {
       this.state.micTransmitting = false;
-      this.state.micLevel = 0;
+      this.emitMicLevel(0);
+      this.sendAudioStreamEndSignal();
       if (this.micStream) {
         this.micStream.getAudioTracks().forEach((t) => {
           t.enabled = false;
@@ -293,8 +418,16 @@ export class LiveVoiceAdapter {
       return;
     }
 
-    // Turning listening ON:
     if (!this.state.connected && !this.state.connecting) {
+      await this.startInteractiveVoiceSession({ startListening: true });
+      return;
+    }
+
+    if (
+      this.state.transportMode !== 'browser_speech' &&
+      this.state.transportMode !== 'local_simulation' &&
+      (!this.ws || this.ws.readyState !== WebSocket.OPEN)
+    ) {
       await this.startInteractiveVoiceSession({ startListening: true });
       return;
     }
@@ -305,7 +438,7 @@ export class LiveVoiceAdapter {
           this.speechRec.lang = this.localeConfig.bcp47LanguageCode || 'en-IN';
           this.speechRec.start();
         } catch {
-          // ignore if already running
+          // ignore
         }
       }
       this.state.micTransmitting = true;
@@ -346,11 +479,14 @@ export class LiveVoiceAdapter {
 
   public setPushToTalkHeld(held: boolean): void {
     this.pttHeld = held;
-    if (held && !this.state.listeningEnabled) {
+    if (held && (!this.state.listeningEnabled || this.state.paused)) {
       void this.setListeningEnabled(true);
+    } else if (!held) {
+      this.sendAudioStreamEndSignal();
     }
     this.state.micTransmitting =
       this.state.connected &&
+      !this.state.paused &&
       this.state.listeningEnabled &&
       (this.state.interactionMode === 'hands_free' ||
         (this.state.interactionMode === 'push_to_talk' && held));
@@ -365,7 +501,10 @@ export class LiveVoiceAdapter {
     } else {
       this.recomputeTieredModel();
       this.state.micTransmitting =
-        this.state.connected && this.state.listeningEnabled && mode === 'hands_free';
+        this.state.connected &&
+        !this.state.paused &&
+        this.state.listeningEnabled &&
+        mode === 'hands_free';
     }
     this.emit();
   }
@@ -401,12 +540,48 @@ export class LiveVoiceAdapter {
     return (this.vault.getProviderKey('sarvam') || '').trim();
   }
 
-  private pushTranscript(speaker: 'user' | 'agent' | 'system', text: string, silent = false): void {
-    const clean = text.trim();
+  private pushTranscriptAndNormalize(
+    speaker: 'user' | 'agent' | 'system',
+    rawText: string,
+    silent = false,
+    agentPrefixName?: string
+  ): void {
+    const clean = rawText.trim();
     if (!clean) return;
-    this.state.recentTranscript.push({ speaker, text: clean, silent });
-    if (this.state.recentTranscript.length > 30) {
-      this.state.recentTranscript.splice(0, this.state.recentTranscript.length - 30);
+    const id = `tr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const displayInitial =
+      speaker === 'agent' && agentPrefixName ? `${agentPrefixName}: ${clean}` : clean;
+
+    const entry: LiveTranscriptTurn = {
+      id,
+      speaker,
+      text: displayInitial,
+      silent,
+    };
+    this.state.recentTranscript.push(entry);
+    if (this.state.recentTranscript.length > 35) {
+      this.state.recentTranscript.splice(0, this.state.recentTranscript.length - 35);
+    }
+    this.emit();
+
+    // Background English normalization when Multilingual Room captures non-English speech!
+    if (!silent && (speaker === 'user' || speaker === 'agent') && this.transcriptNormalizer) {
+      void this.transcriptNormalizer(clean, speaker)
+        .then((norm) => {
+          if (!norm.detectedLanguage && !norm.wasTranslated) return;
+          const target = this.state.recentTranscript.find((t) => t.id === id);
+          if (!target) return;
+          target.detectedLanguage = norm.detectedLanguage;
+          if (norm.wasTranslated && norm.englishText) {
+            target.rawOriginalText = clean;
+            target.text =
+              speaker === 'agent' && agentPrefixName
+                ? `${agentPrefixName}: ${norm.englishText}`
+                : norm.englishText;
+          }
+          this.emit();
+        })
+        .catch(() => {});
     }
   }
 
@@ -441,7 +616,7 @@ export class LiveVoiceAdapter {
   }
 
   private enqueue24kPcmPlayback(pcmBase64: string): void {
-    if (this.state.speakerMuted) return;
+    if (this.state.speakerMuted || this.state.paused) return;
     const ctx = this.ensurePlaybackContext();
     if (!ctx) return;
 
@@ -458,11 +633,14 @@ export class LiveVoiceAdapter {
     const startAt = Math.max(ctx.currentTime + 0.015, this.nextPlaybackTime);
     this.nextPlaybackTime = startAt + audioBuffer.duration;
     this.scheduledSources.add(source);
-    this.state.agentSpeaking = true;
+    if (!this.state.agentSpeaking) {
+      this.state.agentSpeaking = true;
+      this.emit();
+    }
 
     source.onended = () => {
       this.scheduledSources.delete(source);
-      if (this.scheduledSources.size === 0) {
+      if (this.scheduledSources.size === 0 && this.state.agentSpeaking) {
         this.state.agentSpeaking = false;
         this.emit();
       }
@@ -472,7 +650,7 @@ export class LiveVoiceAdapter {
   }
 
   private async synthesizeSarvamBulbulSpeech(text: string): Promise<void> {
-    if (this.state.speakerMuted) return;
+    if (this.state.speakerMuted || this.state.paused) return;
     const sarvamKey = this.resolveSarvamKey();
     const clean = text.replace(/^[^:]{2,18}:\s*/, '').trim();
     if (!clean) return;
@@ -507,10 +685,8 @@ export class LiveVoiceAdapter {
       const data = (await resp.json()) as { audios?: string[] };
       const wavB64 = data.audios?.[0];
       const ctx = this.ensurePlaybackContext();
-      if (!wavB64 || !ctx) {
-        this.speakWithBrowserTts(clean);
-        return;
-      }
+      if (!wavB64 || !ctx || this.state.paused) return;
+
       const decodedBuffer = await ctx.decodeAudioData(b64ToArrayBuffer(wavB64));
       const source = ctx.createBufferSource();
       source.buffer = decodedBuffer;
@@ -558,7 +734,7 @@ export class LiveVoiceAdapter {
     });
 
     this.micStream.getAudioTracks().forEach((t) => {
-      t.enabled = this.state.listeningEnabled;
+      t.enabled = this.state.listeningEnabled && !this.state.paused;
     });
 
     this.captureCtx = new AudioCtx();
@@ -567,29 +743,35 @@ export class LiveVoiceAdapter {
     }
 
     const source = this.captureCtx.createMediaStreamSource(this.micStream);
-    const processor = this.captureCtx.createScriptProcessor(4096, 1, 1);
+    // 2048 samples (~42-128ms) gives snappier latency and smoother VAD chunks
+    const processor = this.captureCtx.createScriptProcessor(2048, 1, 1);
     this.processorNode = processor;
     const actualRate = this.captureCtx.sampleRate;
 
     processor.onaudioprocess = (event) => {
-      if (!this.state.connected || !this.state.listeningEnabled) {
-        if (this.state.micLevel !== 0 || this.state.micTransmitting) {
-          this.state.micLevel = 0;
-          this.state.micTransmitting = false;
-          this.emit();
+      if (!this.state.connected || !this.state.listeningEnabled || this.state.paused) {
+        if (this.state.micLevel !== 0) {
+          this.emitMicLevel(0);
         }
         return;
       }
       if (this.state.interactionMode === 'push_to_talk' && !this.pttHeld) {
-        this.state.micLevel = 0;
-        this.state.micTransmitting = false;
+        if (this.state.micLevel !== 0) {
+          this.emitMicLevel(0);
+        }
         return;
       }
 
       const inputData = event.inputBuffer.getChannelData(0);
       const { b64, rms } = downsampleTo16kPcmBase64(inputData, actualRate);
-      this.state.micLevel = Math.min(1, Number((rms * 7.5).toFixed(2)));
-      this.state.micTransmitting = rms >= 0.008;
+      const level = Math.min(1, Number((rms * 7.5).toFixed(2)));
+      // Direct lightweight meter callback — zero React state clone/re-render lag!
+      this.emitMicLevel(level);
+
+      const nowActive = rms >= 0.008;
+      if (nowActive !== this.state.micTransmitting) {
+        this.state.micTransmitting = nowActive;
+      }
 
       if (this.ws && this.ws.readyState === WebSocket.OPEN && this.setupDone) {
         this.ws.send(
@@ -603,7 +785,6 @@ export class LiveVoiceAdapter {
           })
         );
       }
-      this.emit();
     };
 
     source.connect(processor);
@@ -639,19 +820,21 @@ export class LiveVoiceAdapter {
     rec.interimResults = false;
     rec.lang = this.localeConfig.bcp47LanguageCode || 'en-IN';
     this.speechRec = rec;
+    this.activeSocketSignature = this.computeSocketSignature();
     this.state.transportMode = 'browser_speech';
     this.state.connected = true;
     this.state.connecting = false;
+    this.state.paused = false;
     this.state.listeningEnabled = startListening;
     this.state.micTransmitting = startListening;
 
     rec.onresult = (ev) => {
-      if (!this.state.listeningEnabled) return;
+      if (!this.state.listeningEnabled || this.state.paused) return;
       for (let i = ev.resultIndex; i < ev.results.length; i++) {
         const res = ev.results[i];
         const spoken = res[0]?.transcript?.trim() || '';
         if (spoken) {
-          this.pushTranscript('user', spoken);
+          this.pushTranscriptAndNormalize('user', spoken);
           if (this.state.autoPauseAfterTurn) {
             this.state.listeningEnabled = false;
             this.state.micTransmitting = false;
@@ -664,7 +847,9 @@ export class LiveVoiceAdapter {
           this.emit();
           if (this.fallbackHandler) {
             void this.fallbackHandler(spoken).then((reply) => {
-              this.speakWithBrowserTts(reply);
+              if (!this.state.paused) {
+                this.speakWithBrowserTts(reply);
+              }
             });
           }
         }
@@ -681,6 +866,7 @@ export class LiveVoiceAdapter {
     rec.onend = () => {
       if (
         this.state.connected &&
+        !this.state.paused &&
         this.state.listeningEnabled &&
         this.state.transportMode === 'browser_speech'
       ) {
@@ -703,7 +889,14 @@ export class LiveVoiceAdapter {
   }
 
   public speakWithBrowserTts(text: string): void {
-    if (this.state.speakerMuted || typeof window === 'undefined' || !window.speechSynthesis) return;
+    if (
+      this.state.speakerMuted ||
+      this.state.paused ||
+      typeof window === 'undefined' ||
+      !window.speechSynthesis
+    ) {
+      return;
+    }
     const clean = text.replace(/^[^:]{2,18}:\s*/, '').trim();
     if (!clean) return;
     window.speechSynthesis.cancel();
@@ -713,8 +906,8 @@ export class LiveVoiceAdapter {
     const voices = window.speechSynthesis.getVoices?.() || [];
     const matchedVoice =
       voices.find((v) => v.lang.toLowerCase() === targetLang.toLowerCase()) ||
-      voices.find((v) =>
-        v.lang.toLowerCase().indexOf(targetLang.split('-')[0].toLowerCase()) === 0
+      voices.find(
+        (v) => v.lang.toLowerCase().indexOf(targetLang.split('-')[0].toLowerCase()) === 0
       );
     if (matchedVoice) {
       u.voice = matchedVoice;
@@ -740,11 +933,16 @@ export class LiveVoiceAdapter {
     } = {}
   ): Promise<void> {
     const shouldListen = opts.startListening !== false;
-    this.disconnect();
+    const savedTranscript = [...this.state.recentTranscript];
+    this.disconnect(true);
+    this.state.recentTranscript = savedTranscript;
+    this.intentionalClose = false;
     this.state.lastError = null;
     this.state.connecting = true;
+    this.state.paused = false;
     this.state.listeningEnabled = shouldListen;
     this.state.activeLocaleTag = this.localeConfig.bcp47LanguageCode || 'en-IN';
+    this.state.multilingualRoomActive = Boolean(this.localeConfig.multilingualRoomAutoDetect);
     if (opts.systemContext) this.systemPromptExtra = opts.systemContext;
     if (opts.silentMemoryPacket) this.pendingSilentContext = opts.silentMemoryPacket;
     this.emit();
@@ -770,8 +968,10 @@ export class LiveVoiceAdapter {
       this.ensurePlaybackContext();
     }
 
+    this.activeSocketSignature = this.computeSocketSignature();
+
     await this.openGeminiLiveWebSocket(apiKey, [
-      { model: 'gemini-live-1', includeLanguageCode: true },
+      { model: 'gemini-live-1', includeLanguageCode: !this.localeConfig.multilingualRoomAutoDetect },
       { model: 'gemini-live-1', includeLanguageCode: false },
       { model: 'gemini-2.5-flash-native-audio-preview-12-2025', includeLanguageCode: false },
     ]);
@@ -782,8 +982,11 @@ export class LiveVoiceAdapter {
     attempts: Array<{ model: string; includeLanguageCode: boolean }>
   ): Promise<void> {
     const current = attempts[0] || { model: 'gemini-live-1', includeLanguageCode: false };
+    // When Multilingual Room is ON, always use Gemini Live native audio so non-Indian languages speak natively
     const useSarvamHybrid =
-      this.localeConfig.voiceEngine === 'sarvam_bulbul' && Boolean(this.resolveSarvamKey());
+      !this.localeConfig.multilingualRoomAutoDetect &&
+      this.localeConfig.voiceEngine === 'sarvam_bulbul' &&
+      Boolean(this.resolveSarvamKey());
 
     const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(apiKey)}`;
 
@@ -812,6 +1015,7 @@ export class LiveVoiceAdapter {
         setup: {
           model: `models/${current.model}`,
           generationConfig,
+          // Open {} enables automatic language detection across 88 languages without 400 wordTimestamp errors
           inputAudioTranscription: {},
           ...(useSarvamHybrid ? {} : { outputAudioTranscription: {} }),
           systemInstruction: {
@@ -821,7 +1025,7 @@ export class LiveVoiceAdapter {
                   this.localeConfig.geoDictionInstruction ||
                     `You are ${this.state.persona.name}, candid executive AI infrastructure co-architect.`,
                   'Keep spoken responses natural, warm, and concise (2 to 3 sentences).',
-                  'Whenever the user asks to change city, GPU count, cooling/DLC, network fabric, runtime quantization, walkthrough math view, MDC builder step, or branch an option canvas, call the update_anchor_deal tool immediately and speak back the updated technical summary.',
+                  'Whenever the user asks to change city, GPU count, cooling/DLC, network fabric, runtime quantization, branch an option tab, or open a deep-dive numbers walkthrough, call update_anchor_deal immediately and speak back the updated summary.',
                   this.systemPromptExtra,
                 ]
                   .filter(Boolean)
@@ -861,15 +1065,17 @@ export class LiveVoiceAdapter {
         this.state.connected = true;
         this.state.transportMode = useSarvamHybrid ? 'sarvam_hybrid' : 'live_socket';
         this.state.micTransmitting =
-          this.state.listeningEnabled && this.state.interactionMode === 'hands_free';
+          !this.state.paused &&
+          this.state.listeningEnabled &&
+          this.state.interactionMode === 'hands_free';
 
+        // Note: never send turnComplete:false clientContent during active voice streaming!
         if (this.pendingSilentContext) {
-          const pkt = this.pendingSilentContext;
+          const tokens = Math.max(10, Math.ceil(this.pendingSilentContext.length / 4));
+          this.state.silentSeededTokens += tokens;
           this.pendingSilentContext = null;
-          this.seedSilentContext(pkt);
-        } else {
-          this.emit();
         }
+        this.emit();
         return;
       }
 
@@ -918,14 +1124,20 @@ export class LiveVoiceAdapter {
 
         if (sc.turnComplete) {
           if (this.pendingInputTranscript.trim()) {
-            this.pushTranscript('user', this.pendingInputTranscript);
+            const rawIn = this.pendingInputTranscript.trim();
             this.pendingInputTranscript = '';
+            this.pushTranscriptAndNormalize('user', rawIn);
           }
           const finalReply = this.pendingOutputTranscript.trim();
           if (finalReply) {
-            this.pushTranscript('agent', `${this.state.persona.name}: ${finalReply}`);
             this.pendingOutputTranscript = '';
-            if (useSarvamHybrid) {
+            this.pushTranscriptAndNormalize(
+              'agent',
+              finalReply,
+              false,
+              this.state.persona.name
+            );
+            if (useSarvamHybrid && !this.state.paused) {
               void this.synthesizeSarvamBulbulSpeech(finalReply);
             }
           }
@@ -943,8 +1155,8 @@ export class LiveVoiceAdapter {
             durationMs: 210,
             note: `Live spoken turn (${this.state.persona.name} · ${this.localeConfig.bcp47LanguageCode})`,
           });
+          this.emit();
         }
-        this.emit();
       }
 
       const tc = msg.toolCall as
@@ -1003,6 +1215,7 @@ export class LiveVoiceAdapter {
     };
 
     sock.onerror = () => {
+      if (this.intentionalClose) return;
       if (!this.setupDone && attempts.length > 1) {
         try {
           sock.close();
@@ -1018,6 +1231,7 @@ export class LiveVoiceAdapter {
     };
 
     sock.onclose = (ev) => {
+      if (this.intentionalClose) return;
       if (!this.setupDone && attempts.length > 1) {
         void this.openGeminiLiveWebSocket(apiKey, attempts.slice(1));
         return;
@@ -1026,7 +1240,14 @@ export class LiveVoiceAdapter {
         this.startBrowserSpeechFallback(this.state.listeningEnabled);
         return;
       }
+      // If server closed idle socket after 120s while user simply had mic paused, mark disconnected cleanly
       if (this.ws === sock) {
+        this.ws = null;
+        this.setupDone = false;
+        if (this.state.paused || !this.state.listeningEnabled) {
+          // Keep paused badge intact; resumeConversation() will auto-reconnect transparently!
+          return;
+        }
         this.disconnect();
       }
     };
@@ -1050,6 +1271,7 @@ export class LiveVoiceAdapter {
     this.recomputeTieredModel();
     this.state.connected = true;
     this.state.connecting = false;
+    this.state.paused = false;
     this.state.listeningEnabled = false;
     this.state.transportMode = 'local_simulation';
     this.state.micTransmitting = false;
@@ -1060,8 +1282,13 @@ export class LiveVoiceAdapter {
     }
   }
 
-  public disconnect(): void {
+  public disconnect(preserveTranscript = false): void {
+    this.intentionalClose = true;
     this.setupDone = false;
+    if (this.hotSwapTimer) {
+      clearTimeout(this.hotSwapTimer);
+      this.hotSwapTimer = null;
+    }
     if (this.speechRec) {
       const r = this.speechRec;
       this.speechRec = null;
@@ -1104,54 +1331,40 @@ export class LiveVoiceAdapter {
     }
     this.state.connected = false;
     this.state.connecting = false;
+    this.state.paused = false;
     this.state.listeningEnabled = false;
     this.state.transportMode = 'local_simulation';
     this.state.micTransmitting = false;
     this.state.agentSpeaking = false;
-    this.state.micLevel = 0;
+    this.emitMicLevel(0);
     this.lastFrameSignature = null;
+    if (!preserveTranscript) {
+      // retain transcript history across manual disconnects for reading, only reset transient buffers
+      this.pendingInputTranscript = '';
+      this.pendingOutputTranscript = '';
+    }
     this.emit();
   }
 
   public seedSilentContext(memoryPacketText: string): void {
     const tokens = Math.max(10, Math.ceil(memoryPacketText.length / 4));
     this.state.silentSeededTokens += tokens;
-    this.pushTranscript(
+    this.pushTranscriptAndNormalize(
       'system',
       `Seeded ${tokens} tokens of active deal context into ${this.state.persona.name}.`,
       true
     );
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.setupDone) {
-      this.ws.send(
-        JSON.stringify({
-          clientContent: {
-            turns: [{ role: 'user', parts: [{ text: `[DEAL CONTEXT UPDATE] ${memoryPacketText}` }] }],
-            turnComplete: false,
-          },
-        })
-      );
-    }
     this.emit();
   }
 
-  public sendContextUpdate(contextDelta: string): void {
+  public sendContextUpdate(_contextDelta: string): void {
     this.state.contextUpdatesSent += 1;
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.setupDone) {
-      this.ws.send(
-        JSON.stringify({
-          clientContent: {
-            turns: [{ role: 'user', parts: [{ text: `[LIVE CANVAS STATE] ${contextDelta}` }] }],
-            turnComplete: false,
-          },
-        })
-      );
-    }
     this.emit();
   }
 
   public sendLiveTextTurn(text: string): boolean {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.setupDone) {
-      this.pushTranscript('user', text);
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.setupDone && !this.state.paused) {
+      this.pushTranscriptAndNormalize('user', text);
       this.ws.send(
         JSON.stringify({
           clientContent: {
@@ -1160,14 +1373,13 @@ export class LiveVoiceAdapter {
           },
         })
       );
-      this.emit();
       return true;
     }
     return false;
   }
 
   public processAudioChunk(rmsEnergy: number, pttButtonHeld = false): boolean {
-    if (!this.state.connected || !this.state.listeningEnabled) return false;
+    if (!this.state.connected || !this.state.listeningEnabled || this.state.paused) return false;
     if (this.state.interactionMode === 'push_to_talk' && !pttButtonHeld) {
       this.state.micTransmitting = false;
       this.state.vadSuppressedFrames += 1;
@@ -1185,7 +1397,7 @@ export class LiveVoiceAdapter {
   }
 
   public submitVisionFrame(frameSignature: string, nowMs = Date.now()): boolean {
-    if (!this.state.connected || !this.state.visionWatchActive) {
+    if (!this.state.connected || !this.state.visionWatchActive || this.state.paused) {
       return false;
     }
     if (nowMs - this.lastFrameSentAt < 1000) {
@@ -1210,10 +1422,9 @@ export class LiveVoiceAdapter {
     if (!this.state.connected) {
       await this.connect();
     }
-    this.pushTranscript('user', utterance);
+    this.pushTranscriptAndNormalize('user', utterance);
     const reply = `${this.state.persona.name}: Understood — shaping the active architecture canvas now.`;
-    this.pushTranscript('agent', reply);
-    this.emit();
+    this.pushTranscriptAndNormalize('agent', reply.replace(/^[^:]+:\s*/, ''), false, this.state.persona.name);
 
     if (nonBlockingTool) {
       const callRecord: NonBlockingToolCall = {

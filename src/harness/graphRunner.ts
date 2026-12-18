@@ -151,6 +151,39 @@ export class DirectedGraphRunner<NodeId extends string, Payload> {
     return clonePayload(branch);
   }
 
+  public renameCanvas(canvasId: string, newLabel: string): CanvasBranch<NodeId, Payload> {
+    const branch = this.canvases.get(canvasId);
+    if (!branch) {
+      throw new Error(`Canvas "${canvasId}" not found.`);
+    }
+    const clean = newLabel.trim();
+    if (clean) {
+      branch.label = clean;
+      branch.updatedAt = new Date().toISOString();
+    }
+    return clonePayload(branch);
+  }
+
+  public deleteCanvas(
+    canvasId: string,
+    baselineCanvasId = 'canvas-baseline'
+  ): CanvasBranch<NodeId, Payload> {
+    if (canvasId === baselineCanvasId || this.canvases.size <= 1) {
+      throw new Error('Baseline canvas cannot be deleted.');
+    }
+    if (!this.canvases.has(canvasId)) {
+      return this.getActiveCanvas();
+    }
+    this.canvases.delete(canvasId);
+    if (this.activeCanvasId === canvasId) {
+      const fallbackId = this.canvases.has(baselineCanvasId)
+        ? baselineCanvasId
+        : Array.from(this.canvases.keys())[0];
+      this.activeCanvasId = fallbackId;
+    }
+    return this.getActiveCanvas();
+  }
+
   public promoteBranchToBaseline(
     sourceCanvasId: string,
     baselineCanvasId = 'canvas-baseline'

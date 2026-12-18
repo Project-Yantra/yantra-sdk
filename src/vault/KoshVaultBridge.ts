@@ -1020,6 +1020,155 @@ export class KoshVaultBridge implements VaultBridgeLike {
     }
   }
 
+  /**
+   * Dual-Track Multilingual Room Sidecar ("Speak Local, Log English"):
+   * Detects non-English scripts or room utterances and normalizes them into clean English
+   * for the transcript below while tagging the detected room language.
+   */
+  public async normalizeTranscriptTurnToEnglish(
+    rawText: string,
+    speaker: 'user' | 'agent'
+  ): Promise<{
+    englishText: string;
+    detectedLanguage: string | null;
+    wasTranslated: boolean;
+  }> {
+    const clean = (rawText || '').trim();
+    if (!clean) {
+      return { englishText: '', detectedLanguage: null, wasTranslated: false };
+    }
+
+    // Detect non-ASCII scripts (Devanagari, Tamil, Telugu, Bengali, Assamese, CJK, Arabic, European accents)
+    // or common romanized non-English greetings/phrases
+    const hasDevanagari = /[\u0900-\u097F]/.test(clean);
+    const hasBengaliAssamese = /[\u0980-\u09FF]/.test(clean);
+    const hasGurmukhi = /[\u0A00-\u0A7F]/.test(clean);
+    const hasTamil = /[\u0B80-\u0BFF]/.test(clean);
+    const hasTeluguKannadaMalayalam = /[\u0C00-\u0D7F]/.test(clean);
+    const hasCjkOrJapanese = /[\u3040-\u30FF\u4E00-\u9FFF]/.test(clean);
+    const hasEuroAccents = /[àâçéèêëîïôûùüÿñáíóúäöß]/i.test(clean);
+    const hasCommonNonEnglishWords =
+      /\b(bonjour|merci|nous|avec|pour|guten|danke|bitte|hola|gracias|namaste|dekhiye|kya|aur|hum|bilkul|chaliye)\b/i.test(
+        clean
+      );
+
+    const needsTranslation =
+      hasDevanagari ||
+      hasBengaliAssamese ||
+      hasGurmukhi ||
+      hasTamil ||
+      hasTeluguKannadaMalayalam ||
+      hasCjkOrJapanese ||
+      hasEuroAccents ||
+      hasCommonNonEnglishWords;
+
+    if (!needsTranslation) {
+      return { englishText: clean, detectedLanguage: null, wasTranslated: false };
+    }
+
+    const scriptGuess = hasDevanagari
+      ? 'Hindi / Marathi'
+      : hasBengaliAssamese
+        ? 'Bengali / Assamese'
+        : hasGurmukhi
+          ? 'Punjabi'
+          : hasTamil
+            ? 'Tamil'
+            : hasTeluguKannadaMalayalam
+              ? 'South Indian Language'
+              : hasCjkOrJapanese
+                ? 'Mandarin / Japanese'
+                : hasEuroAccents
+                  ? 'European Language'
+                  : 'Multilingual / Hinglish';
+
+    if (!this.unlocked || this.keys.size === 0) {
+      return {
+        englishText: clean,
+        detectedLanguage: scriptGuess,
+        wasTranslated: false,
+      };
+    }
+
+    const googleKey = this.getProviderKey('google');
+    const orKey = this.getProviderKey('openrouter');
+    const sysPrompt =
+      'You are a real-time executive meeting transcript normalizer. Identify the spoken language and translate/normalize the utterance into clear, natural English preserving all technical AI/datacenter numbers (GPUs, kW, PUE, cities). If already 100% standard English, reply ONLY with SAME. Otherwise reply strictly in the format: LANG: <Language Name> | EN: <Clean English translation>';
+
+    try {
+      let out = '';
+      if (googleKey) {
+        const modelsToTry = ['gemini-3.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-pro'];
+        for (let i = 0; i < modelsToTry.length; i++) {
+          const mid = modelsToTry[i];
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(mid)}:generateContent?key=${encodeURIComponent(googleKey)}`;
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: sysPrompt }] },
+              contents: [{ role: 'user', parts: [{ text: `Speaker (${speaker}): ${clean}` }] }],
+              generationConfig: { temperature: 0.1, maxOutputTokens: 240 },
+            }),
+          });
+          if (!resp.ok) continue;
+          const data = (await resp.json()) as {
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+          };
+          out = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
+          if (out) break;
+        }
+      } else if (orKey) {
+        const resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${orKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model: 'google/gemini-2.5-flash',
+            messages: [
+              { role: 'system', content: sysPrompt },
+              { role: 'user', content: `Speaker (${speaker}): ${clean}` },
+            ],
+            temperature: 0.1,
+            max_tokens: 240,
+          }),
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as {
+            choices?: Array<{ message?: { content?: string } }>;
+          };
+          out = data.choices?.[0]?.message?.content?.trim() || '';
+        }
+      }
+
+      if (!out || out === 'SAME') {
+        return { englishText: clean, detectedLanguage: null, wasTranslated: false };
+      }
+
+      const match = out.match(/LANG:\s*([^|\n]+)\|\s*EN:\s*([\s\S]+)/i);
+      if (match) {
+        return {
+          englishText: match[2].trim(),
+          detectedLanguage: match[1].trim(),
+          wasTranslated: true,
+        };
+      }
+      return {
+        englishText: out,
+        detectedLanguage: scriptGuess,
+        wasTranslated: true,
+      };
+    } catch {
+      return {
+        englishText: clean,
+        detectedLanguage: scriptGuess,
+        wasTranslated: false,
+      };
+    }
+  }
+
   public getSnapshot(): {
     unlocked: boolean;
     isKeyed: boolean;
