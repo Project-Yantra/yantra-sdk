@@ -10,8 +10,9 @@ import {
   LiveVoiceAdapter,
   OrchestrationHarness,
   ScopedMemoryManager,
-  SecretPasskeyInput,
+  SecretPasskeyInput as _SecretPasskeyInput,
   VaultManager,
+  type SecretPasskeyInputProps,
   YANTRA_THEME,
   YantraAuth,
   type AgentPersonaConfig,
@@ -19,6 +20,8 @@ import {
   type PersistenceDriverName,
 } from '@yantra-sdk';
 import { SpatialShellPreview } from '../components/SpatialShellPreview';
+
+const SecretPasskeyInput = _SecretPasskeyInput as unknown as React.FC<SecretPasskeyInputProps>;
 
 type SubBench = 'storage' | 'models' | 'memory' | 'harness' | 'shell';
 
