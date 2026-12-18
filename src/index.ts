@@ -70,3 +70,4 @@ export * from './vault/PasskeySecretStore.js';
 export * from './ui/SecretPasskeyInput.js';
 export * from './vault/KoshVaultBridge.js';
 export * from './canvas/MultiCanvasWorkbookEngine.js';
+export * from './personas/geoVoiceLocale.js';
